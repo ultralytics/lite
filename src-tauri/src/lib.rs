@@ -1899,6 +1899,7 @@ const ACCOUNT_PROFILE_FILE: &str = "lite-accounts.config.toml";
 const ACCOUNT_BINDINGS: &[&str] = &[
     "forced_chatgpt_workspace_id",
     "forced_login_method",
+    "profile",
     "model_provider",
     "model_catalog_json",
     "openai_base_url",
@@ -1967,7 +1968,16 @@ fn prepare_account_home(app: &AppHandle, agent: &str, account: &str) -> Result<P
         let mut source = shared.join(name);
         let directory = codex && name != ACCOUNT_PROFILE_FILE && !name.ends_with(".md");
         if name == ACCOUNT_PROFILE_FILE {
-            source = codex_profile_source(&shared)?;
+            let Some(profile) = codex_profile_source(&shared)? else {
+                if link.is_symlink()
+                    && let Err(e) = fs::remove_file(&link)
+                    && e.kind() != std::io::ErrorKind::NotFound
+                {
+                    return Err(e.to_string());
+                }
+                continue;
+            };
+            source = profile;
         } else if directory {
             fs::create_dir_all(&source).map_err(|e| e.to_string())?;
         }
@@ -2031,50 +2041,35 @@ fn prepare_account_home(app: &AppHandle, agent: &str, account: &str) -> Result<P
 
 // A portable base can be edited directly. A bound base seeds a separate profile once, so Codex
 // never enforces another sign-in's workspace or sends its model to another provider.
-fn codex_profile_source(shared: &Path) -> Result<PathBuf, String> {
+fn codex_profile_source(shared: &Path) -> Result<Option<PathBuf>, String> {
     let profile = shared.join(ACCOUNT_PROFILE_FILE);
     let base = shared.join("config.toml");
     let path = if profile.is_file() { &profile } else { &base };
     if !path.exists() {
-        return Ok(base);
+        return Ok(Some(base));
     }
     let mut contents = Vec::new();
     fs::File::open(path)
         .and_then(|file| file.take(MAX_FILE_BYTES + 1).read_to_end(&mut contents))
         .map_err(|e| format!("{}: {e}", path.display()))?;
     if contents.len() > MAX_FILE_BYTES as usize {
-        return if path == &base {
-            Ok(profile)
-        } else {
-            Err(format!(
-                "{} exceeds the Codex profile size limit",
-                path.display()
-            ))
-        };
+        return Ok((path == &base).then_some(profile));
     }
-    let parsed = std::str::from_utf8(&contents)
-        .map_err(|e| e.to_string())
-        .and_then(|s| {
-            s.parse::<toml_edit::DocumentMut>()
-                .map_err(|e| e.to_string())
-        });
-    let mut doc = match parsed {
-        Ok(doc) => doc,
-        Err(_) if path == &base => return Ok(profile),
-        Err(e) => return Err(format!("{}: {e}", path.display())),
+    let Some(mut doc) = std::str::from_utf8(&contents)
+        .ok()
+        .and_then(|s| s.parse::<toml_edit::DocumentMut>().ok())
+    else {
+        return Ok((path == &base).then_some(profile));
     };
     let bound = ACCOUNT_BINDINGS.iter().any(|&key| {
         doc.get(key)
             .is_some_and(|value| key != "model_provider" || value.as_str() != Some("openai"))
     });
     if !bound {
-        return Ok(path.clone());
+        return Ok(Some(path.clone()));
     }
     if path == &profile {
-        return Err(format!(
-            "Keep account and provider bindings outside {}",
-            path.display()
-        ));
+        return Ok(None);
     }
     doc.as_table_mut()
         .retain(|key, _| CODEX_PERMISSIONS.contains(&key));
@@ -2089,9 +2084,9 @@ fn codex_profile_source(shared: &Path) -> Result<PathBuf, String> {
     match AtomicFile::new(&profile, atomicwrites::DisallowOverwrite)
         .write(|file| file.write_all(doc.to_string().as_bytes()))
     {
-        Ok(()) => Ok(profile),
+        Ok(()) => Ok(Some(profile)),
         Err(atomicwrites::Error::Internal(e)) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-            Ok(profile)
+            Ok(Some(profile))
         }
         Err(e) => Err(e.to_string()),
     }
@@ -5656,7 +5651,8 @@ fn ssh_session_command(
 with open(sys.argv[1], "rb") as f: config = tomllib.load(f)
 sys.exit(any(k in config and (k != "model_provider" or config[k] != "openai") for k in sys.argv[2:]))' "$1" {binding_keys} 2>/dev/null
 }}
-mkdir -p "$d" && d=$(CDPATH= cd -- "$d" && pwd -P) && [ "$d" != "$(CDPATH= cd -- "$a" && pwd -P)" ] || exit 1
+mkdir -p "$d" && d=$(CDPATH= cd -- "$d" && pwd -P) || exit 1
+[ "$d" != "$(CDPATH= cd -- "$a" && pwd -P)" ] || {{ echo "The default and named Codex homes are the same directory" >&2; exit 1; }}
 for n in {entries}; do
     src="$d/$n"; dst="$a/$n"
     case "$n" in
@@ -5680,7 +5676,10 @@ PYCODEX
                     then ln "$tmp" "$src" 2>/dev/null || [ -f "$src" ] || exit 1; fi
                     rm -f "$tmp"
                 fi
-            elif bound "$src"; then echo "Keep account and provider bindings outside $src" >&2; exit 1; fi
+            elif bound "$src"; then
+                if [ -L "$dst" ]; then rm -f "$dst" || exit 1; fi
+                continue
+            fi
             if [ -L "$dst" ] && [ "$(readlink "$dst")" != "$src" ] && ! [ "$dst" -ef "$src" ]; then rm -f "$dst" || exit 1; fi;;
         *.md) ;;
         *) [ -d "$src" ] || mkdir -p "$src" || exit 1;;
