@@ -752,9 +752,6 @@ struct FileBrowserSettings {
 #[derive(Default)]
 struct ProviderSessions(Mutex<HashMap<String, String>>);
 
-#[derive(Default)]
-struct CodexServers(Mutex<HashMap<Option<String>, Arc<CodexServer>>>);
-
 struct CodexServer(Mutex<CodexServerState>);
 
 struct CodexServerState {
@@ -1628,16 +1625,18 @@ fn ssh_native_session_state(
     }
 }
 
-fn codex_server(app: &AppHandle, account: Option<&str>) -> Result<Arc<CodexServer>, String> {
-    let servers = app.state::<CodexServers>();
-    let mut servers = servers.0.lock().map_err(|error| error.to_string())?;
-    let key = account.map(str::to_owned);
-    if let Some(server) = servers.get(&key) {
-        return Ok(Arc::clone(server));
-    }
-    let home = provider_home(app, "codex", account)?;
+fn load_codex_server(app: &AppHandle) -> Result<CodexServer, String> {
     let endpoint = if cfg!(unix) {
-        let home = home.canonicalize().unwrap_or_else(|_| home.clone());
+        let home = std::env::var_os("CODEX_HOME")
+            .filter(|home| !home.is_empty())
+            .map(PathBuf::from)
+            .map(|home| home.canonicalize().map_err(|error| error.to_string()))
+            .unwrap_or_else(|| {
+                app.path()
+                    .home_dir()
+                    .map(|home| home.join(".codex"))
+                    .map_err(|error| error.to_string())
+            })?;
         format!(
             "unix://{}",
             path_text(&home.join("app-server-control/app-server-control.sock"))
@@ -1645,13 +1644,11 @@ fn codex_server(app: &AppHandle, account: Option<&str>) -> Result<Arc<CodexServe
     } else {
         String::new()
     };
-    let server = Arc::new(CodexServer(Mutex::new(CodexServerState {
-        home: account.map(|_| home),
+    Ok(CodexServer(Mutex::new(CodexServerState {
+        home: None,
         child: None,
         endpoint,
-    })));
-    servers.insert(key, Arc::clone(&server));
-    Ok(server)
+    })))
 }
 
 fn write_atomic(path: &Path, contents: &[u8]) -> Result<(), String> {
@@ -3029,7 +3026,7 @@ fn codex_executable() -> Result<PathBuf, String> {
     })
 }
 
-fn ensure_codex_server(server: &CodexServer, listen: &str) -> Result<(), String> {
+fn ensure_codex_server(server: &CodexServer) -> Result<(), String> {
     let mut server = server.0.lock().map_err(|error| error.to_string())?;
     let endpoint = server.endpoint.clone();
     if let Some(child) = server.child.as_mut() {
@@ -3078,13 +3075,7 @@ fn ensure_codex_server(server: &CodexServer, listen: &str) -> Result<(), String>
     if let Some(home) = &server.home {
         command.env("CODEX_HOME", home);
     }
-    #[cfg(unix)]
-    command.args(["app-server", "--listen", listen]);
-    #[cfg(windows)]
-    {
-        let _ = listen;
-        command.args(["app-server", "--listen", &server.endpoint]);
-    }
+    command.args(["app-server", "--listen", &server.endpoint]);
     if let Some(path) = user_path() {
         command.env("PATH", path);
     }
@@ -3123,7 +3114,7 @@ fn codex_requests(
     server: &CodexServer,
     requests: &[(u64, &str, serde_json::Value)],
 ) -> Result<HashMap<u64, serde_json::Value>, String> {
-    ensure_codex_server(server, "unix://")?;
+    ensure_codex_server(server)?;
     let endpoint = server
         .0
         .lock()
@@ -3217,11 +3208,15 @@ fn limit_label(window_minutes: Option<u64>) -> String {
     }
 }
 
-fn codex_account_requests(
+fn with_codex_server<T>(
     app: &AppHandle,
     account: Option<&str>,
-    requests: &[(u64, &str, serde_json::Value)],
-) -> Result<HashMap<u64, serde_json::Value>, String> {
+    fresh_login: bool,
+    read: impl FnOnce(&CodexServer) -> Result<T, String>,
+) -> Result<T, String> {
+    if account.is_none() && !fresh_login {
+        return read(&app.state::<CodexServer>());
+    }
     let home = account
         .map(|name| provider_home(app, "codex", Some(name)))
         .transpose()?;
@@ -3249,12 +3244,9 @@ fn codex_account_requests(
     let account_server = CodexServer(Mutex::new(CodexServerState {
         home,
         child: None,
-        endpoint: endpoint.clone(),
+        endpoint,
     }));
-    let result = ensure_codex_server(&account_server, &endpoint).and_then(|()| {
-        let server = account_server.0.lock().map_err(|error| error.to_string())?;
-        codex_requests_once(&server.endpoint, requests)
-    });
+    let result = read(&account_server);
     stop_codex_server(&account_server);
     #[cfg(unix)]
     let _ = fs::remove_dir_all(socket_directory);
@@ -3267,28 +3259,24 @@ fn codex_usage(
     openai: bool,
     account: Option<&str>,
 ) -> Result<UsageSnapshot, String> {
-    let mut responses = HashMap::new();
+    let mut requests = Vec::new();
     if openai {
-        responses.extend(codex_account_requests(
-            app,
-            account,
-            &[
-                (1, "account/rateLimits/read", serde_json::json!({})),
-                (2, "account/usage/read", serde_json::json!({})),
-                (4, "account/read", serde_json::json!({})),
-            ],
-        )?);
+        requests.extend([
+            (1, "account/rateLimits/read", serde_json::json!({})),
+            (2, "account/usage/read", serde_json::json!({})),
+            (4, "account/read", serde_json::json!({})),
+        ]);
     }
     if let Some(thread_id) = thread_id {
-        responses.extend(codex_requests(
-            codex_server(app, account)?.as_ref(),
-            &[(
-                3,
-                "thread/read",
-                serde_json::json!({"threadId": thread_id, "includeTurns": false}),
-            )],
-        )?);
+        requests.push((
+            3,
+            "thread/read",
+            serde_json::json!({"threadId": thread_id, "includeTurns": false}),
+        ));
     }
+    let responses = with_codex_server(app, account, openai, |server| {
+        codex_requests(server, &requests)
+    })?;
     let rates = responses.get(&1);
     let summary = responses.get(&2);
 
@@ -3467,7 +3455,9 @@ async fn record_codex_session(
             let ids = if let Some(root) = ssh_root(&roots, &root_id)? {
                 ssh_provider_session_ids(&root, "codex", account.as_deref())?
             } else {
-                codex_thread_ids(codex_server(&app, account.as_deref())?.as_ref(), prefix)?
+                with_codex_server(&app, account.as_deref(), false, |server| {
+                    codex_thread_ids(server, prefix)
+                })?
             };
             let mut matching = ids.iter().filter(|id| id.starts_with(prefix));
             let Some(id) = matching.next() else {
@@ -3518,15 +3508,21 @@ fn record_antigravity_session(
     Ok(())
 }
 
-fn codex_thread_resumable(server: &CodexServer, thread_id: &str) -> Result<bool, String> {
-    codex_requests(
-        server,
-        &[(
-            4,
-            "thread/read",
-            serde_json::json!({"threadId": thread_id, "includeTurns": false}),
-        )],
-    )
+fn codex_thread_resumable(
+    app: &AppHandle,
+    account: Option<&str>,
+    thread_id: &str,
+) -> Result<bool, String> {
+    with_codex_server(app, account, false, |server| {
+        codex_requests(
+            server,
+            &[(
+                4,
+                "thread/read",
+                serde_json::json!({"threadId": thread_id, "includeTurns": false}),
+            )],
+        )
+    })
     .map(|responses| {
         responses
             .get(&4)
@@ -3573,12 +3569,7 @@ async fn fork_source(
                 .then_some(id)
             }
             ("codex", None) => match known {
-                Some(thread)
-                    if codex_thread_resumable(
-                        codex_server(&app, account.as_deref())?.as_ref(),
-                        &thread,
-                    )? =>
-                {
+                Some(thread) if codex_thread_resumable(&app, account.as_deref(), &thread)? => {
                     Some(thread)
                 }
                 _ => None,
@@ -4089,11 +4080,9 @@ async fn provider_auth(
                     identity.flatten(),
                 )
             } else if name == "codex" {
-                codex_account_requests(
-                    &app,
-                    account.as_deref(),
-                    &[(1, "account/read", serde_json::json!({}))],
-                )
+                with_codex_server(&app, account.as_deref(), true, |server| {
+                    codex_requests(server, &[(1, "account/read", serde_json::json!({}))])
+                })
                 .ok()
                 .and_then(|responses| responses.get(&1).map(codex_identity))
                 .unwrap_or_default()
@@ -5756,9 +5745,7 @@ async fn spawn_session(
         && !signing_in
         && agent == "codex"
         && let Some(thread_id) = provider_session_id.as_deref()
-        && !codex_server(&app, account.as_deref())
-            .and_then(|server| codex_thread_resumable(&server, thread_id))
-            .unwrap_or(true)
+        && !codex_thread_resumable(&app, account.as_deref(), thread_id).unwrap_or(true)
     {
         update_provider_session(&app, &provider_sessions, &session_id, None)?;
         provider_session_id = None;
@@ -8213,11 +8200,7 @@ fn stop_runtime(app: &AppHandle) {
     for mut session in sessions {
         let _ = stop_pty(&mut session);
     }
-    if let Ok(servers) = app.state::<CodexServers>().0.lock() {
-        for server in servers.values() {
-            stop_codex_server(server);
-        }
-    }
+    stop_codex_server(&app.state::<CodexServer>());
 }
 
 // A local build names the commit it came from instead of the release version it would otherwise be
@@ -8541,7 +8524,7 @@ pub fn run() {
         .setup(|app| {
             app.manage(load_roots(app.handle()));
             app.manage(load_provider_sessions(app.handle()));
-            app.manage(CodexServers::default());
+            app.manage(load_codex_server(app.handle())?);
             app.manage(load_file_browser_settings(app.handle()));
             #[cfg(target_os = "macos")]
             {
