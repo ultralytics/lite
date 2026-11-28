@@ -1892,8 +1892,34 @@ fn account_folder(agent: &str, account: &str) -> Result<String, String> {
     }
 }
 
-// Codex config.toml can select another model provider or pin a ChatGPT workspace. Keep it and
-// the thread index with each sign-in, and share the provider-independent setup.
+// Codex writes settings through its active native profile. An existing account's base config
+// stays in place underneath it, including its sign-in restrictions and provider configuration.
+const ACCOUNT_PROFILE: &str = "lite-accounts";
+const ACCOUNT_PROFILE_FILE: &str = "lite-accounts.config.toml";
+const ACCOUNT_BINDINGS: &[&str] = &[
+    "forced_chatgpt_workspace_id",
+    "forced_login_method",
+    "profile",
+    "model_provider",
+    "model_catalog_json",
+    "openai_base_url",
+    "chatgpt_base_url",
+    "cli_auth_credentials_store",
+];
+
+// Only portable preferences seed a new profile. The provider owns all credentials and routing.
+const MEMORY_MODEL_KEYS: [&str; 2] = ["extract_model", "consolidation_model"];
+const CODEX_PERMISSIONS: &[&str] = &[
+    "approval_policy",
+    "approvals_reviewer",
+    "sandbox_mode",
+    "sandbox_workspace_write",
+    "default_permissions",
+    "permissions",
+    "projects",
+    "memories",
+];
+
 fn shared_entries(agent: &str) -> &'static [&'static str] {
     match agent {
         "claude" => &[
@@ -1913,7 +1939,9 @@ fn shared_entries(agent: &str) -> &'static [&'static str] {
             "todos",
         ],
         "codex" => &[
+            ACCOUNT_PROFILE_FILE,
             "AGENTS.md",
+            "AGENTS.override.md",
             "rules",
             "skills",
             "agents",
@@ -1928,24 +1956,140 @@ fn prepare_account_home(app: &AppHandle, agent: &str, account: &str) -> Result<P
     let home = provider_home(app, agent, Some(account))?;
     let shared = provider_home(app, agent, None)?;
     fs::create_dir_all(&home).map_err(|error| error.to_string())?;
-    for name in shared_entries(agent) {
-        let (source, link) = (shared.join(name), home.join(name));
-        if !source.exists() || fs::symlink_metadata(&link).is_ok() {
+    let codex = agent == "codex";
+    if codex {
+        fs::create_dir_all(&shared).map_err(|e| e.to_string())?;
+        if home.canonicalize().ok() == shared.canonicalize().ok() {
+            return Err("The default and named Codex homes are the same directory".into());
+        }
+    }
+    for &name in shared_entries(agent) {
+        let link = home.join(name);
+        let mut source = shared.join(name);
+        let directory = codex && name != ACCOUNT_PROFILE_FILE && !name.ends_with(".md");
+        if name == ACCOUNT_PROFILE_FILE {
+            let Some(profile) = codex_profile_source(&shared)? else {
+                if link.is_symlink()
+                    && let Err(e) = fs::remove_file(&link)
+                    && e.kind() != std::io::ErrorKind::NotFound
+                {
+                    return Err(e.to_string());
+                }
+                continue;
+            };
+            source = profile;
+        } else if directory {
+            fs::create_dir_all(&source).map_err(|e| e.to_string())?;
+        }
+        if fs::symlink_metadata(&link).is_ok() {
+            // Only the Lite-specific profile may change target when the default gains an account binding.
+            // Existing instructions, agents and skills keep their customizations as they do for Claude.
+            if name == "rules" && codex && link.canonicalize().ok() != source.canonicalize().ok() {
+                let backup = home.join(format!(
+                    "rules.before-lite-sharing-{}",
+                    uuid::Uuid::new_v4()
+                ));
+                if let Err(error) = fs::rename(&link, backup)
+                    && error.kind() != std::io::ErrorKind::NotFound
+                {
+                    return Err(error.to_string());
+                }
+            } else if name == ACCOUNT_PROFILE_FILE
+                && fs::read_link(&link).is_ok_and(|p| p != source)
+                && (source.canonicalize().is_err()
+                    || link.canonicalize().ok() != source.canonicalize().ok())
+            {
+                if let Err(error) = fs::remove_file(&link)
+                    && error.kind() != std::io::ErrorKind::NotFound
+                {
+                    return Err(error.to_string());
+                }
+            } else {
+                continue;
+            }
+        }
+        if !codex && !source.exists() {
             continue;
         }
         #[cfg(unix)]
-        let _ = std::os::unix::fs::symlink(&source, &link);
-        // Windows links a folder as a junction, which needs no privilege. A file symlink needs Developer
-        // Mode, so without it the account gets a hard link, shared until Claude next saves that file.
+        let result = std::os::unix::fs::symlink(&source, &link);
         #[cfg(windows)]
-        let _ = if source.is_dir() {
+        let result = if directory || source.is_dir() {
             junction::create(&source, &link)
         } else {
-            std::os::windows::fs::symlink_file(&source, &link)
-                .or_else(|_| fs::hard_link(&source, &link))
+            std::os::windows::fs::symlink_file(&source, &link).or_else(|e| {
+                if name != ACCOUNT_PROFILE_FILE && source.is_file() {
+                    fs::hard_link(&source, &link).or(Err(e))
+                } else {
+                    Err(e)
+                }
+            })
         };
+        if let Err(e) = result
+            && codex
+            && e.kind() != std::io::ErrorKind::AlreadyExists
+        {
+            #[cfg(windows)]
+            if e.raw_os_error() == Some(1314) {
+                continue;
+            }
+            return Err(format!("Could not share {}: {e}", source.display()));
+        }
     }
     Ok(home)
+}
+
+// A portable base can be edited directly. A bound base seeds a separate profile once, so Codex
+// never enforces another sign-in's workspace or sends its model to another provider.
+fn codex_profile_source(shared: &Path) -> Result<Option<PathBuf>, String> {
+    let profile = shared.join(ACCOUNT_PROFILE_FILE);
+    let base = shared.join("config.toml");
+    let path = if profile.is_file() { &profile } else { &base };
+    if !path.exists() {
+        return Ok(Some(base));
+    }
+    let mut contents = Vec::new();
+    fs::File::open(path)
+        .and_then(|file| file.take(MAX_FILE_BYTES + 1).read_to_end(&mut contents))
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    if contents.len() > MAX_FILE_BYTES as usize {
+        return Ok((path == &base).then_some(profile));
+    }
+    let Some(mut doc) = std::str::from_utf8(&contents)
+        .ok()
+        .and_then(|s| s.parse::<toml_edit::DocumentMut>().ok())
+    else {
+        return Ok((path == &base).then_some(profile));
+    };
+    let bound = ACCOUNT_BINDINGS.iter().any(|&key| {
+        doc.get(key)
+            .is_some_and(|value| key != "model_provider" || value.as_str() != Some("openai"))
+    });
+    if !bound {
+        return Ok(Some(path.clone()));
+    }
+    if path == &profile {
+        return Ok(None);
+    }
+    doc.as_table_mut()
+        .retain(|key, _| CODEX_PERMISSIONS.contains(&key));
+    if let Some(memory) = doc
+        .get_mut("memories")
+        .and_then(toml_edit::Item::as_table_like_mut)
+    {
+        for key in MEMORY_MODEL_KEYS {
+            memory.remove(key);
+        }
+    }
+    match AtomicFile::new(&profile, atomicwrites::DisallowOverwrite)
+        .write(|file| file.write_all(doc.to_string().as_bytes()))
+    {
+        Ok(()) => Ok(Some(profile)),
+        Err(atomicwrites::Error::Internal(e)) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            Ok(Some(profile))
+        }
+        Err(e) => Err(e.to_string()),
+    }
 }
 
 // The default account's `.claude.json`, which holds its user MCP servers beside its identity. It cannot
@@ -4520,7 +4664,7 @@ fn kimi_session_ids(app: &AppHandle, cwd: &Path) -> HashSet<String> {
 struct SessionCommand<'a> {
     agent: &'a str,
     provider: Option<&'a str>,
-    // The named Claude Code account the session signs in with; the default account has none.
+    // The named account the session signs in with; the default account has none.
     account: Option<&'a str>,
     model: Option<&'a str>,
     reasoning_effort: Option<&'a str>,
@@ -4541,12 +4685,26 @@ fn antigravity_settings(title: &str, api_key: bool) -> String {
     settings.to_string()
 }
 
+impl SessionCommand<'_> {
+    fn uses_account_profile(&self) -> bool {
+        self.agent == "codex"
+            && self.account.is_some()
+            && !self.flags.iter().any(|flag| {
+                flag == "--profile" || flag.starts_with("--profile=") || flag.starts_with("-p")
+            })
+    }
+}
+
 fn agent_command(app: &AppHandle, launch: &SessionCommand<'_>) -> Result<CommandBuilder, String> {
     let agent = launch.agent;
     let provider = launch.provider;
     let model = launch.model;
     let reasoning_effort = launch.reasoning_effort;
     let session_id = launch.session_id;
+    let account_home = launch
+        .account
+        .map(|account| prepare_account_home(app, agent, account))
+        .transpose()?;
     let mut command = match agent {
         "claude" | "gemini" | "kimi" | "qwen" => {
             let mut command = agent_builder(agent)?;
@@ -4640,6 +4798,12 @@ fn agent_command(app: &AppHandle, launch: &SessionCommand<'_>) -> Result<Command
                         &format!("model_reasoning_effort=\"{reasoning_effort}\""),
                     ]);
                 }
+            } else if launch.uses_account_profile()
+                && account_home
+                    .as_ref()
+                    .is_some_and(|home| home.join(ACCOUNT_PROFILE_FILE).is_symlink())
+            {
+                command.args(["--profile", ACCOUNT_PROFILE]);
             }
             command.args(session_arguments(launch)?);
             command
@@ -4658,9 +4822,9 @@ fn agent_command(app: &AppHandle, launch: &SessionCommand<'_>) -> Result<Command
         command.env("PATH", path);
     }
     // A named account is there for its own sign-in, so the key Lite holds stays with the default account.
-    if let Some(account) = launch.account {
+    if let Some(home) = account_home {
         let (variable, _) = provider_home_parts(agent).ok_or("Unknown session type")?;
-        command.env(variable, prepare_account_home(app, agent, account)?);
+        command.env(variable, home);
         // Lite's `--settings` always follows, ending this option's list of files.
         if agent == "claude"
             && let Some(config) = claude_global_config(app)
@@ -5468,14 +5632,80 @@ fn ssh_session_command(
             let folder = account_folder(agent, account)?;
             let (variable, fallback) = provider_home_parts(agent).ok_or("Unknown session type")?;
             setup = format!(
-                "d=\"${{{variable}:-$HOME/{fallback}}}\"; a=\"$HOME/{folder}\"; mkdir -p \"$a\" || exit 1; for n in {}; do [ -e \"$d/$n\" ] && ! [ -e \"$a/$n\" ] && ! [ -L \"$a/$n\" ] && ln -s \"$d/$n\" \"$a/$n\"; done; ",
-                shared_entries(agent).join(" ")
+                "d=\"${{{variable}:-$HOME/{fallback}}}\"; a=\"$HOME/{folder}\"; mkdir -p \"$a\" || exit 1; "
             );
-            if agent == "claude" {
+            if agent == "codex" {
+                let bindings = posix_quote(&format!(
+                    r#"^[[:space:]]*(['"]?({})['"]?|"[a-z_]*\\[uU][^"]*")[[:space:]]*="#,
+                    ACCOUNT_BINDINGS.join("|")
+                ));
+                let openai = posix_quote(
+                    r#"^[[:space:]]*['"]?model_provider['"]?[[:space:]]*=[[:space:]]*('openai'|"openai")[[:space:]]*(#.*)?$"#,
+                );
+                // Hosts without tomllib conservatively isolate a possible binding.
+                setup.push_str(&format!(r#"bound() {{
+    [ -f "$1" ] || return 1
+    [ "$(wc -c < "$1")" -le {limit} ] || return 0
+    grep -E {bindings} "$1" | grep -qvE {openai} || return 1
+    ! python3 -c 'import sys, tomllib
+with open(sys.argv[1], "rb") as f: config = tomllib.load(f)
+sys.exit(any(k in config and (k != "model_provider" or config[k] != "openai") for k in sys.argv[2:]))' "$1" {binding_keys} 2>/dev/null
+}}
+mkdir -p "$d" && d=$(CDPATH= cd -- "$d" && pwd -P) || exit 1
+[ "$d" != "$(CDPATH= cd -- "$a" && pwd -P)" ] || {{ echo "The default and named Codex homes are the same directory" >&2; exit 1; }}
+for n in {entries}; do
+    src="$d/$n"; dst="$a/$n"
+    case "$n" in
+        {profile}) if [ ! -f "$src" ] && ! bound "$d/config.toml"; then src="$d/config.toml"
+            elif [ ! -e "$src" ]; then
+                if command -v python3 >/dev/null && [ "$(wc -c < "$d/config.toml")" -le {limit} ]; then
+                    tmp=$(mktemp "$d/.lite-permissions.XXXXXXXX") || exit 1
+                    if python3 - "$d/config.toml" {permissions} > "$tmp" <<'PYCODEX'
+import json, sys
+try: import tomllib
+except ImportError: sys.exit(1)
+def literal(v):
+    if isinstance(v, dict): return "{{" + ", ".join(json.dumps(k, ensure_ascii=False) + " = " + literal(x) for k, x in v.items()) + "}}"
+    if isinstance(v, list): return "[" + ", ".join(map(literal, v)) + "]"
+    return json.dumps(v, ensure_ascii=False, allow_nan=False)
+with open(sys.argv[1], "rb") as f: config = tomllib.load(f)
+for k in "{memory_models}".split(): config.get("memories", {{}}).pop(k, None)
+for k in sys.argv[2:]:
+    if k in config: print(k, "=", literal(config[k]))
+PYCODEX
+                    then ln "$tmp" "$src" 2>/dev/null || [ -f "$src" ] || exit 1; fi
+                    rm -f "$tmp"
+                fi
+            elif bound "$src"; then
+                if [ -L "$dst" ]; then rm -f "$dst" || exit 1; fi
+                continue
+            fi
+            if [ -L "$dst" ] && [ "$(readlink "$dst")" != "$src" ] && ! [ "$dst" -ef "$src" ]; then rm -f "$dst" || exit 1; fi;;
+        *.md) ;;
+        *) [ -d "$src" ] || mkdir -p "$src" || exit 1;;
+    esac
+    if [ "$n" = rules ] && {{ [ -e "$dst" ] || [ -L "$dst" ]; }} && ! [ "$dst" -ef "$src" ]; then
+        backup=$(mktemp -d "$a/.before-lite-sharing.XXXXXXXX") && mv "$dst" "$backup/rules" || [ ! -e "$dst" ] || [ "$dst" -ef "$src" ] || exit 1
+    fi
+    if [ ! -e "$dst" ] && [ ! -L "$dst" ]; then
+        if [ "$n" = {profile} ]; then ln -s "$src" "$dst" || [ "$dst" -ef "$src" ] || exit 1
+        else (cd "$a" && ln -s "$src" .) || [ "$dst" -ef "$src" ] || exit 1; fi
+    fi
+done
+"#, entries = shared_entries(agent).join(" "), profile = ACCOUNT_PROFILE_FILE, binding_keys = ACCOUNT_BINDINGS.join(" "), permissions = CODEX_PERMISSIONS.join(" "), memory_models = MEMORY_MODEL_KEYS.join(" "), limit = MAX_FILE_BYTES));
+            } else {
+                setup.push_str(&format!(
+                    "for n in {}; do [ -e \"$d/$n\" ] && ! [ -e \"$a/$n\" ] && ! [ -L \"$a/$n\" ] && ln -s \"$d/$n\" \"$a/$n\"; done; ",
+                    shared_entries(agent).join(" ")
+                ));
                 command.insert(1, "\"$@\"".into());
                 setup.push_str("g=\"${CLAUDE_CONFIG_DIR:-$HOME}/.claude.json\"; set --; grep -q '^  \"mcpServers\": {' \"$g\" 2>/dev/null && set -- --mcp-config \"$g\"; ");
             }
             setup.push_str(&format!("export {variable}=\"$a\"; "));
+        }
+        if launch.uses_account_profile() {
+            command.insert(1, "\"$@\"".into());
+            setup.push_str(&format!("set --; [ -L \"${{CODEX_HOME:-$HOME/.codex}}/{ACCOUNT_PROFILE_FILE}\" ] && set -- --profile {ACCOUNT_PROFILE}; "));
         }
         format!(
             "cd {} && exec \"${{SHELL:-/bin/sh}}\" -lc {}",

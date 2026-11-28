@@ -390,7 +390,7 @@ function AccountForm({
         <DialogDescription>
           {agent === "claude"
             ? "This account shares your Claude Code settings, skills, plugins, user MCP servers and history."
-            : "This account has its own Codex settings, sign-in and conversations. It shares your AGENTS.md, skills and rules."}
+            : "This account shares your Codex settings, permissions, instructions and skills. It keeps its own sign-in, conversations and generated memories."}
         </DialogDescription>
       </DialogHeader>
       <form
