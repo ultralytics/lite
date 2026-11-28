@@ -38,6 +38,7 @@ import {
   useRef,
   useState,
 } from "react";
+import { flushSync } from "react-dom";
 
 import { GitHubLogomark, ProviderIcon } from "@/brand-icons";
 import { Badge } from "@/components/ui/badge";
@@ -95,6 +96,7 @@ import {
   tilde,
 } from "@/types";
 
+const SourceEditor = lazy(() => import("@/source-editor"));
 const CodePreview = lazy(() => import("@/code-preview"));
 // The icon table is the file browser's, so it loads with the first tree rather than with the app; a
 // row keeps its icon's place while it does.
@@ -1004,6 +1006,7 @@ function FileViewer({
   onDraftChange: (contents: string) => void;
   onSave: () => Promise<void>;
 }) {
+  const find = useRef<() => void>(null);
   const [view, setView] = useState(fileView);
   const [discardOpen, setDiscardOpen] = useState(false);
   const dirty = draft !== source;
@@ -1028,6 +1031,14 @@ function FileViewer({
       aria-label={entry.name}
       tabIndex={-1}
       className="flex min-h-0 flex-1 flex-col gap-0 outline-none"
+      onKeyDownCapture={(event) => {
+        if (discardOpen || !find.current || !matchesShortcut(event.nativeEvent, "find")) return;
+        event.preventDefault();
+        event.stopPropagation();
+        // Show the source before focusing its search field, including when the field is already open.
+        if (renderable && view === "preview") flushSync(() => setView("source"));
+        find.current();
+      }}
       onKeyDown={(event) => previewKeyDown(event, closeFile, () => !saving && dirty && void onSave())}
     >
       <Dialog open={discardOpen} onOpenChange={setDiscardOpen}>
@@ -1104,11 +1115,11 @@ function FileViewer({
         <>
           <TabsContent value="source" keepMounted className="min-h-0 overflow-hidden">
             <Suspense fallback={<Loading label="Highlighting source…" />}>
-              <CodePreview
+              <SourceEditor
+                find={find}
                 path={entry.path}
                 source={draft}
                 baseline={baseline ?? undefined}
-                editable
                 fontSize={fontSize}
                 line={entry.line}
                 onChange={(contents) => {
