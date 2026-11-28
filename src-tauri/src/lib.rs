@@ -2008,10 +2008,10 @@ fn prepare_account_home(app: &AppHandle, agent: &str, account: &str) -> Result<P
             junction::create(&source, &link)
         } else {
             std::os::windows::fs::symlink_file(&source, &link).or_else(|e| {
-                if codex {
-                    Err(e)
-                } else {
+                if name != ACCOUNT_PROFILE_FILE && source.is_file() {
                     fs::hard_link(&source, &link)
+                } else {
+                    Err(e)
                 }
             })
         };
@@ -5647,7 +5647,9 @@ fn ssh_session_command(
                 let openai = posix_quote(
                     r#"^[[:space:]]*['"]?model_provider['"]?[[:space:]]*=[[:space:]]*('openai'|"openai")[[:space:]]*(#.*)?$"#,
                 );
-                setup.push_str(&format!(r#"bound() {{ [ -f "$1" ] && {{ [ "$(wc -c < "$1")" -gt {limit} ] || grep -E {bindings} "$1" | grep -qvE {openai}; }}; }}
+                // Root keys precede the first table. A multiline value can contain a line resembling a table.
+                setup.push_str(&format!(r#"root_keys() {{ if grep -qE "['\"]{{3}}" "$1"; then cat "$1"; else sed '/^[[:space:]]*\[/,$d' "$1"; fi; }}
+bound() {{ [ -f "$1" ] && {{ [ "$(wc -c < "$1")" -gt {limit} ] || root_keys "$1" | grep -E {bindings} | grep -qvE {openai}; }}; }}
 mkdir -p "$d" && d=$(CDPATH= cd -- "$d" && pwd -P) && [ "$d" != "$(CDPATH= cd -- "$a" && pwd -P)" ] || exit 1
 for n in {entries}; do
     src="$d/$n"; dst="$a/$n"
