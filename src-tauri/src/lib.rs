@@ -1907,6 +1907,7 @@ const ACCOUNT_BINDINGS: &[&str] = &[
 ];
 
 // Only portable preferences seed a new profile. The provider owns all credentials and routing.
+const MEMORY_MODEL_KEYS: [&str; 2] = ["extract_model", "consolidation_model"];
 const CODEX_PERMISSIONS: &[&str] = &[
     "approval_policy",
     "approvals_reviewer",
@@ -1966,19 +1967,7 @@ fn prepare_account_home(app: &AppHandle, agent: &str, account: &str) -> Result<P
         let mut source = shared.join(name);
         let directory = codex && name != ACCOUNT_PROFILE_FILE && !name.ends_with(".md");
         if name == ACCOUNT_PROFILE_FILE {
-            let base = shared.join("config.toml");
-            if !source.exists() {
-                if codex_account_bound(&base) {
-                    seed_codex_permissions(&base, &source)?;
-                } else {
-                    source = base;
-                }
-            } else if codex_account_bound(&source) {
-                return Err(format!(
-                    "Keep account and provider bindings outside {}",
-                    source.display()
-                ));
-            }
+            source = codex_profile_source(&shared)?;
         } else if directory {
             fs::create_dir_all(&source).map_err(|e| e.to_string())?;
         }
@@ -1996,7 +1985,6 @@ fn prepare_account_home(app: &AppHandle, agent: &str, account: &str) -> Result<P
                     return Err(error.to_string());
                 }
             } else if name == ACCOUNT_PROFILE_FILE
-                && fs::read_link(&link).is_ok()
                 && fs::read_link(&link).is_ok_and(|p| p != source)
                 && (source.canonicalize().is_err()
                     || link.canonicalize().ok() != source.canonicalize().ok())
@@ -2041,43 +2029,72 @@ fn prepare_account_home(app: &AppHandle, agent: &str, account: &str) -> Result<P
     Ok(home)
 }
 
-fn seed_codex_permissions(base: &Path, profile: &Path) -> Result<(), String> {
-    let mut contents = String::new();
-    fs::File::open(base)
-        .and_then(|file| file.take(MAX_FILE_BYTES + 1).read_to_string(&mut contents))
-        .map_err(|e| e.to_string())?;
-    if contents.len() > MAX_FILE_BYTES as usize {
-        return Ok(());
+// A portable base can be edited directly. A bound base seeds a separate profile once, so Codex
+// never enforces another sign-in's workspace or sends its model to another provider.
+fn codex_profile_source(shared: &Path) -> Result<PathBuf, String> {
+    let profile = shared.join(ACCOUNT_PROFILE_FILE);
+    let base = shared.join("config.toml");
+    let path = if profile.is_file() { &profile } else { &base };
+    if !path.exists() {
+        return Ok(base);
     }
-    let mut doc = contents
-        .parse::<toml_edit::DocumentMut>()
-        .map_err(|e| e.to_string())?;
+    let mut contents = Vec::new();
+    fs::File::open(path)
+        .and_then(|file| file.take(MAX_FILE_BYTES + 1).read_to_end(&mut contents))
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    if contents.len() > MAX_FILE_BYTES as usize {
+        return if path == &base {
+            Ok(profile)
+        } else {
+            Err(format!(
+                "{} exceeds the Codex profile size limit",
+                path.display()
+            ))
+        };
+    }
+    let parsed = std::str::from_utf8(&contents)
+        .map_err(|e| e.to_string())
+        .and_then(|s| {
+            s.parse::<toml_edit::DocumentMut>()
+                .map_err(|e| e.to_string())
+        });
+    let mut doc = match parsed {
+        Ok(doc) => doc,
+        Err(_) if path == &base => return Ok(profile),
+        Err(e) => return Err(format!("{}: {e}", path.display())),
+    };
+    let bound = ACCOUNT_BINDINGS.iter().any(|&key| {
+        doc.get(key)
+            .is_some_and(|value| key != "model_provider" || value.as_str() != Some("openai"))
+    });
+    if !bound {
+        return Ok(path.clone());
+    }
+    if path == &profile {
+        return Err(format!(
+            "Keep account and provider bindings outside {}",
+            path.display()
+        ));
+    }
     doc.as_table_mut()
         .retain(|key, _| CODEX_PERMISSIONS.contains(&key));
-    match AtomicFile::new(profile, atomicwrites::DisallowOverwrite)
+    if let Some(memory) = doc
+        .get_mut("memories")
+        .and_then(toml_edit::Item::as_table_like_mut)
+    {
+        for key in MEMORY_MODEL_KEYS {
+            memory.remove(key);
+        }
+    }
+    match AtomicFile::new(&profile, atomicwrites::DisallowOverwrite)
         .write(|file| file.write_all(doc.to_string().as_bytes()))
     {
-        Ok(()) => Ok(()),
+        Ok(()) => Ok(profile),
         Err(atomicwrites::Error::Internal(e)) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-            Ok(())
+            Ok(profile)
         }
         Err(e) => Err(e.to_string()),
     }
-}
-
-// Never hand a default account's workspace, authentication backend or model route to another
-// sign-in. A TOML Unicode escape can also spell a key, so use the separate profile in that case.
-fn codex_account_bound(path: &Path) -> bool {
-    codex_config_states(path, |line| {
-        line.split_once('=').is_some_and(|(key, _)| {
-            let key = key.trim();
-            ACCOUNT_BINDINGS.contains(&key.trim_matches(['\'', '"']))
-                || (key.starts_with('"')
-                    && key.ends_with('"')
-                    && !key.contains('.')
-                    && (key.contains(r"\u") || key.contains(r"\U")))
-        })
-    })
 }
 
 // The default account's `.claude.json`, which holds its user MCP servers beside its identity. It cannot
@@ -5625,14 +5642,18 @@ fn ssh_session_command(
             );
             if agent == "codex" {
                 let bindings = posix_quote(&format!(
-                    r#"^[[:space:]]*(['"]?({})['"]?|"[^".]*\\[uU][^"]*")[[:space:]]*="#,
+                    r#"^[[:space:]]*(['"]?({})['"]?|"[a-z_]*\\[uU][^"]*")[[:space:]]*="#,
                     ACCOUNT_BINDINGS.join("|")
                 ));
-                setup.push_str(&format!(r#"mkdir -p "$d" && d=$(CDPATH= cd -- "$d" && pwd -P) && [ "$d" != "$(CDPATH= cd -- "$a" && pwd -P)" ] || exit 1
+                let openai = posix_quote(
+                    r#"^[[:space:]]*['"]?model_provider['"]?[[:space:]]*=[[:space:]]*('openai'|"openai")[[:space:]]*(#.*)?$"#,
+                );
+                setup.push_str(&format!(r#"bound() {{ grep -E {bindings} "$1" 2>/dev/null | grep -qvE {openai}; }}
+mkdir -p "$d" && d=$(CDPATH= cd -- "$d" && pwd -P) && [ "$d" != "$(CDPATH= cd -- "$a" && pwd -P)" ] || exit 1
 for n in {entries}; do
     src="$d/$n"; dst="$a/$n"
     case "$n" in
-        {profile}) if [ ! -f "$src" ] && ! grep -Eq {bindings} "$d/config.toml" 2>/dev/null; then src="$d/config.toml"
+        {profile}) if [ ! -f "$src" ] && ! bound "$d/config.toml"; then src="$d/config.toml"
             elif [ ! -e "$src" ]; then
                 if command -v python3 >/dev/null && [ "$(wc -c < "$d/config.toml")" -le {limit} ]; then
                     tmp=$(mktemp "$d/.lite-permissions.XXXXXXXX") || exit 1
@@ -5645,13 +5666,14 @@ def literal(v):
     if isinstance(v, list): return "[" + ", ".join(map(literal, v)) + "]"
     return json.dumps(v, ensure_ascii=False, allow_nan=False)
 with open(sys.argv[1], "rb") as f: config = tomllib.load(f)
+for k in "{memory_models}".split(): config.get("memories", {{}}).pop(k, None)
 for k in sys.argv[2:]:
     if k in config: print(k, "=", literal(config[k]))
 PYCODEX
                     then ln "$tmp" "$src" 2>/dev/null || [ -f "$src" ] || exit 1; fi
                     rm -f "$tmp"
                 fi
-            elif grep -Eq {bindings} "$src" 2>/dev/null; then echo "Keep account and provider bindings outside $src" >&2; exit 1; fi
+            elif bound "$src"; then echo "Keep account and provider bindings outside $src" >&2; exit 1; fi
             if [ -L "$dst" ] && [ "$(readlink "$dst")" != "$src" ] && ! [ "$dst" -ef "$src" ]; then rm -f "$dst" || exit 1; fi;;
         *.md) ;;
         *) [ -d "$src" ] || mkdir -p "$src" || exit 1;;
@@ -5664,7 +5686,7 @@ PYCODEX
         else (cd "$a" && ln -s "$src" .) || [ "$dst" -ef "$src" ] || exit 1; fi
     fi
 done
-"#, entries = shared_entries(agent).join(" "), profile = ACCOUNT_PROFILE_FILE, permissions = CODEX_PERMISSIONS.join(" "), limit = MAX_FILE_BYTES));
+"#, entries = shared_entries(agent).join(" "), profile = ACCOUNT_PROFILE_FILE, permissions = CODEX_PERMISSIONS.join(" "), memory_models = MEMORY_MODEL_KEYS.join(" "), limit = MAX_FILE_BYTES));
             } else {
                 setup.push_str(&format!(
                     "for n in {}; do [ -e \"$d/$n\" ] && ! [ -e \"$a/$n\" ] && ! [ -L \"$a/$n\" ] && ln -s \"$d/$n\" \"$a/$n\"; done; ",
