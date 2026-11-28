@@ -1906,6 +1906,18 @@ const ACCOUNT_BINDINGS: &[&str] = &[
     "cli_auth_credentials_store",
 ];
 
+// Only portable preferences seed a new profile. The provider owns all credentials and routing.
+const CODEX_PERMISSIONS: &[&str] = &[
+    "approval_policy",
+    "approvals_reviewer",
+    "sandbox_mode",
+    "sandbox_workspace_write",
+    "default_permissions",
+    "permissions",
+    "projects",
+    "memories",
+];
+
 fn shared_entries(agent: &str) -> &'static [&'static str] {
     match agent {
         "claude" => &[
@@ -1955,8 +1967,12 @@ fn prepare_account_home(app: &AppHandle, agent: &str, account: &str) -> Result<P
         let directory = codex && name != ACCOUNT_PROFILE_FILE && !name.ends_with(".md");
         if name == ACCOUNT_PROFILE_FILE {
             let base = shared.join("config.toml");
-            if !source.exists() && !codex_account_bound(&base) {
-                source = base;
+            if !source.exists() {
+                if codex_account_bound(&base) {
+                    seed_codex_permissions(&base, &source)?;
+                } else {
+                    source = base;
+                }
             } else if codex_account_bound(&source) {
                 return Err(format!(
                     "Keep account and provider bindings outside {}",
@@ -2023,6 +2039,30 @@ fn prepare_account_home(app: &AppHandle, agent: &str, account: &str) -> Result<P
         }
     }
     Ok(home)
+}
+
+fn seed_codex_permissions(base: &Path, profile: &Path) -> Result<(), String> {
+    let mut contents = String::new();
+    fs::File::open(base)
+        .and_then(|file| file.take(MAX_FILE_BYTES + 1).read_to_string(&mut contents))
+        .map_err(|e| e.to_string())?;
+    if contents.len() > MAX_FILE_BYTES as usize {
+        return Ok(());
+    }
+    let mut doc = contents
+        .parse::<toml_edit::DocumentMut>()
+        .map_err(|e| e.to_string())?;
+    doc.as_table_mut()
+        .retain(|key, _| CODEX_PERMISSIONS.contains(&key));
+    match AtomicFile::new(profile, atomicwrites::DisallowOverwrite)
+        .write(|file| file.write_all(doc.to_string().as_bytes()))
+    {
+        Ok(()) => Ok(()),
+        Err(atomicwrites::Error::Internal(e)) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            Ok(())
+        }
+        Err(e) => Err(e.to_string()),
+    }
 }
 
 // Never hand a default account's workspace, authentication backend or model route to another
@@ -4612,7 +4652,7 @@ fn kimi_session_ids(app: &AppHandle, cwd: &Path) -> HashSet<String> {
 struct SessionCommand<'a> {
     agent: &'a str,
     provider: Option<&'a str>,
-    // The named Claude Code account the session signs in with; the default account has none.
+    // The named account the session signs in with; the default account has none.
     account: Option<&'a str>,
     model: Option<&'a str>,
     reasoning_effort: Option<&'a str>,
@@ -5592,7 +5632,26 @@ fn ssh_session_command(
 for n in {entries}; do
     src="$d/$n"; dst="$a/$n"
     case "$n" in
-        {profile}) if [ ! -f "$src" ] && ! grep -Eq {bindings} "$d/config.toml" 2>/dev/null; then src="$d/config.toml"; elif grep -Eq {bindings} "$src" 2>/dev/null; then echo "Keep account and provider bindings outside $src" >&2; exit 1; fi
+        {profile}) if [ ! -f "$src" ] && ! grep -Eq {bindings} "$d/config.toml" 2>/dev/null; then src="$d/config.toml"
+            elif [ ! -e "$src" ]; then
+                if command -v python3 >/dev/null && [ "$(wc -c < "$d/config.toml")" -le {limit} ]; then
+                    tmp=$(mktemp "$d/.lite-permissions.XXXXXXXX") || exit 1
+                    if python3 - "$d/config.toml" {permissions} > "$tmp" <<'PYCODEX'
+import json, sys
+try: import tomllib
+except ImportError: sys.exit(1)
+def literal(v):
+    if isinstance(v, dict): return "{{" + ", ".join(json.dumps(k, ensure_ascii=False) + " = " + literal(x) for k, x in v.items()) + "}}"
+    if isinstance(v, list): return "[" + ", ".join(map(literal, v)) + "]"
+    return json.dumps(v, ensure_ascii=False, allow_nan=False)
+with open(sys.argv[1], "rb") as f: config = tomllib.load(f)
+for k in sys.argv[2:]:
+    if k in config: print(k, "=", literal(config[k]))
+PYCODEX
+                    then ln "$tmp" "$src" 2>/dev/null || [ -f "$src" ] || exit 1; fi
+                    rm -f "$tmp"
+                fi
+            elif grep -Eq {bindings} "$src" 2>/dev/null; then echo "Keep account and provider bindings outside $src" >&2; exit 1; fi
             if [ -L "$dst" ] && [ "$(readlink "$dst")" != "$src" ] && ! [ "$dst" -ef "$src" ]; then rm -f "$dst" || exit 1; fi;;
         *.md) ;;
         *) [ -d "$src" ] || mkdir -p "$src" || exit 1;;
@@ -5605,7 +5664,7 @@ for n in {entries}; do
         else (cd "$a" && ln -s "$src" .) || [ "$dst" -ef "$src" ] || exit 1; fi
     fi
 done
-"#, entries = shared_entries(agent).join(" "), profile = ACCOUNT_PROFILE_FILE));
+"#, entries = shared_entries(agent).join(" "), profile = ACCOUNT_PROFILE_FILE, permissions = CODEX_PERMISSIONS.join(" "), limit = MAX_FILE_BYTES));
             } else {
                 setup.push_str(&format!(
                     "for n in {}; do [ -e \"$d/$n\" ] && ! [ -e \"$a/$n\" ] && ! [ -L \"$a/$n\" ] && ln -s \"$d/$n\" \"$a/$n\"; done; ",
