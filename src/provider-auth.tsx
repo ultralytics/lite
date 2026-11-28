@@ -1,5 +1,6 @@
 // Ultralytics 🚀 AGPL-3.0 License - https://ultralytics.com/license
 
+import { Dialog as BaseDialog } from "@base-ui/react/dialog";
 import { invoke } from "@tauri-apps/api/core";
 import { Check, ExternalLink, Eye, EyeOff } from "lucide-react";
 import { type ReactNode, useState, useSyncExternalStore } from "react";
@@ -332,7 +333,29 @@ export function ApiKeyDialog({
   );
 }
 
+export const createAccountDialog = () => BaseDialog.createHandle<AccountAgent>();
+
 export function AccountDialog({
+  handle,
+  onAdded,
+}: {
+  handle: BaseDialog.Handle<AccountAgent>;
+  onAdded: (agent: AccountAgent, account: string) => void;
+}) {
+  return (
+    <BaseDialog.Root handle={handle}>
+      {({ payload: agent }) =>
+        agent && (
+          <DialogContent className="sm:max-w-md">
+            <AccountForm agent={agent} onClose={() => handle.close()} onAdded={(name) => onAdded(agent, name)} />
+          </DialogContent>
+        )
+      }
+    </BaseDialog.Root>
+  );
+}
+
+function AccountForm({
   agent,
   onClose,
   onAdded,
@@ -351,67 +374,61 @@ export function AccountDialog({
       : accounts.includes(account)
         ? "That account is already added."
         : "";
-  function close() {
-    setName("");
-    onClose();
-  }
   function add() {
     if (!account || problem) return;
     setAccounts(agent, [...accounts, account]);
-    close();
+    onClose();
     onAdded(account);
   }
   return (
-    <Dialog open onOpenChange={(next) => !next && close()}>
-      <DialogContent className="sm:max-w-md">
-        <DialogHeader>
-          <DialogTitle className="flex items-center gap-2">
-            <ProviderIcon agent={agent} className="size-5" />
-            Add {agentLabel(agent)} account
-          </DialogTitle>
-          <DialogDescription>
-            {agent === "claude"
-              ? "This account shares your Claude Code settings, skills, plugins, user MCP servers and history."
-              : "Sign in to a ChatGPT workspace for this account. Codex keeps its sign-in and conversations in a separate folder."}
-          </DialogDescription>
-        </DialogHeader>
-        <form
-          className="space-y-1.5"
-          onSubmit={(event) => {
-            event.preventDefault();
-            add();
-          }}
-        >
-          <Input
-            autoFocus
-            value={name}
-            placeholder="e.g., work"
-            aria-label="Account name"
-            autoComplete="off"
-            spellCheck={false}
-            onChange={(event) => setName(event.target.value.toLowerCase())}
-          />
-          <p className={`text-xs ${problem ? "text-destructive" : "text-muted-foreground"}`}>
-            {problem || (
-              <>
-                {agentLabel(agent)} keeps its sign-in in{" "}
-                <span className="font-mono">
-                  ~/.{agent}-{account || "name"}
-                </span>
-                , on this computer and on SSH hosts.
-              </>
-            )}
-          </p>
-        </form>
-        <DialogFooter>
-          <Button type="button" variant="outline" onClick={close}>
-            Cancel
-          </Button>
-          <Button type="button" disabled={!account || Boolean(problem)} onClick={add}>
-            Add account
-          </Button>
-        </DialogFooter>
-      </DialogContent>
-    </Dialog>
+    <>
+      <DialogHeader>
+        <DialogTitle className="flex items-center gap-2">
+          <ProviderIcon agent={agent} className="size-5" />
+          Add {agentLabel(agent)} account
+        </DialogTitle>
+        <DialogDescription>
+          {agent === "claude"
+            ? "This account shares your Claude Code settings, skills, plugins, user MCP servers and history."
+            : "This account has its own Codex settings, sign-in and conversations. It shares your AGENTS.md, skills and rules."}
+        </DialogDescription>
+      </DialogHeader>
+      <form
+        className="space-y-1.5"
+        onSubmit={(event) => {
+          event.preventDefault();
+          add();
+        }}
+      >
+        <Input
+          autoFocus
+          value={name}
+          placeholder="e.g., work"
+          aria-label="Account name"
+          autoComplete="off"
+          spellCheck={false}
+          onChange={(event) => setName(event.target.value.toLowerCase())}
+        />
+        <p className={`text-xs ${problem ? "text-destructive" : "text-muted-foreground"}`}>
+          {problem || (
+            <>
+              {agentLabel(agent)} keeps its sign-in in{" "}
+              <span className="font-mono">
+                ~/.{agent}-{account || "name"}
+              </span>
+              , on this computer and on SSH hosts.
+            </>
+          )}
+        </p>
+      </form>
+      <DialogFooter>
+        <Button type="button" variant="outline" onClick={onClose}>
+          Cancel
+        </Button>
+        <Button type="button" disabled={!account || Boolean(problem)} onClick={add}>
+          Add account
+        </Button>
+      </DialogFooter>
+    </>
   );
 }

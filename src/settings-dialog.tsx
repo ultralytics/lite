@@ -44,10 +44,10 @@ import { Spinner } from "@/components/ui/spinner";
 import { Switch } from "@/components/ui/switch";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import {
-  type AccountAgent,
   AccountDialog,
   ApiKeyDialog,
   AUTH_PROVIDERS,
+  createAccountDialog,
   identityText,
   KEY_PROVIDERS,
   type KeyProvider,
@@ -256,7 +256,7 @@ export function SettingsDialog({
   const [fonts, setFonts] = useState<string[]>([]);
   // The vendor whose key is being added or replaced.
   const [keying, setKeying] = useState<KeyProvider>();
-  const [addingAccount, setAddingAccount] = useState<AccountAgent>();
+  const [accountDialog] = useState(createAccountDialog);
   const accounts = useAccounts();
   const [busy, setBusy] = useState("");
   const [error, setError] = useState("");
@@ -537,6 +537,26 @@ export function SettingsDialog({
               <Section
                 title="Sign-ins"
                 description="Each CLI keeps its own sign-in. Lite runs the sign-in and never reads it."
+                action={
+                  <DropdownMenu>
+                    <DropdownMenuTrigger
+                      render={
+                        <Button size="sm" variant="outline">
+                          <Plus />
+                          Add account
+                        </Button>
+                      }
+                    />
+                    <DropdownMenuContent align="end">
+                      {(["codex", "claude"] as const).map((agent) => (
+                        <DropdownMenuItem key={agent} onClick={() => accountDialog.openWithPayload(agent)}>
+                          <ProviderIcon agent={agent} className="size-4" />
+                          {agentLabel(agent)}
+                        </DropdownMenuItem>
+                      ))}
+                    </DropdownMenuContent>
+                  </DropdownMenu>
+                }
               >
                 {SIGN_INS.flatMap((option) =>
                   [
@@ -569,47 +589,31 @@ export function SettingsDialog({
                           )
                         }
                       >
+                        {account && (option.agent === "codex" || option.agent === "claude") && (
+                          <ActionIconButton
+                            size="icon-sm"
+                            className="hover:text-destructive"
+                            tooltip={`Forget this account. ~/.${option.agent}-${account} stays as it is.`}
+                            aria-label={`Forget the ${account} ${agentLabel(option.agent)} account`}
+                            onClick={() =>
+                              setAccounts(
+                                option.agent,
+                                accounts[option.agent].filter((name) => name !== account),
+                              )
+                            }
+                          >
+                            <Trash2 />
+                          </ActionIconButton>
+                        )}
                         <Button variant="outline" size="sm" onClick={() => onSignIn({ agent: option.agent, account })}>
                           {option.agent === "gemini" ? "Open" : signedIn ? "Sign in again" : "Sign in"}
                         </Button>
-                        {(option.agent === "codex" || option.agent === "claude") &&
-                          (account ? (
-                            <ActionIconButton
-                              size="icon-sm"
-                              className="hover:text-destructive"
-                              tooltip={`Forget this account. ~/.${option.agent}-${account} stays as it is.`}
-                              aria-label={`Forget the ${account} ${agentLabel(option.agent)} account`}
-                              onClick={() =>
-                                setAccounts(
-                                  option.agent,
-                                  accounts[option.agent].filter((name) => name !== account),
-                                )
-                              }
-                            >
-                              <Trash2 />
-                            </ActionIconButton>
-                          ) : (
-                            <ActionIconButton
-                              size="sm"
-                              tooltip={`Add ${agentLabel(option.agent)} account`}
-                              aria-label={`Add ${agentLabel(option.agent)} account`}
-                              onClick={() => setAddingAccount(option.agent)}
-                            >
-                              <Plus />
-                            </ActionIconButton>
-                          ))}
                       </Setting>
                     );
                   }),
                 )}
               </Section>
-              {addingAccount && (
-                <AccountDialog
-                  agent={addingAccount}
-                  onClose={() => setAddingAccount(undefined)}
-                  onAdded={(account) => onSignIn({ agent: addingAccount, account })}
-                />
-              )}
+              <AccountDialog handle={accountDialog} onAdded={(agent, account) => onSignIn({ agent, account })} />
               <ApiKeyDialog
                 provider={keying}
                 replacing={saved.some(({ option }) => option.id === keying?.id)}

@@ -46,6 +46,7 @@ import {
   AccountDialog,
   ApiKeyDialog,
   AUTH_PROVIDERS,
+  createAccountDialog,
   identityText,
   type KeyProvider,
   type ProviderAuth,
@@ -263,7 +264,7 @@ export function NewSessionDialog({
     localStorage.setItem(accountKey(agent), account);
     setPicked((previous) => ({ ...previous, [agent]: account }));
   }
-  const [addingAccount, setAddingAccount] = useState<AccountAgent>();
+  const [accountDialog] = useState(createAccountDialog);
   const [pickers, setPickers] = useState<CodexPicker[]>([]);
   const [codexChoices, setCodexChoices] = useState<Record<string, string>>({});
   function chooseCodex(key: string, value: string) {
@@ -1102,15 +1103,14 @@ export function NewSessionDialog({
                         const status = auth?.find((entry) => entry.name === agent && entry.account === (name || null));
                         const identity = !remote && !status?.keyHint ? status?.identity : null;
                         const label = name || "Default";
+                        const workspace = identity && identityText({ ...identity, email: null });
                         return (
                           <DropdownMenuRadioItem key={name} value={name}>
                             <span className="flex min-w-0 flex-1 flex-col">
-                              <span className="break-all">{identity?.email || label}</span>
+                              <span>{workspace || label}</span>
                               {identity ? (
-                                <span className="text-xs text-muted-foreground">
-                                  {[identityText({ ...identity, email: null }), identity.email && label]
-                                    .filter(Boolean)
-                                    .join(" · ")}
+                                <span className="break-words text-xs text-muted-foreground">
+                                  {[identity.email, workspace && label].filter(Boolean).join(" · ")}
                                 </span>
                               ) : remote ? null : (
                                 <span className="truncate text-xs text-muted-foreground">
@@ -1124,7 +1124,7 @@ export function NewSessionDialog({
                     </DropdownMenuRadioGroup>
                   </DropdownMenuGroup>
                   <DropdownMenuSeparator />
-                  <DropdownMenuItem onClick={() => setAddingAccount(agent)}>
+                  <DropdownMenuItem onClick={() => accountDialog.openWithPayload(agent)}>
                     <Plus aria-hidden="true" />
                     Add account…
                   </DropdownMenuItem>
@@ -1704,16 +1704,13 @@ export function NewSessionDialog({
             ) : null}
           </div>
         ) : null}
-        {addingAccount && (
-          <AccountDialog
-            agent={addingAccount}
-            onClose={() => setAddingAccount(undefined)}
-            onAdded={(account) => {
-              pickAccount(addingAccount, account);
-              void readProviderAuth().then(setAuth, (reason) => setError(String(reason)));
-            }}
-          />
-        )}
+        <AccountDialog
+          handle={accountDialog}
+          onAdded={(agent, account) => {
+            pickAccount(agent, account);
+            void readProviderAuth().then(setAuth, (reason) => setError(String(reason)));
+          }}
+        />
         <ApiKeyDialog
           provider={keyFor}
           replacing={false}
