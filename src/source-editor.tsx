@@ -19,11 +19,11 @@ import { EditorView, GutterMarker, gutter, keymap, type Panel } from "@codemirro
 import { tags } from "@lezer/highlight";
 import { basicSetup } from "codemirror";
 import { CaseSensitive, ChevronDown, ChevronUp, Regex, Replace, Search, WholeWord, X } from "lucide-react";
-import { useEffect, useRef, useState } from "react";
+import { type RefObject, useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 
 import { InputGroup, InputGroupAddon, InputGroupButton, InputGroupInput } from "@/components/ui/input-group";
-import { IS_MAC, matchesShortcut } from "@/shortcuts";
+import { IS_MAC } from "@/shortcuts";
 
 const editorHighlight = HighlightStyle.define([
   { tag: [tags.keyword, tags.bool, tags.null], color: "var(--syntax-keyword)" },
@@ -430,6 +430,7 @@ function EditorSearch({
 }
 
 export default function SourceEditor({
+  find,
   path,
   source,
   baseline,
@@ -437,6 +438,7 @@ export default function SourceEditor({
   line,
   onChange,
 }: {
+  find: RefObject<(() => void) | null>;
   path: string;
   source: string;
   baseline?: string;
@@ -632,6 +634,13 @@ export default function SourceEditor({
       }),
     });
     view.current = editor;
+    find.current = () => {
+      const field = editor.dom.querySelector<HTMLInputElement>("[main-field]");
+      if (field) {
+        field.focus();
+        field.select();
+      } else openSearchPanel(editor);
+    };
     editor.contentDOM.setAttribute("aria-label", `Edit ${path.split(/[\\/]/).pop() ?? path}`);
     let disposed = false;
     void LanguageDescription.matchFilename(editorLanguages, path)
@@ -642,36 +651,20 @@ export default function SourceEditor({
     // A file opened at a line starts with the cursor on it, scrolled to the middle.
     const at = initialLine.current && editor.state.doc.line(Math.min(initialLine.current, editor.state.doc.lines)).from;
     if (at) editor.dispatch({ selection: { anchor: at }, effects: EditorView.scrollIntoView(at, { y: "center" }) });
-    editor.focus();
     return () => {
       disposed = true;
+      find.current = null;
       view.current = null;
       editor.destroy();
     };
-  }, [path, baseline]);
+  }, [path, baseline, find]);
 
   useEffect(() => {
     if (fontSize !== undefined) view.current?.requestMeasure();
   }, [fontSize]);
 
   return (
-    <div
-      ref={parent}
-      className="size-full"
-      data-context-editor
-      style={{ fontSize }}
-      onKeyDownCapture={(event) => {
-        if (!view.current || !matchesShortcut(event.nativeEvent, "find")) return;
-        event.preventDefault();
-        event.stopPropagation();
-        // Open, the shortcut takes the field back and selects it, as the terminal's does.
-        const field = view.current.dom.querySelector<HTMLInputElement>("[main-field]");
-        if (field) {
-          field.focus();
-          field.select();
-        } else openSearchPanel(view.current);
-      }}
-    >
+    <div ref={parent} className="size-full" data-context-editor style={{ fontSize }}>
       <button
         type="button"
         className="hidden"

@@ -679,7 +679,30 @@ export function TerminalView({
   }, [sessionId]);
 
   useEffect(() => {
-    if (active) terminalRef.current?.focus();
+    const terminal = terminalRef.current;
+    if (!active || !terminal) return;
+    terminal.focus();
+
+    // Panel and app shortcuts run first. Moving focus on keydown lets the webview deliver the
+    // original text input to xterm, including the first character and keyboard composition.
+    const focusForTyping = (event: KeyboardEvent) => {
+      const target = event.target;
+      if (
+        event.defaultPrevented ||
+        event.metaKey ||
+        ((event.ctrlKey || (event.altKey && !IS_MAC)) && !event.getModifierState("AltGraph")) ||
+        (Array.from(event.key).length !== 1 && event.key !== "Dead" && event.keyCode !== 229) ||
+        !(target instanceof HTMLElement) ||
+        (target !== document.body && !target.closest("[data-zoom-panel]")) ||
+        target.isContentEditable ||
+        target.closest("input, textarea, select, [role=dialog], [role=menu]") ||
+        (event.key === " " && target.closest("button, [role=button], [role=tab]"))
+      )
+        return;
+      terminal.focus();
+    };
+    window.addEventListener("keydown", focusForTyping);
+    return () => window.removeEventListener("keydown", focusForTyping);
   }, [active]);
 
   useEffect(() => {

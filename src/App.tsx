@@ -2100,8 +2100,8 @@ function App() {
       } else return;
       event.preventDefault();
     }
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
+    document.addEventListener("keydown", onKeyDown);
+    return () => document.removeEventListener("keydown", onKeyDown);
   }, [openNewSession]);
 
   useEffect(() => {

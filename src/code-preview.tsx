@@ -22,15 +22,11 @@ import sql from "highlight.js/lib/languages/sql";
 import typescript from "highlight.js/lib/languages/typescript";
 import xml from "highlight.js/lib/languages/xml";
 import yaml from "highlight.js/lib/languages/yaml";
-import { type ImgHTMLAttributes, lazy, useEffect, useMemo, useRef, useState } from "react";
+import { type ImgHTMLAttributes, useEffect, useMemo, useRef, useState } from "react";
 import ReactMarkdown from "react-markdown";
 import rehypeRaw from "rehype-raw";
 import rehypeSanitize from "rehype-sanitize";
 import remarkGfm from "remark-gfm";
-
-// The editor is the heavier half of this file's imports and only an open file needs it, so it loads
-// when the first file is edited rather than with the first rendered Markdown.
-const SourceEditor = lazy(() => import("@/source-editor"));
 
 const languages = {
   bash,
@@ -231,22 +227,12 @@ export default function CodePreview({
   path,
   source,
   rendered = false,
-  editable = false,
-  baseline,
-  fontSize,
-  line,
-  onChange,
   onOpenPath,
   rootId,
 }: {
   path: string;
   source: string;
   rendered?: boolean;
-  editable?: boolean;
-  baseline?: string;
-  fontSize?: number;
-  line?: number;
-  onChange?: (source: string) => void;
   onOpenPath?: (path: string) => void;
   rootId?: string;
 }) {
@@ -265,9 +251,6 @@ export default function CodePreview({
         className="min-h-[calc(100vh-8rem)] w-full border-0 bg-white"
       />
     );
-  }
-  if (editable) {
-    return <SourceEditor {...{ path, source, baseline, fontSize, line, onChange }} />;
   }
   return (
     <pre className="flex min-h-full overflow-auto font-mono">
