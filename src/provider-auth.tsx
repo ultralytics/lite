@@ -145,7 +145,7 @@ export interface AccountIdentity {
 export function identityText({ email, organization, plan }: AccountIdentity): string {
   const tier = plan?.replace(/_/g, " ").replace(/\b\w/g, (letter) => letter.toUpperCase());
   const personal = plan && ["free", "go", "plus", "pro", "prolite", "promax", "max"].includes(plan);
-  return [personal ? "Personal" : organization, tier, email].filter(Boolean).join(" · ");
+  return [organization || (personal ? "Personal" : ""), tier, email].filter(Boolean).join(" · ");
 }
 
 export type AccountAgent = "claude" | "codex";

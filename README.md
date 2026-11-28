@@ -87,7 +87,7 @@ Install the provider CLIs you want to use:
 
 Open each provider in Lite and complete its normal sign-in once. Every CLI keeps credentials in its own local store, so later Lite sessions reuse the same authentication. Lite never reads or copies those stores. The new-session dialog installs a missing CLI for you, along with Git on a computer that lacks it, and GitHub sign-in installs the GitHub CLI.
 
-For multiple ChatGPT workspaces, open **Settings › Accounts › Sign-ins**, add a Codex account, and sign in to its workspace. In **New session**, open the Codex menu and choose **OpenAI**, then the email and workspace or plan. Each named account keeps its sign-in and conversations in `~/.codex-<name>`. On SSH hosts, sign in separately. Selecting DeepSeek or another model provider uses that provider’s own key and model settings.
+For multiple ChatGPT workspaces, open **Settings › Accounts › Sign-ins**, add a Codex account, and sign in to its workspace. In **New session**, open the Codex menu and choose **OpenAI**, then the email and workspace or plan. Each named account keeps its sign-in, Codex configuration and conversations in `~/.codex-<name>`. On SSH hosts, sign in separately. Selecting DeepSeek or another model provider uses that provider’s own key and model settings.
 
 Lite uses Antigravity CLI in place of Gemini CLI. Gemini CLI conversations remain in Gemini CLI; Antigravity starts its own conversations.
 

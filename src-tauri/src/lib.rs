@@ -1892,7 +1892,8 @@ fn account_folder(agent: &str, account: &str) -> Result<String, String> {
     }
 }
 
-// Share setup where possible. Codex owns its thread index and transcripts together in each home.
+// Codex config.toml can select another model provider or pin a ChatGPT workspace. Keep it and
+// the thread index with each sign-in, and share the provider-independent setup.
 fn shared_entries(agent: &str) -> &'static [&'static str] {
     match agent {
         "claude" => &[
@@ -1912,7 +1913,6 @@ fn shared_entries(agent: &str) -> &'static [&'static str] {
             "todos",
         ],
         "codex" => &[
-            "config.toml",
             "AGENTS.md",
             "rules",
             "skills",
@@ -3960,10 +3960,16 @@ fn claude_identity(app: &AppHandle, account: Option<&str>) -> Option<Option<Acco
     let status: serde_json::Value = serde_json::from_slice(&command.output().ok()?.stdout).ok()?;
     let text = |key: &str| status[key].as_str().map(str::to_owned);
     (status["loggedIn"] == true).then(|| {
+        let plan = text("subscriptionType");
+        // On a personal Claude plan orgName repeats the user's name.
+        let organization = match plan.as_deref() {
+            Some("team" | "enterprise") | None => text("orgName"),
+            _ => None,
+        };
         Some(AccountIdentity {
             email: Some(text("email")?),
-            organization: text("orgName"),
-            plan: text("subscriptionType"),
+            organization,
+            plan,
         })
     })
 }
