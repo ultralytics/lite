@@ -1963,19 +1963,6 @@ fn prepare_account_home(app: &AppHandle, agent: &str, account: &str) -> Result<P
                     source.display()
                 ));
             }
-            if !source.is_file() {
-                let mut options = fs::OpenOptions::new();
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::OpenOptionsExt;
-                    options.mode(0o600);
-                }
-                options
-                    .create(true)
-                    .append(true)
-                    .open(&source)
-                    .map_err(|e| e.to_string())?;
-            }
         } else if directory {
             fs::create_dir_all(&source).map_err(|e| e.to_string())?;
         }
@@ -1994,7 +1981,9 @@ fn prepare_account_home(app: &AppHandle, agent: &str, account: &str) -> Result<P
                 }
             } else if name == ACCOUNT_PROFILE_FILE
                 && fs::read_link(&link).is_ok()
-                && link.canonicalize().ok() != source.canonicalize().ok()
+                && fs::read_link(&link).is_ok_and(|p| p != source)
+                && (source.canonicalize().is_err()
+                    || link.canonicalize().ok() != source.canonicalize().ok())
             {
                 if let Err(error) = fs::remove_file(&link)
                     && error.kind() != std::io::ErrorKind::NotFound
@@ -2040,11 +2029,14 @@ fn prepare_account_home(app: &AppHandle, agent: &str, account: &str) -> Result<P
 // sign-in. A TOML Unicode escape can also spell a key, so use the separate profile in that case.
 fn codex_account_bound(path: &Path) -> bool {
     codex_config_states(path, |line| {
-        line.contains(r"\u")
-            || line.contains(r"\U")
-            || line.split_once('=').is_some_and(|(key, _)| {
-                ACCOUNT_BINDINGS.contains(&key.trim().trim_matches(['\'', '"']))
-            })
+        line.split_once('=').is_some_and(|(key, _)| {
+            let key = key.trim();
+            ACCOUNT_BINDINGS.contains(&key.trim_matches(['\'', '"']))
+                || (key.starts_with('"')
+                    && key.ends_with('"')
+                    && !key.contains('.')
+                    && (key.contains(r"\u") || key.contains(r"\U")))
+        })
     })
 }
 
@@ -4644,7 +4636,7 @@ fn antigravity_settings(title: &str, api_key: bool) -> String {
 impl SessionCommand<'_> {
     fn uses_account_profile(&self) -> bool {
         self.agent == "codex"
-            && codex_provider(self.provider).is_none()
+            && self.account.is_some()
             && !self.flags.iter().any(|flag| {
                 flag == "--profile" || flag.starts_with("--profile=") || flag.starts_with("-p")
             })
@@ -4756,10 +4748,9 @@ fn agent_command(app: &AppHandle, launch: &SessionCommand<'_>) -> Result<Command
                 }
             }
             if launch.uses_account_profile()
-                && account_home.as_ref().map_or_else(
-                    || codex_profile_exists(app, ACCOUNT_PROFILE),
-                    |home| home.join(ACCOUNT_PROFILE_FILE).is_symlink(),
-                )
+                && account_home
+                    .as_ref()
+                    .is_some_and(|home| home.join(ACCOUNT_PROFILE_FILE).is_symlink())
             {
                 command.args(["--profile", ACCOUNT_PROFILE]);
             }
@@ -5594,7 +5585,7 @@ fn ssh_session_command(
             );
             if agent == "codex" {
                 let bindings = posix_quote(&format!(
-                    r#"^[[:space:]]*['"]?({})['"]?[[:space:]]*=|\\[uU]"#,
+                    r#"^[[:space:]]*(['"]?({})['"]?|"[^".]*\\[uU][^"]*")[[:space:]]*="#,
                     ACCOUNT_BINDINGS.join("|")
                 ));
                 setup.push_str(&format!(r#"mkdir -p "$d" && d=$(CDPATH= cd -- "$d" && pwd -P) && [ "$d" != "$(CDPATH= cd -- "$a" && pwd -P)" ] || exit 1
@@ -5602,8 +5593,7 @@ for n in {entries}; do
     src="$d/$n"; dst="$a/$n"
     case "$n" in
         {profile}) if [ ! -f "$src" ] && ! grep -Eq {bindings} "$d/config.toml" 2>/dev/null; then src="$d/config.toml"; elif grep -Eq {bindings} "$src" 2>/dev/null; then echo "Keep account and provider bindings outside $src" >&2; exit 1; fi
-            [ -f "$src" ] || (umask 077; set -C; : > "$src") || [ -f "$src" ] || exit 1
-            if [ -L "$dst" ] && ! [ "$dst" -ef "$src" ]; then rm -f "$dst" || exit 1; fi;;
+            if [ -L "$dst" ] && [ "$(readlink "$dst")" != "$src" ] && ! [ "$dst" -ef "$src" ]; then rm -f "$dst" || exit 1; fi;;
         *.md) ;;
         *) [ -d "$src" ] || mkdir -p "$src" || exit 1;;
     esac
@@ -5628,8 +5618,7 @@ done
         }
         if launch.uses_account_profile() {
             command.insert(1, "\"$@\"".into());
-            let kind = if launch.account.is_some() { "-L" } else { "-f" };
-            setup.push_str(&format!("set --; [ {kind} \"${{CODEX_HOME:-$HOME/.codex}}/{ACCOUNT_PROFILE_FILE}\" ] && set -- --profile {ACCOUNT_PROFILE}; "));
+            setup.push_str(&format!("set --; [ -L \"${{CODEX_HOME:-$HOME/.codex}}/{ACCOUNT_PROFILE_FILE}\" ] && set -- --profile {ACCOUNT_PROFILE}; "));
         }
         format!(
             "cd {} && exec \"${{SHELL:-/bin/sh}}\" -lc {}",
