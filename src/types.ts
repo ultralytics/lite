@@ -11,7 +11,7 @@ export interface Session {
   createdAt?: number;
   agent: Agent;
   provider?: ModelProvider;
-  // The named Claude Code account the session signs in with, which keeps its own config folder; absent
+  // The named Claude Code or OpenAI account the session signs in with, which keeps its own config folder; absent
   // for the default account. Fixed at creation, since the conversation lives in that account's folder.
   account?: string;
   // Provider model chosen when the session was created; absent for providers that own model choice.
@@ -41,7 +41,7 @@ export interface Session {
   archivedAt?: number;
 }
 
-// Whose sign-in to run: a harness, and for Claude Code the named account, if any.
+// Whose sign-in to run: a harness, and for Claude Code or OpenAI the named account, if any.
 export type SignInTarget = Pick<Session, "agent" | "account">;
 
 const agentLabels: Record<Agent, string> = {

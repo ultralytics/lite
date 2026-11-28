@@ -42,15 +42,17 @@ import { toast } from "@/components/ui/toast";
 import { relativeAge, SearchInput } from "@/inspector";
 import { cn } from "@/lib/utils";
 import {
+  type AccountAgent,
+  AccountDialog,
   ApiKeyDialog,
   AUTH_PROVIDERS,
-  ClaudeAccountDialog,
+  identityText,
   type KeyProvider,
   type ProviderAuth,
   ProviderAuthDescription,
   providerName,
   readProviderAuth,
-  useClaudeAccounts,
+  useAccounts,
 } from "@/provider-auth";
 import { IS_MAC } from "@/shortcuts";
 import { type Agent, agentLabel, defaultSessionName, folderName, type Session, sessionLabel, tilde } from "@/types";
@@ -69,7 +71,7 @@ const CODEX_KEY = "lite.newSession.codexProvider.v1";
 const SOURCE_KEY = "lite.newSession.source.v1";
 const WORKTREE_KEY = "lite.newSession.worktree.v1";
 const FLAGS_KEY = "lite.newSession.flags.v1";
-const CLAUDE_ACCOUNT_KEY = "lite.newSession.claudeAccount.v1";
+const accountKey = (agent: AccountAgent) => `lite.newSession.${agent}Account.v1`;
 const SSH_HOST_KEY = "lite.newSession.sshHost.v1";
 // A Codex provider serving several models offers the choice here, remembered per provider so each keeps
 // its own model and thinking level. Rust owns which models and levels exist, because the catalog it hands
@@ -249,15 +251,19 @@ export function NewSessionDialog({
     const stored = localStorage.getItem(CODEX_KEY);
     return CODEX_CHOICES.find((option) => option.id === stored)?.id ?? CODEX_CHOICES[0].id;
   });
-  // The named Claude Code account new Claude sessions sign in with; one since forgotten is the default.
-  const accounts = useClaudeAccounts();
-  const [accountPicked, setAccountPicked] = useState(() => localStorage.getItem(CLAUDE_ACCOUNT_KEY) ?? "");
-  const claudeAccount = accounts.includes(accountPicked) ? accountPicked : undefined;
-  function pickAccount(account: string) {
-    localStorage.setItem(CLAUDE_ACCOUNT_KEY, account);
-    setAccountPicked(account);
+  const accounts = useAccounts();
+  const [picked, setPicked] = useState(() => ({
+    claude: localStorage.getItem(accountKey("claude")) ?? "",
+    codex: localStorage.getItem(accountKey("codex")) ?? "",
+  }));
+  function selectedAccount({ id }: Choice) {
+    return (id === "claude" || id === "codex") && accounts[id].includes(picked[id]) ? picked[id] : undefined;
   }
-  const [addingAccount, setAddingAccount] = useState(false);
+  function pickAccount(agent: AccountAgent, account: string) {
+    localStorage.setItem(accountKey(agent), account);
+    setPicked((previous) => ({ ...previous, [agent]: account }));
+  }
+  const [addingAccount, setAddingAccount] = useState<AccountAgent>();
   const [pickers, setPickers] = useState<CodexPicker[]>([]);
   const [codexChoices, setCodexChoices] = useState<Record<string, string>>({});
   function chooseCodex(key: string, value: string) {
@@ -724,7 +730,7 @@ export function NewSessionDialog({
         id: crypto.randomUUID(),
         agent: choice.agent,
         provider: choice.provider,
-        account: choice.agent === "claude" ? claudeAccount : undefined,
+        account: selectedAccount(choice),
         model: panel && codexChoices[modelKey(panel.id)],
         reasoningEffort: panel && codexChoices[levelKey(panel.id)],
         flags: sessionFlags,
@@ -915,7 +921,7 @@ export function NewSessionDialog({
     const unsupported = remoteUnsupported(remote, choice);
     const panel = pickers.find((picker) => picker.id === choice.id);
     const authProvider = "signIn" in choice ? choice : undefined;
-    const account = agent === "claude" ? claudeAccount : undefined;
+    const account = selectedAccount(choice);
     const authStatus = authProvider
       ? auth?.find((entry) => entry.name === authProvider.id && entry.account === (account ?? null))
       : undefined;
@@ -1009,7 +1015,7 @@ export function NewSessionDialog({
             {installing === choice.id ? "Updating…" : "Update"}
           </Button>
         ) : null}
-        {agent === "codex" ? (
+        {agent === "codex" || agent === "claude" ? (
           <DropdownMenu>
             <DropdownMenuTrigger
               render={
@@ -1017,38 +1023,40 @@ export function NewSessionDialog({
                   type="button"
                   variant="outline"
                   size="icon-sm"
-                  aria-label="Codex provider, model and thinking"
+                  aria-label={agent === "codex" ? "Codex provider, account, model and thinking" : "Claude Code account"}
                   disabled={busy}
                 >
                   <ChevronDown aria-hidden="true" />
                 </Button>
               }
             />
-            <DropdownMenuContent align="end" className="w-64">
-              <DropdownMenuGroup>
-                <DropdownMenuLabel>Provider</DropdownMenuLabel>
-                <DropdownMenuRadioGroup
-                  value={codexChoice.id}
-                  onValueChange={(id) => {
-                    localStorage.setItem(CODEX_KEY, id as string);
-                    setCodexId(id as string);
-                  }}
-                >
-                  {CODEX_CHOICES.map((option) => (
-                    <DropdownMenuRadioItem
-                      key={option.id}
-                      value={option.id}
-                      disabled={remoteUnsupported(remote, option)}
-                    >
-                      <ProviderIcon agent={option.agent} provider={option.provider} className="size-4" />
-                      <span className="flex-1">{providerName(option)}</span>
-                      {availability[option.id] && !availability[option.id]?.available ? (
-                        <span className="text-xs text-amber-600 dark:text-amber-400">Add key</span>
-                      ) : null}
-                    </DropdownMenuRadioItem>
-                  ))}
-                </DropdownMenuRadioGroup>
-              </DropdownMenuGroup>
+            <DropdownMenuContent align="end" className="w-80">
+              {agent === "codex" && (
+                <DropdownMenuGroup>
+                  <DropdownMenuLabel>Provider</DropdownMenuLabel>
+                  <DropdownMenuRadioGroup
+                    value={codexChoice.id}
+                    onValueChange={(id) => {
+                      localStorage.setItem(CODEX_KEY, id as string);
+                      setCodexId(id as string);
+                    }}
+                  >
+                    {CODEX_CHOICES.map((option) => (
+                      <DropdownMenuRadioItem
+                        key={option.id}
+                        value={option.id}
+                        disabled={remoteUnsupported(remote, option)}
+                      >
+                        <ProviderIcon agent={option.agent} provider={option.provider} className="size-4" />
+                        <span className="flex-1">{providerName(option)}</span>
+                        {availability[option.id] && !availability[option.id]?.available ? (
+                          <span className="text-xs text-amber-600 dark:text-amber-400">Add key</span>
+                        ) : null}
+                      </DropdownMenuRadioItem>
+                    ))}
+                  </DropdownMenuRadioGroup>
+                </DropdownMenuGroup>
+              )}
               {panel ? (
                 <>
                   <DropdownMenuSeparator />
@@ -1081,44 +1089,47 @@ export function NewSessionDialog({
                   </DropdownMenuGroup>
                 </>
               ) : null}
-            </DropdownMenuContent>
-          </DropdownMenu>
-        ) : agent === "claude" ? (
-          <DropdownMenu>
-            <DropdownMenuTrigger
-              render={
-                <Button type="button" variant="outline" size="icon-sm" aria-label="Claude Code account" disabled={busy}>
-                  <ChevronDown aria-hidden="true" />
-                </Button>
-              }
-            />
-            <DropdownMenuContent align="end" className="w-72">
-              <DropdownMenuGroup>
-                <DropdownMenuLabel>Account</DropdownMenuLabel>
-                <DropdownMenuRadioGroup value={account ?? ""} onValueChange={(value) => pickAccount(value as string)}>
-                  {["", ...accounts].map((name) => {
-                    const status = auth?.find((entry) => entry.name === "claude" && entry.account === (name || null));
-                    return (
-                      <DropdownMenuRadioItem key={name} value={name}>
-                        <span className="flex min-w-0 flex-1 flex-col">
-                          <span>{name || "Default"}</span>
-                          {/* The sign-in shown is this computer's; an SSH host keeps its own. */}
-                          {remote ? null : (
-                            <span className="truncate text-xs text-muted-foreground">
-                              <ProviderAuthDescription provider={AUTH_PROVIDERS.claude} status={status} />
+              {(choice.id === "codex" || choice.id === "claude") && (
+                <>
+                  {agent === "codex" && <DropdownMenuSeparator />}
+                  <DropdownMenuGroup>
+                    <DropdownMenuLabel>Account</DropdownMenuLabel>
+                    <DropdownMenuRadioGroup
+                      value={account ?? ""}
+                      onValueChange={(value) => pickAccount(agent, value as string)}
+                    >
+                      {["", ...accounts[agent]].map((name) => {
+                        const status = auth?.find((entry) => entry.name === agent && entry.account === (name || null));
+                        const identity = !remote && !status?.keyHint ? status?.identity : null;
+                        const label = name || "Default";
+                        return (
+                          <DropdownMenuRadioItem key={name} value={name}>
+                            <span className="flex min-w-0 flex-1 flex-col">
+                              <span className="break-all">{identity?.email || label}</span>
+                              {identity ? (
+                                <span className="text-xs text-muted-foreground">
+                                  {[identityText({ ...identity, email: null }), identity.email && label]
+                                    .filter(Boolean)
+                                    .join(" · ")}
+                                </span>
+                              ) : remote ? null : (
+                                <span className="truncate text-xs text-muted-foreground">
+                                  <ProviderAuthDescription provider={AUTH_PROVIDERS[agent]} status={status} />
+                                </span>
+                              )}
                             </span>
-                          )}
-                        </span>
-                      </DropdownMenuRadioItem>
-                    );
-                  })}
-                </DropdownMenuRadioGroup>
-              </DropdownMenuGroup>
-              <DropdownMenuSeparator />
-              <DropdownMenuItem onClick={() => setAddingAccount(true)}>
-                <Plus aria-hidden="true" />
-                Add account…
-              </DropdownMenuItem>
+                          </DropdownMenuRadioItem>
+                        );
+                      })}
+                    </DropdownMenuRadioGroup>
+                  </DropdownMenuGroup>
+                  <DropdownMenuSeparator />
+                  <DropdownMenuItem onClick={() => setAddingAccount(agent)}>
+                    <Plus aria-hidden="true" />
+                    Add account…
+                  </DropdownMenuItem>
+                </>
+              )}
             </DropdownMenuContent>
           </DropdownMenu>
         ) : null}
@@ -1693,14 +1704,16 @@ export function NewSessionDialog({
             ) : null}
           </div>
         ) : null}
-        <ClaudeAccountDialog
-          open={addingAccount}
-          onClose={() => setAddingAccount(false)}
-          onAdded={(account) => {
-            pickAccount(account);
-            void readProviderAuth().then(setAuth, (reason) => setError(String(reason)));
-          }}
-        />
+        {addingAccount && (
+          <AccountDialog
+            agent={addingAccount}
+            onClose={() => setAddingAccount(undefined)}
+            onAdded={(account) => {
+              pickAccount(addingAccount, account);
+              void readProviderAuth().then(setAuth, (reason) => setError(String(reason)));
+            }}
+          />
+        )}
         <ApiKeyDialog
           provider={keyFor}
           replacing={false}

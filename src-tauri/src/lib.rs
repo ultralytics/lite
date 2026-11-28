@@ -752,9 +752,13 @@ struct FileBrowserSettings {
 #[derive(Default)]
 struct ProviderSessions(Mutex<HashMap<String, String>>);
 
+#[derive(Default)]
+struct CodexServers(Mutex<HashMap<Option<String>, Arc<CodexServer>>>);
+
 struct CodexServer(Mutex<CodexServerState>);
 
 struct CodexServerState {
+    home: Option<PathBuf>,
     child: Option<std::process::Child>,
     endpoint: String,
 }
@@ -973,6 +977,7 @@ pub struct UsageWindow {
 #[derive(Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UsageSnapshot {
+    identity: Option<AccountIdentity>,
     model: Option<String>,
     reasoning: Option<String>,
     context_used_percent: Option<f64>,
@@ -1541,13 +1546,25 @@ fn load_provider_sessions(app: &AppHandle) -> ProviderSessions {
     ProviderSessions(Mutex::new(sessions))
 }
 
-fn ssh_provider_session_ids(root: &SshRoot, agent: &str) -> Result<HashSet<String>, String> {
+fn ssh_provider_home(agent: &str, account: Option<&str>) -> Result<String, String> {
+    let (variable, fallback) = provider_home_parts(agent).ok_or("Unknown session type")?;
+    Ok(match account {
+        Some(account) => format!("home=\"$HOME/{}\"", account_folder(agent, account)?),
+        None => format!("home=${{{variable}:-$HOME/{fallback}}}"),
+    })
+}
+
+fn ssh_provider_session_ids(
+    root: &SshRoot,
+    agent: &str,
+    account: Option<&str>,
+) -> Result<HashSet<String>, String> {
     let cwd = serde_json::to_string(&root.path).map_err(|error| error.to_string())?;
     let home_agent = agent.strip_suffix("-current").unwrap_or(agent);
-    let (variable, fallback) = provider_home_parts(home_agent).ok_or("Unknown session type")?;
+    let home = ssh_provider_home(home_agent, account)?;
     let script = match agent {
         "codex" => format!(
-            "home=${{{variable}:-$HOME/{fallback}}}; test -d \"$home/sessions\" || exit 0; find \"$home/sessions\" -type f -name 'rollout-*.jsonl' | sed -n {}",
+            "{home}; test -d \"$home/sessions\" || exit 0; find \"$home/sessions\" -type f -name 'rollout-*.jsonl' | sed -n {}",
             posix_quote(r"s/.*-\([0-9a-fA-F-]\{36\}\)\.jsonl$/\1/p"),
         ),
         "kimi" | "kimi-current" => {
@@ -1557,7 +1574,7 @@ fn ssh_provider_session_ids(root: &SshRoot, agent: &str) -> Result<HashSet<Strin
                 "-printf '%f\\n'"
             };
             format!(
-                "home=${{{variable}:-$HOME/{fallback}}}; index=\"$home/workspaces.json\"; test -f \"$index\" || exit 0; workspace=$(tr -d '\\n' < \"$index\" | sed 's/\"\\(wd_[a-z0-9._-]*_[0-9a-f]\\{{12\\}}\\)\"[[:space:]]*:/\\n\"\\1\":/g; s/\"root\"[[:space:]]*:[[:space:]]*/\"root\":/g' | grep -F -- {} | sed -n {} | head -n 1); sessions=\"$home/sessions/$workspace\"; test -n \"$workspace\" && test -d \"$sessions\" || exit 0; find \"$sessions\" -mindepth 1 -maxdepth 1 -type d {newest}",
+                "{home}; index=\"$home/workspaces.json\"; test -f \"$index\" || exit 0; workspace=$(tr -d '\\n' < \"$index\" | sed 's/\"\\(wd_[a-z0-9._-]*_[0-9a-f]\\{{12\\}}\\)\"[[:space:]]*:/\\n\"\\1\":/g; s/\"root\"[[:space:]]*:[[:space:]]*/\"root\":/g' | grep -F -- {} | sed -n {} | head -n 1); sessions=\"$home/sessions/$workspace\"; test -n \"$workspace\" && test -d \"$sessions\" || exit 0; find \"$sessions\" -mindepth 1 -maxdepth 1 -type d {newest}",
                 posix_quote(&format!("\"root\":{cwd}")),
                 posix_quote(r#"s/^"\(wd_[a-z0-9._-]*_[0-9a-f]\{12\}\)"[[:space:]]*:.*/\1/p"#),
             )
@@ -1586,11 +1603,7 @@ fn ssh_native_session_state(
     if !is_provider_session_id(id) {
         return Ok(RemoteSessionState::Missing);
     }
-    let (variable, fallback) = provider_home_parts(agent).ok_or("Unknown session type")?;
-    let home = match account {
-        Some(account) => format!("home=\"$HOME/{}\"", claude_account_folder(account)?),
-        None => format!("home=${{{variable}:-$HOME/{fallback}}}"),
-    };
+    let home = ssh_provider_home(agent, account)?;
     let script = match agent {
         "claude" => format!(
             "{home}; file=$(find -H \"$home/projects\" -type f -name {} -print -quit 2>/dev/null); if test -z \"$file\"; then printf 0; elif grep -m 1 -E -q -- '\"type\"[[:space:]]*:[[:space:]]*\"(user|assistant|system)\"' \"$file\"; then printf 2; else printf 1; fi",
@@ -1615,18 +1628,16 @@ fn ssh_native_session_state(
     }
 }
 
-fn load_codex_server(app: &AppHandle) -> Result<CodexServer, String> {
+fn codex_server(app: &AppHandle, account: Option<&str>) -> Result<Arc<CodexServer>, String> {
+    let servers = app.state::<CodexServers>();
+    let mut servers = servers.0.lock().map_err(|error| error.to_string())?;
+    let key = account.map(str::to_owned);
+    if let Some(server) = servers.get(&key) {
+        return Ok(Arc::clone(server));
+    }
+    let home = provider_home(app, "codex", account)?;
     let endpoint = if cfg!(unix) {
-        let home = std::env::var_os("CODEX_HOME")
-            .filter(|home| !home.is_empty())
-            .map(PathBuf::from)
-            .map(|home| home.canonicalize().map_err(|error| error.to_string()))
-            .unwrap_or_else(|| {
-                app.path()
-                    .home_dir()
-                    .map(|home| home.join(".codex"))
-                    .map_err(|error| error.to_string())
-            })?;
+        let home = home.canonicalize().unwrap_or_else(|_| home.clone());
         format!(
             "unix://{}",
             path_text(&home.join("app-server-control/app-server-control.sock"))
@@ -1634,10 +1645,13 @@ fn load_codex_server(app: &AppHandle) -> Result<CodexServer, String> {
     } else {
         String::new()
     };
-    Ok(CodexServer(Mutex::new(CodexServerState {
+    let server = Arc::new(CodexServer(Mutex::new(CodexServerState {
+        home: account.map(|_| home),
         child: None,
         endpoint,
-    })))
+    })));
+    servers.insert(key, Arc::clone(&server));
+    Ok(server)
 }
 
 fn write_atomic(path: &Path, contents: &[u8]) -> Result<(), String> {
@@ -1837,8 +1851,16 @@ fn provider_home_parts(agent: &str) -> Option<(&'static str, &'static str)> {
     }
 }
 
-fn provider_home(app: &AppHandle, agent: &str) -> Result<PathBuf, String> {
+fn provider_home(app: &AppHandle, agent: &str, account: Option<&str>) -> Result<PathBuf, String> {
     let (variable, fallback) = provider_home_parts(agent).ok_or("Unknown session type")?;
+    if let Some(account) = account {
+        let folder = account_folder(agent, account)?;
+        return app
+            .path()
+            .home_dir()
+            .map(|home| home.join(folder))
+            .map_err(|error| error.to_string());
+    }
     std::env::var_os(variable)
         .filter(|home| !home.is_empty())
         .map(PathBuf::from)
@@ -1853,10 +1875,11 @@ fn provider_home(app: &AppHandle, agent: &str) -> Result<PathBuf, String> {
         )
 }
 
-// A named Claude Code account is a config folder of its own in the home folder, `.claude-<name>`, where
-// Claude keeps that account's sign-in, settings and history apart from the default account's. The name
-// becomes a path here and on SSH hosts, so only characters safe in both are accepted.
-fn claude_account_folder(account: &str) -> Result<String, String> {
+// Account names become folder names both locally and inside quoted SSH commands.
+fn account_folder(agent: &str, account: &str) -> Result<String, String> {
+    if !matches!(agent, "codex" | "claude") {
+        return Err("This provider does not support named accounts".into());
+    }
     let mut characters = account.chars();
     if account.len() <= 32
         && characters
@@ -1866,51 +1889,49 @@ fn claude_account_folder(account: &str) -> Result<String, String> {
             character.is_ascii_lowercase() || character.is_ascii_digit() || "-_".contains(character)
         })
     {
-        Ok(format!(".claude-{account}"))
+        Ok(format!(".{agent}-{account}"))
     } else {
         Err("An account name uses lowercase letters, digits, - and _".into())
     }
 }
 
-fn claude_home(app: &AppHandle, account: Option<&str>) -> Result<PathBuf, String> {
-    let Some(account) = account else {
-        return provider_home(app, "claude");
-    };
-    let folder = claude_account_folder(account)?;
-    app.path()
-        .home_dir()
-        .map(|home| home.join(folder))
-        .map_err(|error| error.to_string())
+// Share setup where possible. Codex owns its thread index and transcripts together in each home.
+fn shared_entries(agent: &str) -> &'static [&'static str] {
+    match agent {
+        "claude" => &[
+            "settings.json",
+            "CLAUDE.md",
+            "rules",
+            "keybindings.json",
+            "agents",
+            "commands",
+            "skills",
+            "output-styles",
+            "plugins",
+            "projects",
+            "history.jsonl",
+            "file-history",
+            "plans",
+            "todos",
+        ],
+        "codex" => &[
+            "config.toml",
+            "AGENTS.md",
+            "rules",
+            "skills",
+            "agents",
+            "themes",
+            "prompts",
+        ],
+        _ => &[],
+    }
 }
 
-// What a named account shares with the default one: the user's configuration and history, so switching
-// accounts is like signing in again where they already work. The sign-in, the identity in `.claude.json`
-// and an organization's managed settings stay the account's own.
-const CLAUDE_SHARED: [&str; 14] = [
-    "settings.json",
-    "CLAUDE.md",
-    "rules",
-    "keybindings.json",
-    "agents",
-    "commands",
-    "skills",
-    "output-styles",
-    "plugins",
-    "projects",
-    "history.jsonl",
-    "file-history",
-    "plans",
-    "todos",
-];
-
-// A named account's folder, with the default folder's shared entries linked in, so one setup serves every
-// account. Claude writes through a link, so a change made on either account reaches both. An entry the
-// account already has is its own and is left alone.
-fn claude_account_home(app: &AppHandle, account: &str) -> Result<PathBuf, String> {
-    let home = claude_home(app, Some(account))?;
-    let shared = claude_home(app, None)?;
+fn prepare_account_home(app: &AppHandle, agent: &str, account: &str) -> Result<PathBuf, String> {
+    let home = provider_home(app, agent, Some(account))?;
+    let shared = provider_home(app, agent, None)?;
     fs::create_dir_all(&home).map_err(|error| error.to_string())?;
-    for name in CLAUDE_SHARED {
+    for name in shared_entries(agent) {
         let (source, link) = (shared.join(name), home.join(name));
         if !source.exists() || fs::symlink_metadata(&link).is_ok() {
             continue;
@@ -1975,7 +1996,7 @@ fn claude_transcript_has_messages(path: &Path) -> bool {
 // the conversation it moved to. Returns the id to launch and whether it names one to resume.
 fn claude_launch_id(app: &AppHandle, account: Option<&str>, session_id: &str) -> (String, bool) {
     let transcript = format!("{session_id}.jsonl");
-    let Some(project) = claude_home(app, account)
+    let Some(project) = provider_home(app, "claude", account)
         .ok()
         .and_then(|home| fs::read_dir(home.join("projects")).ok())
         .and_then(|projects| {
@@ -2012,7 +2033,7 @@ fn usage_directory(app: &AppHandle, account: Option<&str>) -> Result<PathBuf, St
     match account {
         Some(account) => Ok(directory
             .join("accounts")
-            .join(claude_account_folder(account)?)),
+            .join(account_folder("claude", account)?)),
         None => Ok(directory),
     }
 }
@@ -3032,6 +3053,9 @@ fn ensure_codex_server(server: &CodexServer, listen: &str) -> Result<(), String>
     {
         let mut login = Command::new(codex_executable()?);
         login.args(["login", "status"]);
+        if let Some(home) = &server.home {
+            login.env("CODEX_HOME", home);
+        }
         if let Some(path) = user_path() {
             login.env("PATH", path);
         }
@@ -3051,6 +3075,9 @@ fn ensure_codex_server(server: &CodexServer, listen: &str) -> Result<(), String>
         drop(listener);
     }
     let mut command = Command::new(codex_executable()?);
+    if let Some(home) = &server.home {
+        command.env("CODEX_HOME", home);
+    }
     #[cfg(unix)]
     command.args(["app-server", "--listen", listen]);
     #[cfg(windows)]
@@ -3190,56 +3217,71 @@ fn limit_label(window_minutes: Option<u64>) -> String {
     }
 }
 
+fn codex_account_requests(
+    app: &AppHandle,
+    account: Option<&str>,
+    requests: &[(u64, &str, serde_json::Value)],
+) -> Result<HashMap<u64, serde_json::Value>, String> {
+    let home = account
+        .map(|name| provider_home(app, "codex", Some(name)))
+        .transpose()?;
+    // Token refresh on a shared server refuses workspace changes. A fresh process reads
+    // the current login without Lite accessing credentials or disturbing active sessions.
+    #[cfg(unix)]
+    let socket_directory = {
+        use std::os::unix::fs::DirBuilderExt;
+        let directory = Path::new("/tmp")
+            .canonicalize()
+            .map_err(|error| error.to_string())?
+            .join(format!("lite-{}", uuid::Uuid::new_v4()));
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&directory)
+            .map_err(|error| error.to_string())?;
+        directory
+    };
+    #[cfg(unix)]
+    let socket_path = socket_directory.join("usage.sock");
+    #[cfg(unix)]
+    let endpoint = format!("unix://{}", path_text(&socket_path));
+    #[cfg(windows)]
+    let endpoint = String::new();
+    let account_server = CodexServer(Mutex::new(CodexServerState {
+        home,
+        child: None,
+        endpoint: endpoint.clone(),
+    }));
+    let result = ensure_codex_server(&account_server, &endpoint).and_then(|()| {
+        let server = account_server.0.lock().map_err(|error| error.to_string())?;
+        codex_requests_once(&server.endpoint, requests)
+    });
+    stop_codex_server(&account_server);
+    #[cfg(unix)]
+    let _ = fs::remove_dir_all(socket_directory);
+    result
+}
+
 fn codex_usage(
-    server: &CodexServer,
+    app: &AppHandle,
     thread_id: Option<&str>,
-    account: bool,
+    openai: bool,
+    account: Option<&str>,
 ) -> Result<UsageSnapshot, String> {
     let mut responses = HashMap::new();
-    if account {
-        // Token refresh on a shared server refuses workspace changes. A fresh process reads
-        // the current login without Lite accessing credentials or disturbing active sessions.
-        #[cfg(unix)]
-        let socket_directory = {
-            use std::os::unix::fs::DirBuilderExt;
-            let directory = Path::new("/tmp")
-                .canonicalize()
-                .map_err(|error| error.to_string())?
-                .join(format!("lite-{}", uuid::Uuid::new_v4()));
-            fs::DirBuilder::new()
-                .mode(0o700)
-                .create(&directory)
-                .map_err(|error| error.to_string())?;
-            directory
-        };
-        #[cfg(unix)]
-        let socket_path = socket_directory.join("usage.sock");
-        #[cfg(unix)]
-        let endpoint = format!("unix://{}", path_text(&socket_path));
-        #[cfg(windows)]
-        let endpoint = String::new();
-        let account_server = CodexServer(Mutex::new(CodexServerState {
-            child: None,
-            endpoint: endpoint.clone(),
-        }));
-        let result = ensure_codex_server(&account_server, &endpoint).and_then(|()| {
-            let server = account_server.0.lock().map_err(|error| error.to_string())?;
-            codex_requests_once(
-                &server.endpoint,
-                &[
-                    (1, "account/rateLimits/read", serde_json::json!({})),
-                    (2, "account/usage/read", serde_json::json!({})),
-                ],
-            )
-        });
-        stop_codex_server(&account_server);
-        #[cfg(unix)]
-        let _ = fs::remove_dir_all(socket_directory);
-        responses.extend(result?);
+    if openai {
+        responses.extend(codex_account_requests(
+            app,
+            account,
+            &[
+                (1, "account/rateLimits/read", serde_json::json!({})),
+                (2, "account/usage/read", serde_json::json!({})),
+                (4, "account/read", serde_json::json!({})),
+            ],
+        )?);
     }
     if let Some(thread_id) = thread_id {
         responses.extend(codex_requests(
-            server,
+            codex_server(app, account)?.as_ref(),
             &[(
                 3,
                 "thread/read",
@@ -3321,6 +3363,9 @@ fn codex_usage(
     banked_reset_expiries.sort_by_key(|expiry| expiry.unwrap_or(u64::MAX));
     Ok(UsageSnapshot {
         // Codex reports the model and effort the thread is configured with now, not those of a past turn.
+        identity: responses
+            .get(&4)
+            .and_then(|response| codex_identity(response).1),
         model: text("model"),
         reasoning: text("reasoningEffort"),
         lifetime_tokens: summary
@@ -3393,6 +3438,7 @@ async fn record_codex_session(
     run_id: String,
     root_id: String,
     title: String,
+    account: Option<String>,
 ) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || {
         let identity = title
@@ -3419,9 +3465,9 @@ async fn record_codex_session(
         let id = {
             let roots = app.state::<Roots>();
             let ids = if let Some(root) = ssh_root(&roots, &root_id)? {
-                ssh_provider_session_ids(&root, "codex")?
+                ssh_provider_session_ids(&root, "codex", account.as_deref())?
             } else {
-                codex_thread_ids(&app.state::<CodexServer>(), prefix)?
+                codex_thread_ids(codex_server(&app, account.as_deref())?.as_ref(), prefix)?
             };
             let mut matching = ids.iter().filter(|id| id.starts_with(prefix));
             let Some(id) = matching.next() else {
@@ -3527,7 +3573,12 @@ async fn fork_source(
                 .then_some(id)
             }
             ("codex", None) => match known {
-                Some(thread) if codex_thread_resumable(&app.state::<CodexServer>(), &thread)? => {
+                Some(thread)
+                    if codex_thread_resumable(
+                        codex_server(&app, account.as_deref())?.as_ref(),
+                        &thread,
+                    )? =>
+                {
                     Some(thread)
                 }
                 _ => None,
@@ -3889,12 +3940,11 @@ fn write_api_keys(app: &AppHandle, keys: &HashMap<String, String>) -> Result<(),
         .map_err(|error| error.to_string())
 }
 
-// Who a Claude Code account is signed in as. One email can belong to a personal plan and to a team's,
-// so the organization and plan are what tell two such accounts apart.
-#[derive(Serialize)]
+// One email can sign in to several workspaces.
+#[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
-struct ClaudeIdentity {
-    email: String,
+struct AccountIdentity {
+    email: Option<String>,
     organization: Option<String>,
     plan: Option<String>,
 }
@@ -3902,7 +3952,7 @@ struct ClaudeIdentity {
 // Claude Code reports its own sign-in, per config folder, so a named account is asked the same way as
 // the default one and Lite never looks where either keeps its credentials. Signed in through a key, Claude
 // names no one, so the identity inside is only there for an account sign-in.
-fn claude_identity(app: &AppHandle, account: Option<&str>) -> Option<Option<ClaudeIdentity>> {
+fn claude_identity(app: &AppHandle, account: Option<&str>) -> Option<Option<AccountIdentity>> {
     let mut command = Command::new(resolve_executable("claude")?);
     command
         .args(["auth", "status", "--json"])
@@ -3910,18 +3960,39 @@ fn claude_identity(app: &AppHandle, account: Option<&str>) -> Option<Option<Clau
         .stdin(Stdio::null())
         .stderr(Stdio::null());
     if let Some(account) = account {
-        command.env("CLAUDE_CONFIG_DIR", claude_home(app, Some(account)).ok()?);
+        command.env(
+            "CLAUDE_CONFIG_DIR",
+            provider_home(app, "claude", Some(account)).ok()?,
+        );
     }
     // Signed out exits with an error, still printing the same summary.
     let status: serde_json::Value = serde_json::from_slice(&command.output().ok()?.stdout).ok()?;
     let text = |key: &str| status[key].as_str().map(str::to_owned);
     (status["loggedIn"] == true).then(|| {
-        Some(ClaudeIdentity {
-            email: text("email")?,
+        Some(AccountIdentity {
+            email: Some(text("email")?),
             organization: text("orgName"),
             plan: text("subscriptionType"),
         })
     })
+}
+
+fn codex_identity(
+    response: &serde_json::Value,
+) -> (Option<CliAuthMethod>, Option<AccountIdentity>) {
+    let account = &response["account"];
+    match account["type"].as_str() {
+        Some("chatgpt") => (
+            Some(CliAuthMethod::Provider),
+            Some(AccountIdentity {
+                email: account["email"].as_str().map(str::to_owned),
+                organization: account["workspaceName"].as_str().map(str::to_owned),
+                plan: account["planType"].as_str().map(str::to_owned),
+            }),
+        ),
+        Some("apiKey") => (Some(CliAuthMethod::ApiKey), None),
+        _ => (None, None),
+    }
 }
 
 // The usage panel names the account a session's limits belong to.
@@ -3929,7 +4000,7 @@ fn claude_identity(app: &AppHandle, account: Option<&str>) -> Option<Option<Clau
 async fn claude_account(
     app: AppHandle,
     account: Option<String>,
-) -> Result<Option<ClaudeIdentity>, String> {
+) -> Result<Option<AccountIdentity>, String> {
     tauri::async_runtime::spawn_blocking(move || {
         claude_identity(&app, account.as_deref()).flatten()
     })
@@ -3955,7 +4026,7 @@ fn key_hint(key: &str) -> String {
 
 fn kimi_auth(app: &AppHandle) -> Option<CliAuthMethod> {
     let home = kimi_home(app).ok()?;
-    // As with Codex, check only whether the CLI has stored its sign-in.
+    // Check only whether Kimi has stored its sign-in.
     if home.join("credentials/kimi-code.json").is_file() {
         return Some(CliAuthMethod::Provider);
     }
@@ -3978,9 +4049,6 @@ fn kimi_auth(app: &AppHandle) -> Option<CliAuthMethod> {
 
 fn cli_auth(app: &AppHandle, name: &str) -> Option<CliAuthMethod> {
     match name {
-        "codex" => codex_home(app)
-            .is_ok_and(|home| home.join("auth.json").is_file())
-            .then_some(CliAuthMethod::Provider),
         name if CODEX_PROVIDERS.iter().any(|provider| provider.id == name) => {
             let provider = codex_provider(Some(name))?;
             (codex_profile_exists(app, provider.codex_key)
@@ -3999,16 +4067,18 @@ fn cli_auth(app: &AppHandle, name: &str) -> Option<CliAuthMethod> {
 #[serde(rename_all = "camelCase")]
 struct ProviderAuth {
     name: String,
-    // A named Claude Code account's own entry, after the default account's.
+    // None identifies the default sign-in.
     account: Option<String>,
     key_hint: Option<String>,
     cli_auth_method: Option<CliAuthMethod>,
-    // Who Claude Code is signed in as, so accounts can be told apart.
-    identity: Option<ClaudeIdentity>,
+    identity: Option<AccountIdentity>,
 }
 
 #[tauri::command]
-async fn provider_auth(app: AppHandle, accounts: Vec<String>) -> Result<Vec<ProviderAuth>, String> {
+async fn provider_auth(
+    app: AppHandle,
+    accounts: HashMap<String, Vec<String>>,
+) -> Result<Vec<ProviderAuth>, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let keys = load_api_keys(&app);
         let entry = |name: &'static str, account: Option<String>| {
@@ -4018,6 +4088,15 @@ async fn provider_auth(app: AppHandle, accounts: Vec<String>) -> Result<Vec<Prov
                     identity.is_some().then_some(CliAuthMethod::Provider),
                     identity.flatten(),
                 )
+            } else if name == "codex" {
+                codex_account_requests(
+                    &app,
+                    account.as_deref(),
+                    &[(1, "account/read", serde_json::json!({}))],
+                )
+                .ok()
+                .and_then(|responses| responses.get(&1).map(codex_identity))
+                .unwrap_or_default()
             } else {
                 (cli_auth(&app, name), None)
             };
@@ -4041,11 +4120,14 @@ async fn provider_auth(app: AppHandle, accounts: Vec<String>) -> Result<Vec<Prov
                 .copied()
                 .chain(["qwen"])
                 .map(|name| (name, None))
-                .chain(
+                .chain(["claude", "codex"].into_iter().flat_map(|name| {
                     accounts
+                        .get(name)
                         .into_iter()
-                        .map(|account| ("claude", Some(account))),
-                )
+                        .flatten()
+                        .cloned()
+                        .map(move |account| (name, Some(account)))
+                }))
                 .map(|(name, account)| scope.spawn(|| entry(name, account)))
                 .collect::<Vec<_>>()
                 .into_iter()
@@ -4256,7 +4338,7 @@ fn check_session_flags(agent: String, flags: String) -> Result<(), String> {
 }
 
 fn codex_home(app: &AppHandle) -> Result<PathBuf, String> {
-    provider_home(app, "codex")
+    provider_home(app, "codex", None)
 }
 
 // Whether Codex's own configuration states something, asked line by line so the file is never parsed
@@ -4300,7 +4382,7 @@ fn codex_profile_exists(app: &AppHandle, provider: &str) -> bool {
 }
 
 fn qwen_home(app: &AppHandle) -> Result<PathBuf, String> {
-    provider_home(app, "qwen")
+    provider_home(app, "qwen", None)
 }
 
 fn qwen_session_path(app: &AppHandle, session_id: &str) -> Option<PathBuf> {
@@ -4315,7 +4397,7 @@ fn qwen_session_path(app: &AppHandle, session_id: &str) -> Option<PathBuf> {
 }
 
 fn kimi_home(app: &AppHandle) -> Result<PathBuf, String> {
-    provider_home(app, "kimi")
+    provider_home(app, "kimi", None)
 }
 
 fn kimi_context(app: &AppHandle, session_id: &str) -> Option<UsageSnapshot> {
@@ -4582,9 +4664,12 @@ fn agent_command(app: &AppHandle, launch: &SessionCommand<'_>) -> Result<Command
     }
     // A named account is there for its own sign-in, so the key Lite holds stays with the default account.
     if let Some(account) = launch.account {
-        command.env("CLAUDE_CONFIG_DIR", claude_account_home(app, account)?);
+        let (variable, _) = provider_home_parts(agent).ok_or("Unknown session type")?;
+        command.env(variable, prepare_account_home(app, agent, account)?);
         // Lite's `--settings` always follows, ending this option's list of files.
-        if let Some(config) = claude_global_config(app) {
+        if agent == "claude"
+            && let Some(config) = claude_global_config(app)
+        {
             command.args(["--mcp-config", &path_text(&config)]);
         }
     }
@@ -4636,7 +4721,8 @@ fn login_command(
         command.env("PATH", path);
     }
     if let Some(account) = account {
-        command.env("CLAUDE_CONFIG_DIR", claude_account_home(app, account)?);
+        let (variable, _) = provider_home_parts(agent).ok_or("Unknown session type")?;
+        command.env(variable, prepare_account_home(app, agent, account)?);
     }
     Ok(command)
 }
@@ -5380,26 +5466,26 @@ fn ssh_session_command(
             .iter()
             .map(|argument| posix_quote(argument))
             .collect::<Vec<_>>();
-        // The host shares the account's entries as `claude_account_home` does, and passes the default
-        // account's MCP servers through "$@" when its `.claude.json` has them: Claude writes top-level
-        // keys two spaces in, and a file written otherwise only goes unshared. It runs after the login
-        // shell's own startup files, so a profile that sets the variable names the default folder and
-        // cannot override the account.
-        let account = match launch.account {
-            Some(account) => {
+        // A login profile may set the default home. Select the account after the profile runs.
+        let mut setup = String::new();
+        if let Some(account) = launch.account {
+            let agent = launch.agent;
+            let folder = account_folder(agent, account)?;
+            let (variable, fallback) = provider_home_parts(agent).ok_or("Unknown session type")?;
+            setup = format!(
+                "d=\"${{{variable}:-$HOME/{fallback}}}\"; a=\"$HOME/{folder}\"; mkdir -p \"$a\" || exit 1; for n in {}; do [ -e \"$d/$n\" ] && ! [ -e \"$a/$n\" ] && ! [ -L \"$a/$n\" ] && ln -s \"$d/$n\" \"$a/$n\"; done; ",
+                shared_entries(agent).join(" ")
+            );
+            if agent == "claude" {
                 command.insert(1, "\"$@\"".into());
-                format!(
-                    "d=\"${{CLAUDE_CONFIG_DIR:-$HOME/.claude}}\"; g=\"${{CLAUDE_CONFIG_DIR:-$HOME}}/.claude.json\"; a=\"$HOME/{}\"; mkdir -p \"$a\"; for n in {}; do [ -e \"$d/$n\" ] && ! [ -e \"$a/$n\" ] && ! [ -L \"$a/$n\" ] && ln -s \"$d/$n\" \"$a/$n\"; done; export CLAUDE_CONFIG_DIR=\"$a\"; set --; grep -q '^  \"mcpServers\": {{' \"$g\" 2>/dev/null && set -- --mcp-config \"$g\"; ",
-                    claude_account_folder(account)?,
-                    CLAUDE_SHARED.join(" ")
-                )
+                setup.push_str("g=\"${CLAUDE_CONFIG_DIR:-$HOME}/.claude.json\"; set --; grep -q '^  \"mcpServers\": {' \"$g\" 2>/dev/null && set -- --mcp-config \"$g\"; ");
             }
-            None => String::new(),
-        };
+            setup.push_str(&format!("export {variable}=\"$a\"; "));
+        }
         format!(
             "cd {} && exec \"${{SHELL:-/bin/sh}}\" -lc {}",
             posix_quote(&root.path),
-            posix_quote(&format!("{account}exec {}", command.join(" ")))
+            posix_quote(&format!("{setup}exec {}", command.join(" ")))
         )
     };
     // SSH does not forward the local PTY environment to the remote shell.
@@ -5447,7 +5533,6 @@ async fn spawn_session(
     sessions: State<'_, Sessions>,
     roots: State<'_, Roots>,
     provider_sessions: State<'_, ProviderSessions>,
-    codex_server: State<'_, CodexServer>,
     output: Channel<InvokeResponseBody>,
     launch: SessionLaunch,
 ) -> Result<Option<String>, String> {
@@ -5472,6 +5557,14 @@ async fn spawn_session(
         cols,
         rows,
     } = launch;
+    if account.is_some()
+        && !matches!(
+            (agent.as_str(), provider.as_deref()),
+            ("claude", _) | ("codex", None | Some("openai"))
+        )
+    {
+        return Err("Named accounts require Claude Code or Codex with OpenAI".into());
+    }
     let flags = session_flags(&agent, flags.as_deref())?;
     let root = roots
         .0
@@ -5627,8 +5720,9 @@ async fn spawn_session(
         && let Some(root) = ssh.clone()
     {
         let discovery_agent = agent.clone();
+        let discovery_account = account.clone();
         tauri::async_runtime::spawn_blocking(move || {
-            ssh_provider_session_ids(&root, &discovery_agent)
+            ssh_provider_session_ids(&root, &discovery_agent, discovery_account.as_deref())
         })
         .await
         .ok()
@@ -5662,7 +5756,9 @@ async fn spawn_session(
         && !signing_in
         && agent == "codex"
         && let Some(thread_id) = provider_session_id.as_deref()
-        && !codex_thread_resumable(&codex_server, thread_id).unwrap_or(true)
+        && !codex_server(&app, account.as_deref())
+            .and_then(|server| codex_thread_resumable(&server, thread_id))
+            .unwrap_or(true)
     {
         update_provider_session(&app, &provider_sessions, &session_id, None)?;
         provider_session_id = None;
@@ -5841,7 +5937,7 @@ async fn spawn_session(
             let mut wait = Duration::from_secs(1);
             loop {
                 let current = if let Some(root) = discovery_ssh.as_ref() {
-                    ssh_provider_session_ids(root, "kimi-current")
+                    ssh_provider_session_ids(root, "kimi-current", None)
                 } else {
                     Ok(kimi_current_session(&discovery_app, &cwd)
                         .into_iter()
@@ -8078,14 +8174,15 @@ async fn read_usage(
             "codex" => {
                 // Custom providers have local thread context but do not bill OpenAI, so omit only the
                 // account requests rather than omitting the whole session.
-                let account = codex_provider(provider.as_deref()).is_none();
-                if !account && provider_session_id.is_none() {
+                let openai = codex_provider(provider.as_deref()).is_none();
+                if !openai && provider_session_id.is_none() {
                     return Ok(None);
                 }
                 codex_usage(
-                    &app.state::<CodexServer>(),
+                    &app,
                     provider_session_id.as_deref(),
-                    account,
+                    openai,
+                    account.as_deref(),
                 )
                 .map(Some)
             }
@@ -8116,7 +8213,11 @@ fn stop_runtime(app: &AppHandle) {
     for mut session in sessions {
         let _ = stop_pty(&mut session);
     }
-    stop_codex_server(&app.state::<CodexServer>());
+    if let Ok(servers) = app.state::<CodexServers>().0.lock() {
+        for server in servers.values() {
+            stop_codex_server(server);
+        }
+    }
 }
 
 // A local build names the commit it came from instead of the release version it would otherwise be
@@ -8440,7 +8541,7 @@ pub fn run() {
         .setup(|app| {
             app.manage(load_roots(app.handle()));
             app.manage(load_provider_sessions(app.handle()));
-            app.manage(load_codex_server(app.handle())?);
+            app.manage(CodexServers::default());
             app.manage(load_file_browser_settings(app.handle()));
             #[cfg(target_os = "macos")]
             {
@@ -8645,13 +8746,15 @@ mod tests {
 
     // An account name lands in paths and in the shell scripts SSH runs, so nothing else may get through.
     #[test]
-    fn claude_account_names_stay_one_plain_folder() {
-        assert_eq!(
-            claude_account_folder("work-2_x"),
-            Ok(".claude-work-2_x".into())
-        );
+    fn account_names_stay_one_plain_folder() {
+        for agent in ["claude", "codex"] {
+            assert_eq!(
+                account_folder(agent, "work-2_x"),
+                Ok(format!(".{agent}-work-2_x"))
+            );
+        }
         for name in ["", "-x", "Work", "a/b", "..", "$(id)", "a b", "a\"b"] {
-            assert!(claude_account_folder(name).is_err(), "{name:?} passed");
+            assert!(account_folder("codex", name).is_err(), "{name:?} passed");
         }
     }
 
