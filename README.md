@@ -87,7 +87,11 @@ Install the provider CLIs you want to use:
 
 Open each provider in Lite and complete its normal sign-in once. Every CLI keeps credentials in its own local store, so later Lite sessions reuse the same authentication. Lite never reads or copies those stores. The new-session dialog installs a missing CLI for you, along with Git on a computer that lacks it, and GitHub sign-in installs the GitHub CLI.
 
-For multiple ChatGPT workspaces, open **Settings › Accounts › Sign-ins**, add a Codex account, and sign in to its workspace. In **New session**, open the Codex menu and choose **OpenAI**, then the email and workspace or plan. Each named account keeps its sign-in, Codex configuration and conversations in `~/.codex-<name>`. On SSH hosts, sign in separately. Selecting DeepSeek or another model provider uses that provider’s own key and model settings.
+For multiple ChatGPT workspaces, open **Settings › Accounts › Sign-ins**, add a Codex account, and sign in to its workspace. In **New session**, open the Codex menu and choose **OpenAI**, then the email and workspace or plan. Each account uses the same `config.toml`, so saved permissions, project trust and MCP configuration follow you when you switch accounts. Put lasting instructions in the global `AGENTS.md` or `AGENTS.override.md`. Accounts also share rules, skills, agents, themes and prompts. A setting saved in one account is available the next time another account loads it.
+
+Sign-ins, conversations, usage and Codex-generated memories stay in each account’s own home. Codex requires its generated memory folder to be a real directory. On the first launch or sign-in, Lite preserves earlier account-specific settings beside the new links with `before-lite-sharing` in the backup name. Windows requires permission to create file symlinks (Developer Mode). SSH workspaces share the remote host’s settings and use its own sign-ins.
+
+Selecting DeepSeek or another model provider uses its own key and model settings. Keep provider-specific models and catalogs in their provider profile. A workspace or login restriction in the shared config applies to every account.
 
 Lite uses Antigravity CLI in place of Gemini CLI. Gemini CLI conversations remain in Gemini CLI; Antigravity starts its own conversations.
 
