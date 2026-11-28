@@ -38,6 +38,7 @@ import {
   useRef,
   useState,
 } from "react";
+import { flushSync } from "react-dom";
 
 import { GitHubLogomark, ProviderIcon } from "@/brand-icons";
 import { Badge } from "@/components/ui/badge";
@@ -1031,12 +1032,12 @@ function FileViewer({
       tabIndex={-1}
       className="flex min-h-0 flex-1 flex-col gap-0 outline-none"
       onKeyDownCapture={(event) => {
-        if (renderable && view === "preview") return;
-        if (find.current && matchesShortcut(event.nativeEvent, "find")) {
-          event.preventDefault();
-          event.stopPropagation();
-          find.current();
-        }
+        if (discardOpen || !find.current || !matchesShortcut(event.nativeEvent, "find")) return;
+        event.preventDefault();
+        event.stopPropagation();
+        // Show the source before focusing its search field, including when the field is already open.
+        if (renderable && view === "preview") flushSync(() => setView("source"));
+        find.current();
       }}
       onKeyDown={(event) => previewKeyDown(event, closeFile, () => !saving && dirty && void onSave())}
     >
