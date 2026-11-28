@@ -2009,7 +2009,7 @@ fn prepare_account_home(app: &AppHandle, agent: &str, account: &str) -> Result<P
         } else {
             std::os::windows::fs::symlink_file(&source, &link).or_else(|e| {
                 if name != ACCOUNT_PROFILE_FILE && source.is_file() {
-                    fs::hard_link(&source, &link)
+                    fs::hard_link(&source, &link).or(Err(e))
                 } else {
                     Err(e)
                 }
@@ -5647,9 +5647,15 @@ fn ssh_session_command(
                 let openai = posix_quote(
                     r#"^[[:space:]]*['"]?model_provider['"]?[[:space:]]*=[[:space:]]*('openai'|"openai")[[:space:]]*(#.*)?$"#,
                 );
-                // Root keys precede the first table. A multiline value can contain a line resembling a table.
-                setup.push_str(&format!(r#"root_keys() {{ if grep -qE "['\"]{{3}}" "$1"; then cat "$1"; else sed '/^[[:space:]]*\[/,$d' "$1"; fi; }}
-bound() {{ [ -f "$1" ] && {{ [ "$(wc -c < "$1")" -gt {limit} ] || root_keys "$1" | grep -E {bindings} | grep -qvE {openai}; }}; }}
+                // Hosts without tomllib conservatively isolate a possible binding.
+                setup.push_str(&format!(r#"bound() {{
+    [ -f "$1" ] || return 1
+    [ "$(wc -c < "$1")" -le {limit} ] || return 0
+    grep -E {bindings} "$1" | grep -qvE {openai} || return 1
+    ! python3 -c 'import sys, tomllib
+with open(sys.argv[1], "rb") as f: config = tomllib.load(f)
+sys.exit(any(k in config and (k != "model_provider" or config[k] != "openai") for k in sys.argv[2:]))' "$1" {binding_keys} 2>/dev/null
+}}
 mkdir -p "$d" && d=$(CDPATH= cd -- "$d" && pwd -P) && [ "$d" != "$(CDPATH= cd -- "$a" && pwd -P)" ] || exit 1
 for n in {entries}; do
     src="$d/$n"; dst="$a/$n"
@@ -5687,7 +5693,7 @@ PYCODEX
         else (cd "$a" && ln -s "$src" .) || [ "$dst" -ef "$src" ] || exit 1; fi
     fi
 done
-"#, entries = shared_entries(agent).join(" "), profile = ACCOUNT_PROFILE_FILE, permissions = CODEX_PERMISSIONS.join(" "), memory_models = MEMORY_MODEL_KEYS.join(" "), limit = MAX_FILE_BYTES));
+"#, entries = shared_entries(agent).join(" "), profile = ACCOUNT_PROFILE_FILE, binding_keys = ACCOUNT_BINDINGS.join(" "), permissions = CODEX_PERMISSIONS.join(" "), memory_models = MEMORY_MODEL_KEYS.join(" "), limit = MAX_FILE_BYTES));
             } else {
                 setup.push_str(&format!(
                     "for n in {}; do [ -e \"$d/$n\" ] && ! [ -e \"$a/$n\" ] && ! [ -L \"$a/$n\" ] && ln -s \"$d/$n\" \"$a/$n\"; done; ",
