@@ -1,5 +1,6 @@
 // Ultralytics 🚀 AGPL-3.0 License - https://ultralytics.com/license
 
+import { Dialog as BaseDialog } from "@base-ui/react/dialog";
 import { invoke } from "@tauri-apps/api/core";
 import { Check, ExternalLink, Eye, EyeOff } from "lucide-react";
 import { type ReactNode, useState, useSyncExternalStore } from "react";
@@ -130,48 +131,42 @@ export const KEY_PROVIDERS = Object.values(AUTH_PROVIDERS).filter(
 
 export interface ProviderAuth {
   name: string;
-  // A named Claude Code account's own entry, listed after the default account's.
   account: string | null;
   keyHint: string | null;
   cliAuthMethod: "provider" | "apiKey" | null;
-  identity: ClaudeIdentity | null;
+  identity: AccountIdentity | null;
 }
 
-// Who a Claude Code account is signed in as. One email can be on a personal plan and on a team's, so
-// the plan and organization are what tell two such accounts apart.
-export interface ClaudeIdentity {
-  email: string;
+export interface AccountIdentity {
+  email: string | null;
   organization: string | null;
   plan: string | null;
 }
 
-// "Personal · Max · you@example.com", or "Acme · Team · you@example.com": a team or enterprise plan belongs
-// to its organization, while a personal plan's organization only repeats the person's name. The plan leads,
-// since one email can be on both and a narrow line cuts from the end.
-export function identityText({ email, organization, plan }: ClaudeIdentity): string {
-  const tier = plan ? plan[0].toUpperCase() + plan.slice(1) : "";
-  const owner = plan === "team" || plan === "enterprise" ? organization : plan ? "Personal" : organization;
-  return [owner, tier, email].filter(Boolean).join(" · ");
+export function identityText({ email, organization, plan }: AccountIdentity): string {
+  const tier = plan?.replace(/_/g, " ").replace(/\b\w/g, (letter) => letter.toUpperCase());
+  const personal = plan && ["free", "go", "plus", "pro", "prolite", "promax", "max"].includes(plan);
+  return [organization || (personal ? "Personal" : ""), tier, email].filter(Boolean).join(" · ");
 }
 
-// Named Claude Code accounts, each its own config folder (~/.claude-<name>) where Claude keeps that
-// account's sign-in apart from the default one's. Forgetting a name leaves its folder, and the sessions
-// using it, as they are. Rust holds the same rule, since the name becomes a folder there and on SSH hosts.
-const CLAUDE_ACCOUNT_NAME = /^[a-z0-9][a-z0-9_-]{0,31}$/;
-const CLAUDE_ACCOUNTS_KEY = "lite.claudeAccounts.v1";
+export type AccountAgent = "claude" | "codex";
+const ACCOUNT_NAME = /^[a-z0-9][a-z0-9_-]{0,31}$/;
+const accountsKey = (agent: AccountAgent) => `lite.${agent}Accounts.v1`;
 const accountListeners = new Set<() => void>();
-let claudeAccounts: string[] = (() => {
+function storedAccounts(agent: AccountAgent): string[] {
   try {
-    const stored: unknown = JSON.parse(localStorage.getItem(CLAUDE_ACCOUNTS_KEY) ?? "[]");
-    return Array.isArray(stored) ? stored.filter((name) => CLAUDE_ACCOUNT_NAME.test(name)) : [];
+    const stored: unknown = JSON.parse(localStorage.getItem(accountsKey(agent)) ?? "[]");
+    return Array.isArray(stored) ? stored.filter((name) => typeof name === "string" && ACCOUNT_NAME.test(name)) : [];
   } catch {
     return [];
   }
-})();
+}
 
-export function setClaudeAccounts(accounts: string[]) {
-  claudeAccounts = accounts;
-  localStorage.setItem(CLAUDE_ACCOUNTS_KEY, JSON.stringify(accounts));
+let accounts = { claude: storedAccounts("claude"), codex: storedAccounts("codex") };
+
+export function setAccounts(agent: AccountAgent, names: string[]) {
+  accounts = { ...accounts, [agent]: names };
+  localStorage.setItem(accountsKey(agent), JSON.stringify(names));
   for (const listener of accountListeners) listener();
 }
 
@@ -180,13 +175,12 @@ function subscribeAccounts(listener: () => void) {
   return () => accountListeners.delete(listener);
 }
 
-export function useClaudeAccounts(): string[] {
-  return useSyncExternalStore(subscribeAccounts, () => claudeAccounts);
+export function useAccounts() {
+  return useSyncExternalStore(subscribeAccounts, () => accounts);
 }
 
-// Every provider's sign-in, the named Claude Code accounts' included.
 export function readProviderAuth() {
-  return invoke<ProviderAuth[]>("provider_auth", { accounts: claudeAccounts });
+  return invoke<ProviderAuth[]>("provider_auth", { accounts });
 }
 
 // The vendor a provider belongs to. A Codex provider is named by types.ts, which owns every ModelProvider
@@ -339,84 +333,102 @@ export function ApiKeyDialog({
   );
 }
 
-// Naming another Claude Code account. Settings signs it in at once; the new-session dialog picks it, and
-// Claude asks for the sign-in when the account's first session starts.
-export function ClaudeAccountDialog({
-  open,
+export const createAccountDialog = () => BaseDialog.createHandle<AccountAgent>();
+
+export function AccountDialog({
+  handle,
+  onAdded,
+}: {
+  handle: BaseDialog.Handle<AccountAgent>;
+  onAdded: (agent: AccountAgent, account: string) => void;
+}) {
+  return (
+    <BaseDialog.Root handle={handle}>
+      {({ payload: agent }) =>
+        agent && (
+          <DialogContent className="sm:max-w-md">
+            <AccountForm agent={agent} onClose={() => handle.close()} onAdded={(name) => onAdded(agent, name)} />
+          </DialogContent>
+        )
+      }
+    </BaseDialog.Root>
+  );
+}
+
+function AccountForm({
+  agent,
   onClose,
   onAdded,
 }: {
-  open: boolean;
+  agent: AccountAgent;
   onClose: () => void;
   onAdded: (account: string) => void;
 }) {
-  const accounts = useClaudeAccounts();
+  const accounts = useAccounts()[agent];
   const [name, setName] = useState("");
   const account = name.trim();
   const problem = !account
     ? ""
-    : !CLAUDE_ACCOUNT_NAME.test(account)
+    : !ACCOUNT_NAME.test(account)
       ? "Use up to 32 lowercase letters, digits, - and _, starting with a letter or digit."
       : accounts.includes(account)
         ? "That account is already added."
         : "";
-  function close() {
-    setName("");
-    onClose();
-  }
   function add() {
     if (!account || problem) return;
-    setClaudeAccounts([...accounts, account]);
-    close();
+    setAccounts(agent, [...accounts, account]);
+    onClose();
     onAdded(account);
   }
   return (
-    <Dialog open={open} onOpenChange={(next) => !next && close()}>
-      <DialogContent className="sm:max-w-md">
-        <DialogHeader>
-          <DialogTitle className="flex items-center gap-2">
-            <ProviderIcon agent="claude" className="size-5" />
-            Add Claude Code account
-          </DialogTitle>
-          <DialogDescription>
-            It shares your Claude Code settings, CLAUDE.md, skills, plugins, user MCP servers and history. Only the
-            sign-in is its own, so sessions on different accounts stay signed in side by side.
-          </DialogDescription>
-        </DialogHeader>
-        <form
-          className="space-y-1.5"
-          onSubmit={(event) => {
-            event.preventDefault();
-            add();
-          }}
-        >
-          <Input
-            autoFocus
-            value={name}
-            placeholder="e.g., work"
-            aria-label="Account name"
-            autoComplete="off"
-            spellCheck={false}
-            onChange={(event) => setName(event.target.value.toLowerCase())}
-          />
-          <p className={`text-xs ${problem ? "text-destructive" : "text-muted-foreground"}`}>
-            {problem || (
-              <>
-                Claude Code keeps its sign-in in <span className="font-mono">~/.claude-{account || "name"}</span>, on
-                this computer and on SSH hosts.
-              </>
-            )}
-          </p>
-        </form>
-        <DialogFooter>
-          <Button type="button" variant="outline" onClick={close}>
-            Cancel
-          </Button>
-          <Button type="button" disabled={!account || Boolean(problem)} onClick={add}>
-            Add account
-          </Button>
-        </DialogFooter>
-      </DialogContent>
-    </Dialog>
+    <>
+      <DialogHeader>
+        <DialogTitle className="flex items-center gap-2">
+          <ProviderIcon agent={agent} className="size-5" />
+          Add {agentLabel(agent)} account
+        </DialogTitle>
+        <DialogDescription>
+          {agent === "claude"
+            ? "This account shares your Claude Code settings, skills, plugins, user MCP servers and history."
+            : "This account has its own Codex settings, sign-in and conversations. It shares your AGENTS.md, skills and rules."}
+        </DialogDescription>
+      </DialogHeader>
+      <form
+        className="space-y-1.5"
+        onSubmit={(event) => {
+          event.preventDefault();
+          add();
+        }}
+      >
+        <Input
+          autoFocus
+          value={name}
+          placeholder="e.g., work"
+          aria-label="Account name"
+          autoComplete="off"
+          spellCheck={false}
+          onChange={(event) => setName(event.target.value.toLowerCase())}
+        />
+        <p className={`text-xs ${problem ? "text-destructive" : "text-muted-foreground"}`}>
+          {problem || (
+            <>
+              {agentLabel(agent)} keeps its sign-in in{" "}
+              <span className="font-mono">
+                ~/.{agent}-{account || "name"}
+              </span>
+              , on this computer and on SSH hosts.
+            </>
+          )}
+        </p>
+      </form>
+      <DialogFooter>
+        <Button type="button" variant="outline" onClick={onClose}>
+          Cancel
+        </Button>
+        <Button type="button" disabled={!account || Boolean(problem)} onClick={add}>
+          Add account
+        </Button>
+      </DialogFooter>
+    </>
   );
 }

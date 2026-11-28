@@ -2307,9 +2307,13 @@ function App() {
         if (session?.agent === "codex") {
           // Before identity arrives, Codex can emit only its status; keep the session name.
           if (/^[\da-f-]{20,36}(?:\.\.\.)?$/i.test(identity)) {
-            void invoke("record_codex_session", { sessionId, runId, rootId: session.rootId, title }).catch((reason) =>
-              setError(String(reason)),
-            );
+            void invoke("record_codex_session", {
+              sessionId,
+              runId,
+              rootId: session.rootId,
+              account: session.account,
+              title,
+            }).catch((reason) => setError(String(reason)));
             // The trailing status refreshes identity on turn start, completion and interruption.
             name.pop();
             if (name.length && !name[0].startsWith(identity.replace("...", ""))) markTitle(sessionId, name.join(" | "));
@@ -2854,7 +2858,10 @@ function App() {
       return { error, restorable };
     }
     try {
-      await invoke("delete_session_data", { sessionId: session.id, account: session.account });
+      await invoke("delete_session_data", {
+        sessionId: session.id,
+        account: session.agent === "claude" ? session.account : undefined,
+      });
     } catch (reason) {
       error ||= String(reason);
     }

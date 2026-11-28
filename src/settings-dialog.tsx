@@ -44,17 +44,18 @@ import { Spinner } from "@/components/ui/spinner";
 import { Switch } from "@/components/ui/switch";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import {
+  AccountDialog,
   ApiKeyDialog,
   AUTH_PROVIDERS,
-  ClaudeAccountDialog,
+  createAccountDialog,
   identityText,
   KEY_PROVIDERS,
   type KeyProvider,
   type ProviderAuth,
   providerName,
   readProviderAuth,
-  setClaudeAccounts,
-  useClaudeAccounts,
+  setAccounts,
+  useAccounts,
 } from "@/provider-auth";
 import {
   eventCombo,
@@ -255,8 +256,8 @@ export function SettingsDialog({
   const [fonts, setFonts] = useState<string[]>([]);
   // The vendor whose key is being added or replaced.
   const [keying, setKeying] = useState<KeyProvider>();
-  const [addingAccount, setAddingAccount] = useState(false);
-  const accounts = useClaudeAccounts();
+  const [accountDialog] = useState(createAccountDialog);
+  const accounts = useAccounts();
   const [busy, setBusy] = useState("");
   const [error, setError] = useState("");
   const [notificationsSupported, setNotificationsSupported] = useState<boolean>();
@@ -537,14 +538,31 @@ export function SettingsDialog({
                 title="Sign-ins"
                 description="Each CLI keeps its own sign-in. Lite runs the sign-in and never reads it."
                 action={
-                  <Button size="sm" variant="outline" className="shrink-0" onClick={() => setAddingAccount(true)}>
-                    <Plus />
-                    Add Claude account
-                  </Button>
+                  <DropdownMenu>
+                    <DropdownMenuTrigger
+                      render={
+                        <Button size="sm" variant="outline">
+                          <Plus />
+                          Add account
+                        </Button>
+                      }
+                    />
+                    <DropdownMenuContent align="end">
+                      {(["codex", "claude"] as const).map((agent) => (
+                        <DropdownMenuItem key={agent} onClick={() => accountDialog.openWithPayload(agent)}>
+                          <ProviderIcon agent={agent} className="size-4" />
+                          {agentLabel(agent)}
+                        </DropdownMenuItem>
+                      ))}
+                    </DropdownMenuContent>
+                  </DropdownMenu>
                 }
               >
                 {SIGN_INS.flatMap((option) =>
-                  [undefined, ...(option.agent === "claude" ? accounts : [])].map((account) => {
+                  [
+                    undefined,
+                    ...(option.agent === "claude" || option.agent === "codex" ? accounts[option.agent] : []),
+                  ].map((account) => {
                     const status = auth?.find(
                       (entry) => entry.name === option.id && entry.account === (account ?? null),
                     );
@@ -564,35 +582,38 @@ export function SettingsDialog({
                               <Check className="size-3.5 text-success" />
                               {status.identity ? `Signed in · ${identityText(status.identity)}` : "Signed in"}
                             </span>
+                          ) : status?.cliAuthMethod === "apiKey" ? (
+                            "API key in Codex configuration"
                           ) : (
                             "Not signed in"
                           )
                         }
                       >
-                        <Button variant="outline" size="sm" onClick={() => onSignIn({ agent: option.agent, account })}>
-                          {option.agent === "gemini" ? "Open" : signedIn ? "Sign in again" : "Sign in"}
-                        </Button>
-                        {account ? (
+                        {account && (option.agent === "codex" || option.agent === "claude") && (
                           <ActionIconButton
                             size="icon-sm"
                             className="hover:text-destructive"
-                            tooltip={`Forget this account. ~/.claude-${account} stays as it is.`}
-                            aria-label={`Forget the ${account} Claude Code account`}
-                            onClick={() => setClaudeAccounts(accounts.filter((name) => name !== account))}
+                            tooltip={`Forget this account. ~/.${option.agent}-${account} stays as it is.`}
+                            aria-label={`Forget the ${account} ${agentLabel(option.agent)} account`}
+                            onClick={() =>
+                              setAccounts(
+                                option.agent,
+                                accounts[option.agent].filter((name) => name !== account),
+                              )
+                            }
                           >
                             <Trash2 />
                           </ActionIconButton>
-                        ) : null}
+                        )}
+                        <Button variant="outline" size="sm" onClick={() => onSignIn({ agent: option.agent, account })}>
+                          {option.agent === "gemini" ? "Open" : signedIn ? "Sign in again" : "Sign in"}
+                        </Button>
                       </Setting>
                     );
                   }),
                 )}
               </Section>
-              <ClaudeAccountDialog
-                open={addingAccount}
-                onClose={() => setAddingAccount(false)}
-                onAdded={(account) => onSignIn({ agent: "claude", account })}
-              />
+              <AccountDialog handle={accountDialog} onAdded={(agent, account) => onSignIn({ agent, account })} />
               <ApiKeyDialog
                 provider={keying}
                 replacing={saved.some(({ option }) => option.id === keying?.id)}

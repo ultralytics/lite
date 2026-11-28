@@ -77,7 +77,7 @@ import {
   subscribeNotifications,
   subscribeTerminalOutput,
 } from "@/output-store";
-import { type ClaudeIdentity, identityText } from "@/provider-auth";
+import { type AccountIdentity, identityText } from "@/provider-auth";
 import { IS_MAC, matchesShortcut } from "@/shortcuts";
 import { contentZoomStyle } from "@/theme";
 import {
@@ -410,6 +410,7 @@ interface UsageWindow {
 }
 
 interface UsageSnapshot {
+  identity: AccountIdentity | null;
   model: string | null;
   reasoning: string | null;
   contextUsedPercent: number | null;
@@ -2046,14 +2047,14 @@ function UsagePanel({
   // Who the account a Claude session's limits belong to is signed in as, asked each time the panel shows.
   // The last answer stays up while the next is asked, unless it was about another account. A shell's own
   // Claude may run on any account, so only a Claude session is asked.
-  const [known, setKnown] = useState<{ account?: string; identity: ClaudeIdentity | null }>();
+  const [known, setKnown] = useState<{ account?: string; identity: AccountIdentity | null }>();
   const asksIdentity = session.agent === "claude" && !fromShell && !session.host;
-  const identity = asksIdentity && known && known.account === session.account ? known.identity : null;
+  const identity = asksIdentity && known && known.account === session.account ? known.identity : usage?.identity;
   useEffect(() => {
     if (!active || !asksIdentity) return;
     let disposed = false;
     const account = session.account;
-    void invoke<ClaudeIdentity | null>("claude_account", { account })
+    void invoke<AccountIdentity | null>("claude_account", { account })
       .then((next) => {
         if (!disposed) setKnown({ account, identity: next });
       })
@@ -2123,7 +2124,7 @@ function UsagePanel({
                 </span>
               ) : null}
               <span className={usage?.model ? "block truncate text-xs text-muted-foreground" : "text-sm font-medium"}>
-                {session.agent === "codex" && session.provider
+                {session.agent === "codex" && session.provider && !session.account
                   ? providerLabel(session.provider)
                   : sessionLabel(session)}
               </span>
