@@ -4803,8 +4803,7 @@ fn agent_command(app: &AppHandle, launch: &SessionCommand<'_>) -> Result<Command
                         &format!("model_reasoning_effort=\"{reasoning_effort}\""),
                     ]);
                 }
-            }
-            if launch.uses_account_profile()
+            } else if launch.uses_account_profile()
                 && account_home
                     .as_ref()
                     .is_some_and(|home| home.join(ACCOUNT_PROFILE_FILE).is_symlink())
@@ -5648,7 +5647,7 @@ fn ssh_session_command(
                 let openai = posix_quote(
                     r#"^[[:space:]]*['"]?model_provider['"]?[[:space:]]*=[[:space:]]*('openai'|"openai")[[:space:]]*(#.*)?$"#,
                 );
-                setup.push_str(&format!(r#"bound() {{ grep -E {bindings} "$1" 2>/dev/null | grep -qvE {openai}; }}
+                setup.push_str(&format!(r#"bound() {{ [ -f "$1" ] && {{ [ "$(wc -c < "$1")" -gt {limit} ] || grep -E {bindings} "$1" | grep -qvE {openai}; }}; }}
 mkdir -p "$d" && d=$(CDPATH= cd -- "$d" && pwd -P) && [ "$d" != "$(CDPATH= cd -- "$a" && pwd -P)" ] || exit 1
 for n in {entries}; do
     src="$d/$n"; dst="$a/$n"
