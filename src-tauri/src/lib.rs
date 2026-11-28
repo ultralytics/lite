@@ -1892,120 +1892,160 @@ fn account_folder(agent: &str, account: &str) -> Result<String, String> {
     }
 }
 
-// Codex writes saved permissions and project trust through its config symlink. Its memory
-// writer rejects a symlinked root and removes nested links, so generated memories stay local.
-const CODEX_SHARED_FILES: &[&str] = &["config.toml", "AGENTS.md", "AGENTS.override.md"];
-const CODEX_SHARED_DIRS: &[&str] = &["rules", "skills", "agents", "themes", "prompts"];
-const CODEX_OPENAI_ARGS: [&str; 2] = ["-c", r#"model_provider="openai""#];
-
-const CLAUDE_SHARED_ENTRIES: &[&str] = &[
-    "settings.json",
-    "CLAUDE.md",
-    "rules",
-    "keybindings.json",
-    "agents",
-    "commands",
-    "skills",
-    "output-styles",
-    "plugins",
-    "projects",
-    "history.jsonl",
-    "file-history",
-    "plans",
-    "todos",
+// Codex writes settings through its active native profile. An existing account's base config
+// stays in place underneath it, including its sign-in restrictions and provider configuration.
+const ACCOUNT_PROFILE: &str = "lite-accounts";
+const ACCOUNT_PROFILE_FILE: &str = "lite-accounts.config.toml";
+const ACCOUNT_BINDINGS: &[&str] = &[
+    "forced_chatgpt_workspace_id",
+    "forced_login_method",
+    "model_provider",
+    "model_catalog_json",
+    "openai_base_url",
+    "chatgpt_base_url",
+    "cli_auth_credentials_store",
 ];
+
+fn shared_entries(agent: &str) -> &'static [&'static str] {
+    match agent {
+        "claude" => &[
+            "settings.json",
+            "CLAUDE.md",
+            "rules",
+            "keybindings.json",
+            "agents",
+            "commands",
+            "skills",
+            "output-styles",
+            "plugins",
+            "projects",
+            "history.jsonl",
+            "file-history",
+            "plans",
+            "todos",
+        ],
+        "codex" => &[
+            ACCOUNT_PROFILE_FILE,
+            "AGENTS.md",
+            "AGENTS.override.md",
+            "rules",
+            "skills",
+            "agents",
+            "themes",
+            "prompts",
+        ],
+        _ => &[],
+    }
+}
 
 fn prepare_account_home(app: &AppHandle, agent: &str, account: &str) -> Result<PathBuf, String> {
     let home = provider_home(app, agent, Some(account))?;
     let shared = provider_home(app, agent, None)?;
     fs::create_dir_all(&home).map_err(|error| error.to_string())?;
-    if agent == "codex" {
-        share_codex_settings(&shared, &home)
-            .map_err(|e| format!("Could not share Codex settings: {e}"))?;
-        return Ok(home);
+    let codex = agent == "codex";
+    if codex {
+        fs::create_dir_all(&shared).map_err(|e| e.to_string())?;
+        if home.canonicalize().ok() == shared.canonicalize().ok() {
+            return Err("The default and named Codex homes are the same directory".into());
+        }
     }
-    for name in CLAUDE_SHARED_ENTRIES {
-        let (source, link) = (shared.join(name), home.join(name));
-        if !source.exists() || fs::symlink_metadata(&link).is_ok() {
+    for &name in shared_entries(agent) {
+        let link = home.join(name);
+        let mut source = shared.join(name);
+        let directory = codex && name != ACCOUNT_PROFILE_FILE && !name.ends_with(".md");
+        if name == ACCOUNT_PROFILE_FILE {
+            let base = shared.join("config.toml");
+            if !source.exists() && !codex_account_bound(&base) {
+                source = base;
+            } else if codex_account_bound(&source) {
+                return Err(format!(
+                    "Keep account and provider bindings outside {}",
+                    source.display()
+                ));
+            }
+            if !source.is_file() {
+                let mut options = fs::OpenOptions::new();
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::OpenOptionsExt;
+                    options.mode(0o600);
+                }
+                options
+                    .create(true)
+                    .append(true)
+                    .open(&source)
+                    .map_err(|e| e.to_string())?;
+            }
+        } else if directory {
+            fs::create_dir_all(&source).map_err(|e| e.to_string())?;
+        }
+        if fs::symlink_metadata(&link).is_ok() {
+            // Only the Lite-specific profile may change target when the default gains an account binding.
+            // Existing instructions, agents and skills keep their customizations as they do for Claude.
+            if name == "rules" && codex && link.canonicalize().ok() != source.canonicalize().ok() {
+                let backup = home.join(format!(
+                    "rules.before-lite-sharing-{}",
+                    uuid::Uuid::new_v4()
+                ));
+                if let Err(error) = fs::rename(&link, backup)
+                    && error.kind() != std::io::ErrorKind::NotFound
+                {
+                    return Err(error.to_string());
+                }
+            } else if name == ACCOUNT_PROFILE_FILE
+                && fs::read_link(&link).is_ok()
+                && link.canonicalize().ok() != source.canonicalize().ok()
+            {
+                if let Err(error) = fs::remove_file(&link)
+                    && error.kind() != std::io::ErrorKind::NotFound
+                {
+                    return Err(error.to_string());
+                }
+            } else {
+                continue;
+            }
+        }
+        if !codex && !source.exists() {
             continue;
         }
         #[cfg(unix)]
-        let _ = std::os::unix::fs::symlink(&source, &link);
-        // Windows links a folder as a junction, which needs no privilege. A file symlink needs Developer
-        // Mode, so without it the account gets a hard link, shared until Claude next saves that file.
+        let result = std::os::unix::fs::symlink(&source, &link);
         #[cfg(windows)]
-        let _ = if source.is_dir() {
+        let result = if directory || source.is_dir() {
             junction::create(&source, &link)
         } else {
-            std::os::windows::fs::symlink_file(&source, &link)
-                .or_else(|_| fs::hard_link(&source, &link))
+            std::os::windows::fs::symlink_file(&source, &link).or_else(|e| {
+                if codex {
+                    Err(e)
+                } else {
+                    fs::hard_link(&source, &link)
+                }
+            })
         };
+        if let Err(e) = result
+            && codex
+            && e.kind() != std::io::ErrorKind::AlreadyExists
+        {
+            #[cfg(windows)]
+            if e.raw_os_error() == Some(1314) {
+                continue;
+            }
+            return Err(format!("Could not share {}: {e}", source.display()));
+        }
     }
     Ok(home)
 }
 
-fn share_codex_settings(shared: &Path, home: &Path) -> std::io::Result<()> {
-    fs::create_dir_all(shared)?;
-    let shared = shared.canonicalize()?;
-    if home.canonicalize()? == shared {
-        return Err(std::io::Error::other(
-            "the named and default Codex homes are the same folder",
-        ));
-    }
-    for (names, directory) in [(CODEX_SHARED_FILES, false), (CODEX_SHARED_DIRS, true)] {
-        for &name in names {
-            let source = shared.join(name);
-            let link = home.join(name);
-            if directory {
-                fs::create_dir_all(&source)?;
-            }
-            if fs::read_link(&link).is_ok_and(|target| target == source) {
-                continue;
-            }
-            #[cfg(windows)]
-            if directory
-                && junction::exists(&link).unwrap_or(false)
-                && link.canonicalize().ok() == Some(source.canonicalize()?)
-            {
-                continue;
-            }
-            // Prepare the replacement before touching anything from an older Lite account.
-            let pending = home.join(format!(".lite-share-{}", uuid::Uuid::new_v4()));
-            #[cfg(unix)]
-            std::os::unix::fs::symlink(&source, &pending)?;
-            #[cfg(windows)]
-            if directory {
-                junction::create(&source, &pending)?;
-            } else {
-                std::os::windows::fs::symlink_file(&source, &pending).map_err(|e| {
-                    std::io::Error::new(
-                        e.kind(),
-                        format!("Enable Windows Developer Mode to share {name}: {e}"),
-                    )
-                })?;
-            }
-            let install = || -> std::io::Result<()> {
-                if fs::symlink_metadata(&link).is_ok() {
-                    // A unique backup cannot overwrite an earlier account customization.
-                    let backup = home.join(format!(
-                        "{name}.before-lite-sharing-{}",
-                        uuid::Uuid::new_v4()
-                    ));
-                    fs::rename(&link, backup)?;
-                }
-                fs::rename(&pending, &link)
-            };
-            if let Err(error) = install() {
-                #[cfg(windows)]
-                if directory {
-                    let _ = junction::delete(&pending);
-                }
-                let _ = fs::remove_file(&pending);
-                return Err(error);
-            }
-        }
-    }
-    Ok(())
+// Never hand a default account's workspace, authentication backend or model route to another
+// sign-in. A TOML Unicode escape can also spell a key, so use the separate profile in that case.
+fn codex_account_bound(path: &Path) -> bool {
+    codex_config_states(path, |line| {
+        line.contains(r"\u")
+            || line.contains(r"\U")
+            || line.split_once('=').is_some_and(|(key, _)| {
+                ACCOUNT_BINDINGS.contains(&key.trim().trim_matches(['\'', '"']))
+            })
+    })
 }
 
 // The default account's `.claude.json`, which holds its user MCP servers beside its identity. It cannot
@@ -3111,7 +3151,6 @@ fn ensure_codex_server(server: &CodexServer) -> Result<(), String> {
         let mut login = Command::new(codex_executable()?);
         login.args(["login", "status"]);
         if let Some(home) = &server.home {
-            login.args(CODEX_OPENAI_ARGS);
             login.env("CODEX_HOME", home);
         }
         if let Some(path) = user_path() {
@@ -3134,7 +3173,6 @@ fn ensure_codex_server(server: &CodexServer) -> Result<(), String> {
     }
     let mut command = Command::new(codex_executable()?);
     if let Some(home) = &server.home {
-        command.args(CODEX_OPENAI_ARGS);
         command.env("CODEX_HOME", home);
     }
     command.args(["app-server", "--listen", &server.endpoint]);
@@ -4603,12 +4641,26 @@ fn antigravity_settings(title: &str, api_key: bool) -> String {
     settings.to_string()
 }
 
+impl SessionCommand<'_> {
+    fn uses_account_profile(&self) -> bool {
+        self.agent == "codex"
+            && codex_provider(self.provider).is_none()
+            && !self.flags.iter().any(|flag| {
+                flag == "--profile" || flag.starts_with("--profile=") || flag.starts_with("-p")
+            })
+    }
+}
+
 fn agent_command(app: &AppHandle, launch: &SessionCommand<'_>) -> Result<CommandBuilder, String> {
     let agent = launch.agent;
     let provider = launch.provider;
     let model = launch.model;
     let reasoning_effort = launch.reasoning_effort;
     let session_id = launch.session_id;
+    let account_home = launch
+        .account
+        .map(|account| prepare_account_home(app, agent, account))
+        .transpose()?;
     let mut command = match agent {
         "claude" | "gemini" | "kimi" | "qwen" => {
             let mut command = agent_builder(agent)?;
@@ -4703,8 +4755,13 @@ fn agent_command(app: &AppHandle, launch: &SessionCommand<'_>) -> Result<Command
                     ]);
                 }
             }
-            if launch.account.is_some() {
-                command.args(CODEX_OPENAI_ARGS);
+            if launch.uses_account_profile()
+                && account_home.as_ref().map_or_else(
+                    || codex_profile_exists(app, ACCOUNT_PROFILE),
+                    |home| home.join(ACCOUNT_PROFILE_FILE).is_symlink(),
+                )
+            {
+                command.args(["--profile", ACCOUNT_PROFILE]);
             }
             command.args(session_arguments(launch)?);
             command
@@ -4723,9 +4780,9 @@ fn agent_command(app: &AppHandle, launch: &SessionCommand<'_>) -> Result<Command
         command.env("PATH", path);
     }
     // A named account is there for its own sign-in, so the key Lite holds stays with the default account.
-    if let Some(account) = launch.account {
+    if let Some(home) = account_home {
         let (variable, _) = provider_home_parts(agent).ok_or("Unknown session type")?;
-        command.env(variable, prepare_account_home(app, agent, account)?);
+        command.env(variable, home);
         // Lite's `--settings` always follows, ending this option's list of files.
         if agent == "claude"
             && let Some(config) = claude_global_config(app)
@@ -4771,9 +4828,6 @@ fn login_command(
         }
         _ => agent_builder(agent)?,
     };
-    if agent == "codex" && account.is_some() {
-        command.args(CODEX_OPENAI_ARGS);
-    }
     command.args(match agent {
         "claude" | "shell" => vec!["auth", "login"],
         "codex" | "kimi" => vec!["login"],
@@ -5507,9 +5561,6 @@ fn ssh_session_command(
                 );
             }
             args.extend(CODEX_NOTIFICATION_ARGS.map(str::to_owned));
-            if launch.account.is_some() {
-                args.extend(CODEX_OPENAI_ARGS.map(str::to_owned));
-            }
             args.extend(session_arguments(launch)?);
         } else {
             args.extend(session_arguments(launch)?);
@@ -5542,28 +5593,43 @@ fn ssh_session_command(
                 "d=\"${{{variable}:-$HOME/{fallback}}}\"; a=\"$HOME/{folder}\"; mkdir -p \"$a\" || exit 1; "
             );
             if agent == "codex" {
-                setup.push_str(&format!(
-                    r#"mkdir -p "$d" && d=$(cd "$d" && pwd -P) && [ "$d" != "$(cd "$a" && pwd -P)" ] || exit 1;
-for n in {dirs}; do mkdir -p "$d/$n" || exit 1; done
-for n in {files} {dirs}; do
-    p="$a/$n"; [ "$(readlink "$p")" = "$d/$n" ] && continue
-    if [ -e "$p" ] || [ -L "$p" ]; then
-        backup=$(mktemp -d "$a/.before-lite-sharing.XXXXXXXX") && mv "$p" "$backup/$n" || exit 1
-    fi
-    (cd "$a" && ln -s "$d/$n" .) || [ "$(readlink "$p")" = "$d/$n" ] || exit 1
-done; "#,
-                    files = CODEX_SHARED_FILES.join(" "),
-                    dirs = CODEX_SHARED_DIRS.join(" "),
+                let bindings = posix_quote(&format!(
+                    r#"^[[:space:]]*['"]?({})['"]?[[:space:]]*=|\\[uU]"#,
+                    ACCOUNT_BINDINGS.join("|")
                 ));
+                setup.push_str(&format!(r#"mkdir -p "$d" && d=$(CDPATH= cd -- "$d" && pwd -P) && [ "$d" != "$(CDPATH= cd -- "$a" && pwd -P)" ] || exit 1
+for n in {entries}; do
+    src="$d/$n"; dst="$a/$n"
+    case "$n" in
+        {profile}) if [ ! -f "$src" ] && ! grep -Eq {bindings} "$d/config.toml" 2>/dev/null; then src="$d/config.toml"; elif grep -Eq {bindings} "$src" 2>/dev/null; then echo "Keep account and provider bindings outside $src" >&2; exit 1; fi
+            [ -f "$src" ] || (umask 077; set -C; : > "$src") || [ -f "$src" ] || exit 1
+            if [ -L "$dst" ] && ! [ "$dst" -ef "$src" ]; then rm -f "$dst" || exit 1; fi;;
+        *.md) ;;
+        *) [ -d "$src" ] || mkdir -p "$src" || exit 1;;
+    esac
+    if [ "$n" = rules ] && {{ [ -e "$dst" ] || [ -L "$dst" ]; }} && ! [ "$dst" -ef "$src" ]; then
+        backup=$(mktemp -d "$a/.before-lite-sharing.XXXXXXXX") && mv "$dst" "$backup/rules" || [ ! -e "$dst" ] || [ "$dst" -ef "$src" ] || exit 1
+    fi
+    if [ ! -e "$dst" ] && [ ! -L "$dst" ]; then
+        if [ "$n" = {profile} ]; then ln -s "$src" "$dst" || [ "$dst" -ef "$src" ] || exit 1
+        else (cd "$a" && ln -s "$src" .) || [ "$dst" -ef "$src" ] || exit 1; fi
+    fi
+done
+"#, entries = shared_entries(agent).join(" "), profile = ACCOUNT_PROFILE_FILE));
             } else {
                 setup.push_str(&format!(
                     "for n in {}; do [ -e \"$d/$n\" ] && ! [ -e \"$a/$n\" ] && ! [ -L \"$a/$n\" ] && ln -s \"$d/$n\" \"$a/$n\"; done; ",
-                    CLAUDE_SHARED_ENTRIES.join(" ")
+                    shared_entries(agent).join(" ")
                 ));
                 command.insert(1, "\"$@\"".into());
                 setup.push_str("g=\"${CLAUDE_CONFIG_DIR:-$HOME}/.claude.json\"; set --; grep -q '^  \"mcpServers\": {' \"$g\" 2>/dev/null && set -- --mcp-config \"$g\"; ");
             }
             setup.push_str(&format!("export {variable}=\"$a\"; "));
+        }
+        if launch.uses_account_profile() {
+            command.insert(1, "\"$@\"".into());
+            let kind = if launch.account.is_some() { "-L" } else { "-f" };
+            setup.push_str(&format!("set --; [ {kind} \"${{CODEX_HOME:-$HOME/.codex}}/{ACCOUNT_PROFILE_FILE}\" ] && set -- --profile {ACCOUNT_PROFILE}; "));
         }
         format!(
             "cd {} && exec \"${{SHELL:-/bin/sh}}\" -lc {}",
@@ -8833,42 +8899,6 @@ mod tests {
         for name in ["", "-x", "Work", "a/b", "..", "$(id)", "a b", "a\"b"] {
             assert!(account_folder("codex", name).is_err(), "{name:?} passed");
         }
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn codex_accounts_share_first_writes_and_preserve_existing_data() {
-        let root = std::env::temp_dir().join(format!("lite-settings-{}", uuid::Uuid::new_v4()));
-        let shared = root.join("default");
-        let a = root.join("a");
-        let b = root.join("b");
-        for home in [&a, &b] {
-            fs::create_dir_all(home).unwrap();
-        }
-        fs::write(a.join("config.toml"), "legacy").unwrap();
-        fs::create_dir(a.join("memories")).unwrap();
-        for home in [&a, &b, &a] {
-            share_codex_settings(&shared, home).unwrap();
-        }
-        assert!(fs::read_dir(&a).unwrap().flatten().any(|entry| {
-            entry
-                .file_name()
-                .to_string_lossy()
-                .starts_with("config.toml.before-lite-sharing-")
-                && fs::read_to_string(entry.path()).unwrap() == "legacy"
-        }));
-        fs::write(a.join("config.toml"), "approval_policy = 'on-request'").unwrap();
-        assert_eq!(
-            fs::read(b.join("config.toml")).unwrap(),
-            fs::read(shared.join("config.toml")).unwrap()
-        );
-        fs::write(b.join("rules/default.rules"), "rule").unwrap();
-        assert_eq!(fs::read(a.join("rules/default.rules")).unwrap(), b"rule");
-        fs::write(b.join("AGENTS.md"), "remember").unwrap();
-        assert_eq!(fs::read(shared.join("AGENTS.md")).unwrap(), b"remember");
-        assert!(a.join("memories").is_dir());
-        assert!(!b.join("memories").exists());
-        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
