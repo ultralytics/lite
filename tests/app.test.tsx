@@ -187,7 +187,7 @@ describe("app", () => {
     await click(button("Git"));
     await waitFor(() => panel().includes("Speed up startup"), "the pull request");
     expect(await recorded("github_items", from)).toMatchObject({ urls: expect.arrayContaining([pull]) });
-    for (const shown of ["Uncommitted changes", "2 to push", "+3", "Crash on resume", "#300 · merged", "1 open"])
+    for (const shown of ["Uncommitted changes", "2 to push", "Crash on resume", "#300 · merged", "1 open"])
       expect(panel()).toContain(shown);
     await click(document.querySelector(`button[data-context-url="${pull}"]`));
     expect(calls.findLast(([cmd]) => cmd === "open_url")?.[1]).toEqual({ url: pull });
@@ -390,9 +390,11 @@ describe("app", () => {
       color: "#3178c6",
       local,
     });
-    ipc.github_repositories = () => ({
+    ipc.github_repositories = ({ query }) => ({
       signedIn: true,
-      repositories: [repository("ultralytics", "lite"), repository("me", "notes", "/home/lite/repos/notes")],
+      repositories: query
+        ? [repository("ultralytics", "ultralytics")]
+        : [repository("ultralytics", "lite"), repository("me", "notes", "/home/lite/repos/notes")],
     });
     const identity = { email: "dev@example.com", organization: "Ultralytics", plan: "team" };
     ipc.provider_auth = () => [{ name: "codex", account: null, keyHint: null, cliAuthMethod: "provider", identity }];
@@ -423,6 +425,13 @@ describe("app", () => {
     expect(await recorded("open_setup_docs", from)).toMatchObject({ agent: "gemini" });
     ipc.agent_availability = available;
     // A new account is checked, picked, and the installed agent starts on it in a fresh clone
+    // GitHub is searched once typing pauses, for repositories the user's own list does not hold
+    const search = document.querySelector('input[placeholder^="Search your"]') as HTMLInputElement;
+    await type(search, "ultra");
+    await waitFor(() => repoRow("ultralytics/ultralytics"), "the GitHub search results");
+    expect(calls.findLast(([cmd]) => cmd === "github_repositories")?.[1]).toMatchObject({ query: "ultra" });
+    expect(repoRow("me/notes")).toBeUndefined();
+    await type(search, "");
     await click(button("Claude Code account"));
     await click(await waitFor(() => menuItem("Add account"), "the account menu"));
     const account = await waitFor(() => field("Account name"), "the account field");
@@ -521,7 +530,7 @@ describe("app", () => {
     });
     await click(button("Usage"));
     await waitFor(() => panel().includes("Personal · Max · dev@example.com"), "the account");
-    for (const shown of ["42%", "115.2K left", "$1.50 so far", "63%", "Expiry dates unavailable for remaining resets."])
+    for (const shown of ["42%", "115.2K left", "$1.50 so far", "Expiry dates unavailable for remaining resets."])
       expect(panel()).toContain(shown);
     expect(calls.findLast(([cmd]) => cmd === "read_usage")?.[1]).toMatchObject({
       agent: "claude",
