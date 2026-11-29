@@ -400,12 +400,15 @@ fn reattaching_mid_flood_moves_output_to_the_new_page() {
     reader.join().unwrap();
 }
 
-// A real Git repository in a temporary folder, granted to a mock app the way `use_directory` grants one
+// A real Git repository in a temporary folder, granted to a mock app the way `use_directory` grants one.
+// Not on Windows: a test binary built with Tauri's mock runtime exits there with STATUS_ENTRYPOINT_NOT_FOUND.
+#[cfg(not(windows))]
 struct Workspace {
     app: tauri::App<tauri::test::MockRuntime>,
     root: PathBuf,
 }
 
+#[cfg(not(windows))]
 impl Workspace {
     fn new(name: &str) -> Self {
         let root = std::env::temp_dir().join(format!("lite-{name}-{}", uuid::Uuid::new_v4()));
@@ -435,12 +438,14 @@ impl Workspace {
     }
 }
 
+#[cfg(not(windows))]
 impl Drop for Workspace {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.root);
     }
 }
 
+#[cfg(not(windows))]
 #[test]
 fn git_commands_report_a_real_repository() {
     let workspace = Workspace::new("git-commands");
@@ -538,6 +543,7 @@ fn git_commands_report_a_real_repository() {
     assert_eq!(fresh["baseline"], "");
 }
 
+#[cfg(not(windows))]
 #[test]
 fn file_commands_list_edit_and_delete_inside_the_granted_folder() {
     let workspace = Workspace::new("file-commands");
