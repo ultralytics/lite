@@ -191,12 +191,11 @@ const LINE_START = /^[\u2500-\u257f•⏺❯›⎿]/;
 const BORDER = /[\u2500-\u257f]$/;
 
 export function continuation(previous: string, row: string, cols: number, end = previous.length) {
-  const text = row.replace(CONTINUATION_GUTTER, "");
-  const word = text.match(/^\S+/)?.[0];
+  const from = CONTINUATION_GUTTER.exec(row)?.[0].length ?? 0;
+  const word = row.slice(from).match(/^\S+/)?.[0];
   if (!previous || !word || LINE_START.test(word) || BORDER.test(previous) || BORDER.test(row.trimEnd())) return;
-  const indent = row.length - text.length;
-  const width = cols - indent;
-  const margin = Math.min(2, Math.max(1, indent));
+  const width = cols - from;
+  const margin = Math.min(2, Math.max(1, from));
   const tail = previous.match(/\S+$/)?.[0] ?? "";
   const path = /[/\\]/.test(tail);
   // A pane can cut a path at the edge or at its last fitting slash or hyphen. A new URL starts its own token.
@@ -206,8 +205,8 @@ export function continuation(previous: string, row: string, cols: number, end = 
     ((end >= cols - margin && (tail.length + word.length > width - margin || (path && /[/\\]|\.\w|:\d/.test(word)))) ||
       (component && end + component > cols))
   )
-    return text;
-  if (end + word.length > cols - 3 && word.length < width) return ` ${text}`;
+    return { from, space: "" };
+  if (end + word.length > cols - 3 && word.length < width) return { from, space: " " };
 }
 
 // What a person reads in the terminal: soft-wrapped rows and rows an agent wrapped itself are joined back
@@ -237,7 +236,10 @@ export function renderedOutput(terminal: Terminal) {
       if (!line) continue;
       const row = line.translateToString(true, 0, Math.min(line.length, terminal.cols));
       if (line.isWrapped) text += row;
-      else text += continuation(previous, row, terminal.cols) ?? `${index ? "\n" : ""}${row}`;
+      else {
+        const join = continuation(previous, row, terminal.cols);
+        text += join ? join.space + row.slice(join.from) : `${index ? "\n" : ""}${row}`;
+      }
       previous = row.trimEnd();
     }
   }

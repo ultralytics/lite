@@ -5,7 +5,7 @@ import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { FitAddon, type ITerminalDimensions } from "@xterm/addon-fit";
 import { type ISearchOptions, SearchAddon } from "@xterm/addon-search";
 import { Unicode11Addon } from "@xterm/addon-unicode11";
-import { type ILink, type ITheme, Terminal } from "@xterm/xterm";
+import { type IBufferLine, type ILink, type ITheme, Terminal } from "@xterm/xterm";
 import { ArrowDownToLine, ChevronDown, ChevronUp, Search, X } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import "@xterm/xterm/css/xterm.css";
@@ -139,41 +139,48 @@ function terminalLinks(
       columns += cell.getChars()[0] || (cell.getWidth() ? " " : "_");
     return columns;
   };
-  const startColumn = (row: number) => {
-    if (buffer.getLine(row)?.isWrapped) return 0;
-    const current = layout(row);
-    const joined = continuation(layout(row - 1).trimEnd(), current, terminal.cols);
-    return joined && !joined.startsWith(" ") ? current.length - joined.length : -1;
+  const softWrap = { from: 0, space: "" };
+  const wrap = (row: number) => {
+    if (buffer.getLine(row)?.isWrapped) return softWrap;
+    return continuation(layout(row - 1).trimEnd(), layout(row), terminal.cols);
   };
   let first = y - 1;
-  while (first > 0 && startColumn(first) >= 0) first--;
+  while (first > 0 && wrap(first)) first--;
   let text = "";
-  const cells: { x: number; y: number; right: number }[] = [];
-  for (let row = first, from = 0; row < buffer.length && from >= 0; from = startColumn(++row)) {
+  const rows: { line: IBufferLine; from: number; start: number; end: number }[] = [];
+  for (let row = first, join: ReturnType<typeof wrap> = softWrap; join; join = wrap(++row)) {
     const line = buffer.getLine(row);
     if (!line) break;
-    // Keep drawn spaces in a soft wrap. A program-drawn wrap can leave padding at the right.
-    const drawn = line.translateToString(true, from, terminal.cols);
-    const end = text.length + (buffer.getLine(row + 1)?.isWrapped ? drawn : drawn.trimEnd()).length;
-    for (let x = from; x < terminal.cols && text.length < end; x++) {
-      line.getCell(x, cell);
-      if (!cell.getWidth()) continue;
-      const chars = cell.getChars() || " ";
-      text += chars;
-      const position = { x: x + 1, y: row + 1, right: x + cell.getWidth() };
-      for (let i = 0; i < chars.length; i++) cells.push(position);
-    }
+    const drawn = line.translateToString(true, join.from, terminal.cols);
+    text += join.space;
+    const start = text.length;
+    text += buffer.getLine(row + 1)?.isWrapped ? drawn : drawn.trimEnd();
+    rows.push({ line, from: join.from, start, end: text.length });
   }
+
+  // Resolve only matched endpoints to cells. A quoted path can span a whole paragraph of word wraps.
+  const point = (index: number, last: boolean) => {
+    const i = rows.findIndex((row) => index < row.end);
+    const { line, from, start } = rows[i];
+    let x = from;
+    let offset = start;
+    for (; line.getCell(x, cell); x++) {
+      if (!cell.getWidth()) continue;
+      offset += cell.getChars().length || 1;
+      if (index < offset) break;
+    }
+    return { x: index < start ? Math.max(1, from) : x + (last ? cell.getWidth() : 1), y: first + i + 1 };
+  };
   const links: ILink[] = [];
+  const hovered = rows[y - 1 - first];
   const add = (start: number, label: string, target: string, line?: number) => {
-    const end = cells[start + label.length - 1];
-    if (cells[start].y <= y && end.y >= y) {
+    const end = start + label.length - 1;
+    if (start < hovered.end && end >= hovered.start)
       links.push({
-        range: { start: cells[start], end: { x: end.right, y: end.y } },
+        range: { start: point(start, false), end: point(end, true) },
         text: label,
         activate: (event) => open(event, target, line),
       });
-    }
   };
   let offset = 0;
   for (const [i, part] of text.split(LINK).entries()) {
@@ -355,7 +362,7 @@ function selectedLines(terminal: Terminal) {
       lines.push(line);
       continue;
     }
-    const space = continuation(previous.text, line.text, terminal.cols, previous.end) === head ? "" : " ";
+    const space = continuation(previous.text, line.text, terminal.cols, previous.end)?.space ?? " ";
     previous.text += space + head;
     previous.styles.push(...(space ? [0] : []), ...line.styles.slice(line.text.length - head.length));
     previous.end = line.end;
