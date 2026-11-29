@@ -91,6 +91,15 @@ jobs:
         with:
           tool: cargo-llvm-cov
 
+      # OpenSSH reads its config and keys from the account's home only, so the Rust SSH tests reach the
+      # sshd they start on localhost through this alias, and skip where it is missing.
+      - name: Let Rust tests reach a local SSH server
+        if: runner.os == 'Linux'
+        run: |
+          install -d -m 700 ~/.ssh
+          ssh-keygen -q -t ed25519 -N '' -f ~/.ssh/lite-test
+          printf 'Host lite-test\n  HostName 127.0.0.1\n  IdentityFile ~/.ssh/lite-test\n  StrictHostKeyChecking no\n  UserKnownHostsFile /dev/null\n  LogLevel ERROR\n' >> ~/.ssh/config
+
       - name: Test Rust with coverage
         if: runner.os == 'Linux'
         run: cargo llvm-cov --manifest-path src-tauri/Cargo.toml --lcov --output-path coverage/rust.info
