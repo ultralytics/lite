@@ -1419,3 +1419,246 @@ fn codex_and_qwen_context_comes_from_the_newest_report() {
     assert_eq!(context.context_used_percent, Some(25.0));
     assert_eq!(context.context_window, Some(1000));
 }
+
+// A real sshd on a free localhost port, running as the current user with its own host key. The client
+// reaches it through the `lite-test` host alias CI writes to ~/.ssh/config (OpenSSH reads its config
+// and keys from the account's home, not from anything a test can set), so without that alias, or
+// without sshd, the SSH tests skip. Linux only: Lite's remote scripts use GNU find and head.
+#[cfg(target_os = "linux")]
+struct Sshd {
+    child: std::process::Child,
+    host: String,
+}
+
+#[cfg(target_os = "linux")]
+impl Sshd {
+    fn start(directory: &Path) -> Option<Self> {
+        let key = std::env::home_dir()?.join(".ssh/lite-test.pub");
+        let sshd = Path::new("/usr/sbin/sshd");
+        if !sshd.is_file() || !key.is_file() {
+            eprintln!("skipped: needs /usr/sbin/sshd and the lite-test SSH alias that CI sets up");
+            return None;
+        }
+        fs::create_dir_all(directory).unwrap();
+        let host_key = directory.join("host_key");
+        assert!(
+            Command::new("ssh-keygen")
+                .args(["-q", "-t", "ed25519", "-N", "", "-f"])
+                .arg(&host_key)
+                .status()
+                .unwrap()
+                .success()
+        );
+        fs::copy(key, directory.join("authorized_keys")).unwrap();
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let config = directory.join("sshd_config");
+        fs::write(
+            &config,
+            format!(
+                "Port {port}\nListenAddress 127.0.0.1\nHostKey {}\nAuthorizedKeysFile {}\nPidFile none\nStrictModes no\nUsePAM no\nPasswordAuthentication no\nKbdInteractiveAuthentication no\n",
+                path_text(&host_key),
+                path_text(&directory.join("authorized_keys")),
+            ),
+        )
+        .unwrap();
+        let mut child = Command::new(sshd)
+            .arg("-D")
+            .arg("-e")
+            .arg("-f")
+            .arg(&config)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        // sshd says when it listens; the rest of its log is drained so it never blocks on the pipe
+        let mut log = BufReader::new(child.stderr.take().unwrap());
+        let mut line = String::new();
+        while !line.contains("Server listening") {
+            line.clear();
+            assert!(log.read_line(&mut line).unwrap() > 0, "sshd exited: {line}");
+        }
+        thread::spawn(move || std::io::copy(&mut log, &mut std::io::sink()));
+        Some(Self {
+            child,
+            host: format!("ssh://lite-test:{port}"),
+        })
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for Sshd {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+// The same folder, Git and session commands the local tests drive, through a real SSH connection.
+#[cfg(target_os = "linux")]
+#[test]
+fn ssh_workspaces_browse_edit_and_run_sessions_over_a_real_connection() {
+    use tauri::async_runtime::block_on;
+    let workspace = Workspace::new("ssh");
+    let Some(sshd) = Sshd::start(&workspace.base.join("sshd")) else {
+        return;
+    };
+    let app = || workspace.app.handle().clone();
+    let roots = || workspace.app.state::<Roots>();
+    let settings = || workspace.app.state::<FileBrowserSettings>();
+    workspace.git(&["init", "-b", "main"]);
+    fs::write(workspace.root.join("tracked.txt"), "one\n").unwrap();
+    workspace.git(&["add", "."]);
+    workspace.git(&["commit", "-m", "First commit"]);
+    workspace.git(&[
+        "remote",
+        "add",
+        "origin",
+        "git@github.com:ultralytics/lite.git",
+    ]);
+    fs::write(workspace.root.join("tracked.txt"), "two\n").unwrap();
+    fs::create_dir_all(workspace.root.join("dir")).unwrap();
+    fs::write(workspace.root.join("dir/new.txt"), "fresh\n").unwrap();
+
+    assert!(
+        block_on(use_ssh_directory(
+            app(),
+            roots(),
+            sshd.host.clone(),
+            " ".into()
+        ))
+        .is_err()
+    );
+    assert!(
+        block_on(use_ssh_directory(
+            app(),
+            roots(),
+            sshd.host.clone(),
+            "~user".into()
+        ))
+        .is_err()
+    );
+    assert!(
+        block_on(use_ssh_directory(
+            app(),
+            roots(),
+            "-oProxyCommand=x".into(),
+            "/".into()
+        ))
+        .is_err()
+    );
+    let grant = block_on(use_ssh_directory(
+        app(),
+        roots(),
+        sshd.host.clone(),
+        path_text(&workspace.root),
+    ))
+    .unwrap();
+    assert_eq!(grant.path, path_text(&workspace.root));
+    assert_eq!(grant.host.as_deref(), Some(sshd.host.as_str()));
+    let id = grant.id;
+    let path = |relative: &str| path_text(&workspace.root.join(relative));
+
+    let listing = block_on(list_directory(
+        settings(),
+        roots(),
+        id.clone(),
+        path(""),
+        None,
+    ))
+    .unwrap();
+    let names: Vec<_> = listing
+        .entries
+        .iter()
+        .map(|entry| entry.name.as_str())
+        .collect();
+    assert_eq!(names, [".git", "dir", "tracked.txt"]);
+    assert!(
+        block_on(list_directory(
+            settings(),
+            roots(),
+            id.clone(),
+            "/etc".into(),
+            None
+        ))
+        .is_err()
+    );
+
+    let status =
+        serde_json::to_value(block_on(git_status(roots(), id.clone())).unwrap().unwrap()).unwrap();
+    assert_eq!(status["branch"], "main");
+    assert_eq!(
+        status["changes"],
+        serde_json::json!([
+            { "status": " M", "path": "tracked.txt" },
+            { "status": "??", "path": "dir/new.txt" },
+        ])
+    );
+    assert_eq!(status["lastCommit"]["subject"], "First commit");
+    assert_eq!(
+        block_on(git_remote(roots(), id.clone()))
+            .unwrap()
+            .as_deref(),
+        Some("https://github.com/ultralytics/lite")
+    );
+    let diff = block_on(git_diff(roots(), id.clone(), "tracked.txt".into())).unwrap();
+    assert!(diff.contains("-one") && diff.contains("+two"));
+    assert!(
+        block_on(git_diff(roots(), id.clone(), "dir/new.txt".into()))
+            .unwrap()
+            .contains("+fresh")
+    );
+
+    let file = serde_json::to_value(
+        block_on(read_text_file(roots(), id.clone(), path("tracked.txt"))).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(file["contents"], "two\n");
+    assert_eq!(file["baseline"], "one\n");
+    block_on(write_text_file(
+        roots(),
+        id.clone(),
+        path("tracked.txt"),
+        "three\n".into(),
+        "two\n".into(),
+    ))
+    .unwrap();
+    assert_eq!(
+        fs::read_to_string(workspace.root.join("tracked.txt")).unwrap(),
+        "three\n"
+    );
+    assert!(
+        block_on(write_text_file(
+            roots(),
+            id.clone(),
+            path("tracked.txt"),
+            "lost".into(),
+            "two\n".into()
+        ))
+        .unwrap_err()
+        .contains("changed on disk")
+    );
+    block_on(delete_entry(roots(), id.clone(), path("dir"))).unwrap();
+    assert!(!workspace.root.join("dir").exists());
+
+    // A shell session runs over ssh -tt in the real PTY, in the granted folder
+    let exits = events(&workspace.app, "pty-exit");
+    let session = uuid::Uuid::new_v4().to_string();
+    let output = Received::default();
+    let mut launch = workspace.launch(&session, "remote", "shell", None);
+    launch.root_id = id.clone();
+    launch.host = Some(sshd.host.clone());
+    workspace.spawn(&output, launch).unwrap();
+    workspace.type_text(&session, "printf 're%s|' mote; pwd\r");
+    output.wait_for("remote|");
+    assert!(output.text().contains(&path("")));
+    workspace.type_text(&session, "exit\r");
+    assert_eq!(next_event(&exits)["runId"], "remote");
+
+    let followed = block_on(follow_directory(app(), roots(), id.clone(), "/".into())).unwrap();
+    assert_eq!(followed.path, "/");
+}
