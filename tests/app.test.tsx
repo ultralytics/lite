@@ -726,7 +726,7 @@ describe("settings", () => {
     await click(switchFor("SSH hosts"));
     expect(localStorage.getItem("lite.remoteSsh.v1")).toBe("true");
     await click(switchFor("Keep computer awake"));
-    expect(localStorage.getItem("lite.keep-awake")).not.toBeNull();
+    expect(localStorage.getItem("lite.keep-awake")).toBe("true");
     // On by default: turning it off is remembered, and turning it on asks the system, which can refuse
     await click(await waitFor(() => switchFor("Notifications"), "the notifications switch"));
     await waitFor(() => localStorage.getItem("lite.notifications") === "false", "notifications off");
