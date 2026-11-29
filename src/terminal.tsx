@@ -2,11 +2,10 @@
 
 import { invoke } from "@tauri-apps/api/core";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
-import { FitAddon } from "@xterm/addon-fit";
+import { FitAddon, type ITerminalDimensions } from "@xterm/addon-fit";
 import { type ISearchOptions, SearchAddon } from "@xterm/addon-search";
 import { Unicode11Addon } from "@xterm/addon-unicode11";
-import { WebLinksAddon } from "@xterm/addon-web-links";
-import { type ILink, type ITheme, Terminal } from "@xterm/xterm";
+import { type IBufferLine, type ILink, type ITheme, Terminal } from "@xterm/xterm";
 import { ArrowDownToLine, ChevronDown, ChevronUp, Search, X } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import "@xterm/xterm/css/xterm.css";
@@ -16,6 +15,7 @@ import { InputGroup, InputGroupAddon, InputGroupButton, InputGroupInput } from "
 import { toast } from "@/components/ui/toast";
 import {
   connectTerminalOutput,
+  continuation,
   notifyTerminalOutput,
   readTerminalStream,
   recordTerminalInput,
@@ -119,27 +119,78 @@ const PARTIAL = /\x1b(?:[\]P](?:(?!\x07|\x1b\\)[\s\S])*|\[[\x30-\x3f]*[ -/]*|O)$
 const FILE_PATH =
   /(?<![\p{L}\p{N}\p{M}_@+.~:/\\-])(?:(['"`])([^'"`\r\n]+)\1|((?:file:\/\/[^\s'"`<>()[\]]+|((?:[a-z\d-]+\.)+[a-z]{2,})(?=\/)[\p{L}\p{N}\p{M}_.~:/?#@!$&+,;=%[\]-]+(?<![.,;:!?\]])|(?:~[\\/]|[A-Za-z]:[\\/]|[\\/]{1,2})?(?:[\p{L}\p{N}\p{M}_@+.-]+[\\/])*[\p{L}\p{N}\p{M}_@+.-]+[\\/]?)))(?::(\d+)(?::\d+)?)?/gu;
 
-// Read the full wrapped line and map UTF-16 offsets back to terminal cells, including wide characters.
-function fileLinks(
+// Shared with rich copy. URLs can contain balanced parentheses and end before prose punctuation.
+const LINK =
+  /(https?:\/\/(?:\([^\s()<>"']*\)|[^\s()<>"'*`{}|\\^])*(?:\([^\s()<>"']*\)|[^\s()<>"'*`{}|\\^.,;:!?~[\]]))/i;
+
+// Read the same logical link from any of its rows, whether xterm or the program drew the wrap.
+function terminalLinks(
   terminal: Terminal,
   y: number,
   open: (event: MouseEvent, path: string, line?: number) => void,
 ): ILink[] {
   const buffer = terminal.buffer.active;
+  const cell = buffer.getNullCell();
+  // Wrap decisions use columns. A wide glyph occupies two, and a combining sequence occupies one.
+  const layout = (row: number) => {
+    const line = buffer.getLine(row);
+    let columns = "";
+    for (let x = 0; line && x < terminal.cols && line.getCell(x, cell); x++)
+      columns += cell.getChars()[0] || (cell.getWidth() ? " " : "_");
+    return columns;
+  };
+  const softWrap = { from: 0, space: "" };
+  const wrap = (row: number) => {
+    if (buffer.getLine(row)?.isWrapped) return softWrap;
+    return continuation(layout(row - 1).trimEnd(), layout(row), terminal.cols);
+  };
   let first = y - 1;
-  while (first > 0 && buffer.getLine(first)?.isWrapped) first--;
+  while (first > 0 && wrap(first)) first--;
   let text = "";
-  const cells: { x: number; y: number }[] = [];
-  for (let row = first; row < buffer.length && (row === first || buffer.getLine(row)?.isWrapped); row++)
-    for (let x = 0; x < terminal.cols; x++) {
-      const cell = buffer.getLine(row)?.getCell(x);
-      if (!cell?.getWidth()) continue;
-      const chars = cell.getChars() || " ";
-      text += chars;
-      for (let i = 0; i < chars.length; i++) cells.push({ x: x + 1, y: row + 1 });
+  const rows: { line: IBufferLine; from: number; start: number; end: number }[] = [];
+  for (let row = first, join: ReturnType<typeof wrap> = softWrap; join; join = wrap(++row)) {
+    const line = buffer.getLine(row);
+    if (!line) break;
+    const drawn = line.translateToString(true, join.from, terminal.cols);
+    text += join.space;
+    const start = text.length;
+    text += buffer.getLine(row + 1)?.isWrapped ? drawn : drawn.trimEnd();
+    rows.push({ line, from: join.from, start, end: text.length });
+  }
+
+  // Resolve only matched endpoints to cells. A quoted path can span a whole paragraph of word wraps.
+  const point = (index: number, last: boolean) => {
+    const i = rows.findIndex((row) => index < row.end);
+    const { line, from, start } = rows[i];
+    let x = from;
+    let offset = start;
+    for (; line.getCell(x, cell); x++) {
+      if (!cell.getWidth()) continue;
+      offset += cell.getChars().length || 1;
+      if (index < offset) break;
     }
-  return Array.from(text.matchAll(FILE_PATH)).flatMap(
-    ({ 0: link, 1: quote, 2: quoted, 3: plain, 4: host, 5: suffix, index }) => {
+    return { x: index < start ? Math.max(1, from) : x + (last ? cell.getWidth() : 1), y: first + i + 1 };
+  };
+  const links: ILink[] = [];
+  const hovered = rows[y - 1 - first];
+  const add = (start: number, label: string, target: string, line?: number) => {
+    const end = start + label.length - 1;
+    if (start < hovered.end && end >= hovered.start)
+      links.push({
+        range: { start: point(start, false), end: point(end, true) },
+        text: label,
+        activate: (event) => open(event, target, line),
+      });
+  };
+  let offset = 0;
+  for (const [i, part] of text.split(LINK).entries()) {
+    const base = offset;
+    offset += part.length;
+    if (i % 2) {
+      if (URL.canParse(part)) add(base, part, part);
+      continue;
+    }
+    for (const { 0: link, 1: quote, 2: quoted, 3: plain, 4: host, 5: suffix, index } of part.matchAll(FILE_PATH)) {
       const value = quoted ?? plain.replace(/\.+$/, "");
       const [path, embeddedLine] = value.split(/:(\d+)(?::\d+)?$/);
       const line = suffix ?? embeddedLine;
@@ -147,20 +198,18 @@ function fileLinks(
         (!/[\\/]/.test(path) && !(line && /(?<!\.)\.[A-Za-z]\w*$/.test(path))) ||
         /^(?!file:)[a-z][a-z\d+.-]*:\/\//i.test(path)
       )
-        return [];
+        continue;
       const start = index + (quote ? 1 : 0);
-      const end = suffix ? index + link.length - 1 : start + value.length - 1;
-      if (!path || cells[start].y > y || cells[end].y < y) return [];
-      return [
-        {
-          range: { start: cells[start], end: cells[end] },
-          text: text.slice(start, end + 1),
-          activate: (event: MouseEvent) =>
-            open(event, host && !line ? `https://${value}` : path.replace(/^@/, ""), line ? Number(line) : undefined),
-        },
-      ];
-    },
-  );
+      const label = suffix ? part.slice(start, index + link.length) : value;
+      add(
+        base + start,
+        label,
+        host && !line ? `https://${value}` : path.replace(/^@/, ""),
+        line ? Number(line) : undefined,
+      );
+    }
+  }
+  return links;
 }
 
 // Both CLIs indent their output two columns behind a marker such as ⏺ or •.
@@ -170,8 +219,6 @@ const LIST_ITEM = /^( *)(?:[-*•◦▪]|(\d{1,3})[.)]) (.*)$/;
 const CONTINUATION = /^ *(?:(?:[-*•◦▪⏺❯›>⎿]|\d{1,3}[.)]) +)*/;
 const HEADING = /^#{1,6} /;
 const TABLE = /[─━│┃┌┐└┘├┤┬┴┼]/;
-// A link may hold balanced parentheses, as Wikipedia's do, but not end on prose punctuation.
-const LINK = /(https?:\/\/(?:\([^\s()<>"]*\)|[^\s()<>"])*(?:\([^\s()<>"]*\)|[^\s()<>".,;:!?'"]))/;
 // Each style's HTML tag and the Markdown that marks it.
 const STYLES = [
   ["strong", "**"],
@@ -315,9 +362,7 @@ function selectedLines(terminal: Terminal) {
       lines.push(line);
       continue;
     }
-    // A row filled to the edge splits a link or path mid-token rather than at a space.
-    const tail = previous.text.slice(previous.text.lastIndexOf(" ") + 1);
-    const space = previous.end >= terminal.cols - 1 && /[/\\]/.test(tail) ? "" : " ";
+    const space = continuation(previous.text, line.text, terminal.cols, previous.end)?.space ?? " ";
     previous.text += space + head;
     previous.styles.push(...(space ? [0] : []), ...line.styles.slice(line.text.length - head.length));
     previous.end = line.end;
@@ -391,7 +436,7 @@ export function TerminalView({
   fontSize,
   active,
   working,
-  starting,
+  onFit,
   onZoom,
   onPrompt,
   onOutput,
@@ -406,7 +451,7 @@ export function TerminalView({
   fontSize: number;
   active: boolean;
   working: boolean;
-  starting: boolean;
+  onFit?: (size: ITerminalDimensions) => void;
   onZoom: (step: -1 | 0 | 1) => void;
   onPrompt: (text: string) => void;
   onOutput: (output: string, terminalStream: string) => void;
@@ -435,6 +480,7 @@ export function TerminalView({
   const [searchResult, setSearchResult] = useState({ resultIndex: -1, resultCount: 0 });
   const [scrolledUp, setScrolledUp] = useState(false);
   const searchQueryRef = useRef("");
+  const onFitRef = useRef(onFit);
   const resizeRef = useRef<() => void>(() => undefined);
   const checkRef = useRef(true);
   const workingRef = useRef(working);
@@ -490,12 +536,11 @@ export function TerminalView({
     const searchResults = searchAddon.onDidChangeResults((result) => {
       setSearchResult(result);
     });
-    terminal.loadAddon(new WebLinksAddon(openLink));
     // Shells count emoji as two cells; xterm's default Unicode 6 widths count one and misplace the cursor.
     terminal.loadAddon(new Unicode11Addon());
     terminal.unicode.activeVersion = "11";
     terminal.registerLinkProvider({
-      provideLinks: (y, callback) => callback(fileLinks(terminal, y, openLink)),
+      provideLinks: (y, callback) => callback(terminalLinks(terminal, y, openLink)),
     });
     terminal.open(container);
     const scroll = terminal.onScroll((viewportY) => setScrolledUp(viewportY < terminal.buffer.active.baseY));
@@ -570,6 +615,7 @@ export function TerminalView({
     });
     const resize = () => {
       fit.fit();
+      if (onFitRef.current) return onFitRef.current(terminal);
       void invoke("resize_session", {
         sessionId,
         cols: terminal.cols,
@@ -656,7 +702,6 @@ export function TerminalView({
       zoomRef.current(step);
       return false;
     });
-    resize();
 
     return () => {
       window.clearTimeout(settle);
@@ -706,8 +751,9 @@ export function TerminalView({
   }, [active]);
 
   useEffect(() => {
-    if (!starting) requestAnimationFrame(() => resizeRef.current());
-  }, [starting]);
+    onFitRef.current = onFit;
+    resizeRef.current();
+  }, [onFit]);
 
   useEffect(() => {
     const terminal = terminalRef.current;

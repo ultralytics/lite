@@ -5,6 +5,7 @@ import { getVersion } from "@tauri-apps/api/app";
 import { Channel, invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
+import type { ITerminalDimensions } from "@xterm/addon-fit";
 import {
   Archive,
   ArchiveRestore,
@@ -1802,7 +1803,7 @@ function App() {
   const [updateProgress, setUpdateProgress] = useState<number | null>(null);
   const [updateError, setUpdateError] = useState("");
   const updateDialog = useRef<HTMLDivElement>(null);
-  const runs = useRef(new Map<string, string>());
+  const runs = useRef(new Map<string, { id: string; fit: (size: ITerminalDimensions) => void }>());
   // What a launch's output channel calls; the listener effect fills it in.
   const receiveOutput = useRef<(sessionId: string, runId: string, data: Uint8Array) => void>(() => {});
   const recoveries = useRef(new Map<string, Promise<void>>());
@@ -2292,7 +2293,7 @@ function App() {
     // Output reaches Lite through a channel each launch opens, as raw bytes: an event would carry every
     // byte as a JSON number and hand back an array to copy again, on the busiest path there is.
     receiveOutput.current = (sessionId, runId, data) => {
-      if (runs.current.get(sessionId) !== runId) return;
+      if (runs.current.get(sessionId)?.id !== runId) return;
       const { title, path, activity, activityChanged, backgroundActivity, notification, rebuildFinished } =
         appendOutput(sessionId, data);
       if (rebuildFinished)
@@ -2343,7 +2344,7 @@ function App() {
     };
     void Promise.all([
       listen<{ sessionId: string; runId: string }>("pty-exit", ({ payload }) => {
-        if (runs.current.get(payload.sessionId) !== payload.runId) return;
+        if (runs.current.get(payload.sessionId)?.id !== payload.runId) return;
         runs.current.delete(payload.sessionId);
         forgetShellAgent(payload.sessionId);
         const timer = workTimers.current.get(payload.sessionId);
@@ -2355,7 +2356,7 @@ function App() {
         );
       }),
       listen<{ sessionId: string; runId: string; agent: Agent | null }>("shell-agent", ({ payload }) => {
-        if (runs.current.get(payload.sessionId) !== payload.runId) return;
+        if (runs.current.get(payload.sessionId)?.id !== payload.runId) return;
         setShellAgents((current) => {
           const agent = payload.agent ?? undefined;
           if (agent === current.get(payload.sessionId)) return current;
@@ -2427,8 +2428,9 @@ function App() {
     if (runs.current.has(session.id)) return true;
     recoveryFailures.current.delete(session.id);
     const runId = crypto.randomUUID();
-    runs.current.set(session.id, runId);
-    setStartingIds((current) => including(current, session.id));
+    // Let the terminal measure its pane before the child draws its first prompt.
+    const fitted = new Promise<ITerminalDimensions>((fit) => runs.current.set(session.id, { id: runId, fit }));
+    setStartingIds((current) => new Set(current).add(session.id));
     setError("");
     try {
       if (session.worktree) {
@@ -2444,6 +2446,7 @@ function App() {
       }
       const output = new Channel<ArrayBuffer>();
       output.onmessage = (data) => receiveOutput.current(session.id, runId, new Uint8Array(data));
+      const { cols, rows } = await fitted;
       const providerSessionId = await invoke<string | null>("spawn_session", {
         output,
         launch: {
@@ -2464,11 +2467,11 @@ function App() {
           theme: themeRef.current,
           resume,
           fork,
-          cols: 100,
-          rows: 30,
+          cols,
+          rows,
         },
       });
-      if (runs.current.get(session.id) !== runId) return false;
+      if (runs.current.get(session.id)?.id !== runId) return false;
       setSessions((current) =>
         current.map((item) =>
           item.id === session.id
@@ -2482,7 +2485,7 @@ function App() {
       );
       return true;
     } catch (reason) {
-      if (runs.current.get(session.id) === runId) runs.current.delete(session.id);
+      if (runs.current.get(session.id)?.id === runId) runs.current.delete(session.id);
       setSessions((current) => current.map((item) => (item.id === session.id ? { ...item, running: false } : item)));
       setError(String(reason));
       return false;
@@ -2797,7 +2800,7 @@ function App() {
     // The resumed process draws its conversation again, so the old output is not replayed above it.
     resetOutput(session.id);
     const stopped = { ...session, running: false };
-    setSessions((current) => current.map((item) => (item.id === session.id ? stopped : item)));
+    flushSync(() => setSessions((current) => current.map((item) => (item.id === session.id ? stopped : item))));
     await launch(stopped, true);
   }
 
@@ -3586,7 +3589,7 @@ function App() {
                           window shrinks, that height would otherwise give the panel a scroll range, and every
                           terminal would sit scrolled partway out of view. */}
                       {sessions.map((session) =>
-                        session.running ? (
+                        session.running || runs.current.has(session.id) ? (
                           <div
                             key={session.id}
                             aria-hidden={!selected.running || session.id !== selectedId}
@@ -3601,7 +3604,7 @@ function App() {
                               fontSize={terminalFontSize}
                               active={selected.running && session.id === selectedId}
                               working={working.has(session.id)}
-                              starting={startingIds.has(session.id)}
+                              onFit={startingIds.has(session.id) ? runs.current.get(session.id)?.fit : undefined}
                               onZoom={zoomTerminal}
                               onOutput={(output, terminalStream) =>
                                 rememberGitHubReferences(session.id, output, terminalStream)
