@@ -5,6 +5,9 @@
 import { GlobalRegistrator } from "@happy-dom/global-registrator";
 
 GlobalRegistrator.register({ url: "http://localhost/" });
+// happy-dom draws no canvas, and xterm paints its overview ruler on one: a context that accepts every call
+HTMLCanvasElement.prototype.getContext = (() =>
+  new Proxy({}, { get: (context, key) => Reflect.get(context, key) ?? (() => ({ width: 0 })) })) as never;
 const { mockIPC, mockWindows } = await import("@tauri-apps/api/mocks");
 
 // Vite's eager `?url` glob: each matching file maps to its own URL
@@ -23,6 +26,7 @@ export const ipc: Record<string, (args: Record<string, unknown>) => unknown> = {
     isDirectory: true,
     repository: { branch: "main", root: path, worktree: false },
   }),
+  follow_directory: ({ path }) => ({ id: `root:${path}`, path, host: null }),
   github_repositories: () => ({ signedIn: true, repositories: [] }),
   monospace_fonts: () => ["Menlo"],
   provider_auth: () => [],
@@ -30,10 +34,13 @@ export const ipc: Record<string, (args: Record<string, unknown>) => unknown> = {
 };
 export const calls: [string, Record<string, unknown>][] = [];
 mockWindows("main");
-mockIPC((cmd, args) => {
-  calls.push([cmd, args as Record<string, unknown>]);
-  return ipc[cmd]?.(args as Record<string, unknown>) ?? null;
-});
+mockIPC(
+  (cmd, args) => {
+    calls.push([cmd, args as Record<string, unknown>]);
+    return ipc[cmd]?.(args as Record<string, unknown>) ?? null;
+  },
+  { shouldMockEvents: true },
+);
 
 // Bun reports only modules a test loads, so load all of src to count untested files as uncovered.
 // main.tsx mounts the app into #root, which tests/app.test.tsx then drives.
