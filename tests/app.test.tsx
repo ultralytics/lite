@@ -422,12 +422,24 @@ describe("app", () => {
     await click(byText("Set up"));
     expect(await recorded("open_setup_docs", from)).toMatchObject({ agent: "gemini" });
     ipc.agent_availability = available;
-    // A repository without a clone is cloned, then the installed agent starts in it
+    // A new account is checked, picked, and the installed agent starts on it in a fresh clone
+    await click(button("Claude Code account"));
+    await click(await waitFor(() => menuItem("Add account"), "the account menu"));
+    const account = await waitFor(() => field("Account name"), "the account field");
+    await type(account, "Work Laptop");
+    await waitFor(() => text().includes("Use up to 32 lowercase letters"), "the name rule");
+    await type(account, "work");
+    await click(byText("Add account", "[role=dialog] button"));
     await click(await waitFor(() => repoRow("ultralytics/lite"), "the repositories"));
     await click(await enabled("Start Claude Code"));
     expect(await recorded("prepare_repository", from)).toEqual({ owner: "ultralytics", name: "lite", local: null });
     claude = (await recorded("spawn_session", from)) as Spawn;
-    expect(claude.launch).toMatchObject({ agent: "claude", cwd: "/home/lite/repos/lite", resume: false });
+    expect(claude.launch).toMatchObject({
+      agent: "claude",
+      account: "work",
+      cwd: "/home/lite/repos/lite",
+      resume: false,
+    });
     await waitFor(() => !dialog(), "the dialog to close");
 
     from = calls.length;
@@ -519,13 +531,11 @@ describe("app", () => {
       throw new Error("HTTP 401 Unauthorized");
     };
     await click(button("Refresh"));
-    let from = calls.length;
-    await click(await waitFor(() => byText("Sign in again"), "the sign-in prompt"));
-    expect(((await recorded("spawn_session", from)) as Spawn).launch).toMatchObject({ agent: "claude" });
-    await waitFor(() => text().includes("Sign in · Claude Code"), "the sign-in session");
+    await waitFor(() => byText("Sign in again"), "the sign-in prompt");
+    expect(panel()).toContain("Claude Code rejected its saved sign-in");
 
     ipc.fork_source = () => "provider-session-1";
-    from = calls.length;
+    const from = calls.length;
     await contextMenu(row(claudeId));
     await click(menuItem("Fork"));
     expect(await recorded("fork_source", from)).toMatchObject({ sessionId: claudeId, agent: "claude" });
@@ -624,6 +634,8 @@ describe("app", () => {
     await click(await waitFor(() => button("Remove the Anthropic key"), "the saved key"));
     expect(await recorded("delete_api_key", from)).toEqual({ name: "claude" });
     await waitFor(() => !button("Remove the Anthropic key"), "the key to leave");
+    await click(button("Forget the work Claude Code account"));
+    expect(JSON.parse(localStorage.getItem("lite.claudeAccounts.v1") ?? "")).toEqual([]);
     await click(button("Replace the OpenAI key"));
     expect(text()).toContain("Replace OpenAI API key");
     await click(byText("Cancel"));
@@ -663,23 +675,6 @@ describe("app", () => {
     await toggle("Notifications");
     await waitFor(() => settings().includes("Allow notifications for Lite"), "the refusal");
 
-    await click(byText("Accounts"));
-    await click(byText("Add account"));
-    await click(await waitFor(() => menuItem("Claude Code"), "the Claude Code item"));
-    const account = await waitFor(() => field("Account name"), "the account field");
-    await type(account, "Work Laptop");
-    await waitFor(() => text().includes("Use up to 32 lowercase letters"), "the name rule");
-    await type(account, "work");
-    from = calls.length;
-    await click(byText("Add account", "[role=dialog] button:not([aria-haspopup])"));
-    expect(((await recorded("spawn_session", from)) as Spawn).launch).toMatchObject({
-      agent: "claude",
-      account: "work",
-    });
-    await openSettings("Accounts");
-    await click(await waitFor(() => button("Forget the work Claude Code account"), "the account row"));
-    expect(button("Forget the work Claude Code account")).toBeNull();
-
     let finish: (error: Error) => void = () => {};
     ipc.check_update = () => ({
       version: "0.1.0",
@@ -712,7 +707,11 @@ describe("app", () => {
       [...document.querySelectorAll<HTMLElement>('[data-slot="item"][data-context-session]:not([data-archived])')].map(
         (item) => item.dataset.contextSession ?? "",
       );
-    const [first, second] = order();
+    // A sign-in session cannot be archived, so the row moved is one that can
+    const first = order()[0];
+    const second = order().find(
+      (id) => id !== first && row(id)?.querySelector('button[aria-label^="Archive"]'),
+    ) as string;
     const drag = async (id: string, clientY: number) => {
       const item = row(id) as HTMLElement;
       const pointer = (type: string, y: number) =>
