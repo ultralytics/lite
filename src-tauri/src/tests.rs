@@ -1086,6 +1086,34 @@ fn shell_sessions_run_in_a_real_terminal_and_reattach_after_a_reload() {
     assert!(!first.text().contains("reattached"));
     assert!(!tauri::async_runtime::block_on(agent_shells(sessions(), id.clone())).unwrap());
 
+    // Antigravity names its conversation through the title, which only the current run may record
+    let conversation = uuid::Uuid::new_v4().to_string();
+    let record = |run: &str| {
+        record_antigravity_session(
+            workspace.app.handle().clone(),
+            sessions(),
+            workspace.app.state::<ProviderSessions>(),
+            id.clone(),
+            run.into(),
+            conversation.clone(),
+        )
+    };
+    record("run-1").unwrap();
+    assert!(
+        workspace
+            .app
+            .state::<ProviderSessions>()
+            .0
+            .lock()
+            .unwrap()
+            .is_empty()
+    );
+    record("run-2").unwrap();
+    assert_eq!(
+        workspace.app.state::<ProviderSessions>().0.lock().unwrap()[&id],
+        conversation
+    );
+
     workspace.type_text(&id, "exit 3\r");
     let exit = next_event(&exits);
     assert_eq!(exit["sessionId"], id);
@@ -1647,6 +1675,8 @@ fn ssh_workspaces_browse_edit_and_run_sessions_over_a_real_connection() {
     block_on(delete_entry(roots(), id.clone(), path("dir"))).unwrap();
     assert!(!workspace.root.join("dir").exists());
 
+    assert!(block_on(read_image_file(roots(), id.clone(), path("tracked.txt"))).is_ok());
+
     // A shell session runs over ssh -tt in the real PTY, in the granted folder
     let exits = events(&workspace.app, "pty-exit");
     let session = uuid::Uuid::new_v4().to_string();
@@ -1704,4 +1734,96 @@ fn monospace_fonts_lists_only_monospaced_system_families() {
     let mut sorted = families.clone();
     sorted.sort_by_key(|family| family.to_lowercase());
     assert_eq!(families, sorted);
+}
+
+// Grants and the hidden-files choice live in the app data folder, so they survive a restart.
+#[cfg(not(windows))]
+#[test]
+fn folder_grants_and_settings_survive_a_restart() {
+    use tauri::async_runtime::block_on;
+    let workspace = Workspace::new("grants");
+    let app = || workspace.app.handle().clone();
+    let roots = || workspace.app.state::<Roots>();
+    fs::create_dir_all(workspace.root.join("sub")).unwrap();
+    assert!(default_directory(app(), roots(), None).unwrap().is_none());
+    let grant = block_on(use_directory(
+        app(),
+        roots(),
+        path_text(&workspace.root.join("new")),
+    ))
+    .unwrap();
+    assert!(workspace.root.join("new").is_dir());
+    let restarted = default_directory(app(), roots(), None).unwrap().unwrap();
+    assert_eq!(restarted.path, grant.path);
+    let typed = default_directory(app(), roots(), Some(path_text(&workspace.root)))
+        .unwrap()
+        .unwrap();
+    assert_eq!(typed.path, path_text(&workspace.root));
+
+    // A shell's cd moves its grant; the reloaded app sees the move and the revocation
+    let moved = block_on(follow_directory(
+        app(),
+        roots(),
+        grant.id.clone(),
+        path_text(&workspace.root.join("sub")),
+    ))
+    .unwrap();
+    assert_eq!(moved.id, grant.id);
+    let reloaded = load_roots(workspace.app.handle());
+    assert!(matches!(
+        reloaded.0.lock().unwrap().get(&grant.id),
+        Some(WorkspaceRoot::Local(path)) if path == &workspace.root.join("sub")
+    ));
+    revoke_directory(app(), roots(), grant.id.clone()).unwrap();
+    assert!(
+        !load_roots(workspace.app.handle())
+            .0
+            .lock()
+            .unwrap()
+            .contains_key(&grant.id)
+    );
+    assert!(
+        block_on(follow_directory(
+            app(),
+            roots(),
+            grant.id,
+            path_text(&workspace.root)
+        ))
+        .is_err()
+    );
+    assert!(
+        block_on(use_directory(
+            app(),
+            roots(),
+            path_text(&workspace.base.join("data/roots.json"))
+        ))
+        .is_err()
+    );
+
+    let settings = || workspace.app.state::<FileBrowserSettings>();
+    set_hide_hidden_files(app(), settings(), true).unwrap();
+    assert!(hide_hidden_files(settings()));
+    assert!(
+        load_file_browser_settings(workspace.app.handle())
+            .hide_hidden
+            .load(Ordering::Relaxed)
+    );
+    set_hide_hidden_files(app(), settings(), false).unwrap();
+    assert!(
+        !load_file_browser_settings(workspace.app.handle())
+            .hide_hidden
+            .load(Ordering::Relaxed)
+    );
+
+    let image = workspace.root.join("image.png");
+    fs::write(&image, b"\x89PNG\r\n").unwrap();
+    assert!(block_on(read_image_file(roots(), "root".into(), path_text(&image))).is_ok());
+    assert!(
+        block_on(read_image_file(
+            roots(),
+            "root".into(),
+            path_text(&workspace.root.join("none.png"))
+        ))
+        .is_err()
+    );
 }
