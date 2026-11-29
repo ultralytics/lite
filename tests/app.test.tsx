@@ -54,8 +54,7 @@ const sessionId = () => spawned()?.launch.sessionId ?? "";
 const menuItem = (text: string) =>
   // An item's icon may carry its own title, so the label is what the text ends with
   [...document.querySelectorAll('[role="menuitem"]')].find((item) => item.textContent?.trim().endsWith(text)) as
-    | HTMLElement
-    | undefined;
+    HTMLElement | undefined;
 // A right click, the way the system menu opens on the element under the pointer
 const contextMenu = async (element: Element | null) => {
   await waitFor(() => !document.querySelector('[role="menu"]'), "the last menu to close");
@@ -84,8 +83,7 @@ const keydown = (target: Element, key: string, init: KeyboardEventInit & { keyCo
 };
 const menuItemStarting = (text: string) =>
   [...document.querySelectorAll('[role="menuitem"]')].find((item) => item.textContent?.trim().startsWith(text)) as
-    | HTMLElement
-    | undefined;
+    HTMLElement | undefined;
 
 const startAgent = async (label: string) => {
   const from = calls.length;
