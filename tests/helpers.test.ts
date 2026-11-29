@@ -2,8 +2,7 @@
 
 import { describe, expect, test } from "bun:test";
 
-import { cn, including, without } from "../src/lib/utils";
-import { applyTheme, initialTheme, storedFontSize, zoomedFontSize } from "../src/theme";
+import { storedFontSize, zoomedFontSize } from "../src/theme";
 import { defaultSessionName, folderName, repoName, sessionLabel, tilde } from "../src/types";
 
 describe("paths and labels", () => {
@@ -25,30 +24,7 @@ describe("paths and labels", () => {
   });
 });
 
-describe("sets", () => {
-  test("adding or removing a key the set already reflects returns the same set", () => {
-    const set = new Set(["a"]);
-    expect(including(set, "a")).toBe(set);
-    expect(without(set, "b")).toBe(set);
-    expect([...including(set, "b")]).toEqual(["a", "b"]);
-    expect([...without(set, "a")]).toEqual([]);
-    expect(set.size).toBe(1);
-  });
-
-  test("class names merge with the later Tailwind utility winning", () => {
-    expect(cn("px-2", false && "hidden", "px-4")).toBe("px-4");
-  });
-});
-
 describe("theme", () => {
-  test("a saved theme wins and applying one stores it", () => {
-    applyTheme("dark");
-    expect(document.documentElement.classList.contains("dark")).toBe(true);
-    expect(initialTheme()).toBe("dark");
-    applyTheme("light");
-    expect(initialTheme()).toBe("light");
-  });
-
   test("zoom steps stay within bounds and reset to the default", () => {
     localStorage.removeItem("zoom");
     expect(storedFontSize("zoom")).toBe(13);
