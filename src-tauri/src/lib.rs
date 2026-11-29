@@ -248,7 +248,7 @@ fn send_notification(_session_name: String, _session_id: String) {}
 // The number of sessions waiting on the user, on the Dock or taskbar icon, where someone who has
 // switched to another app will see it. Windows has no badge count; it keeps the notification alone.
 #[tauri::command]
-fn set_attention_badge<R: Runtime>(app: AppHandle<R>, count: u32) -> Result<(), String> {
+fn set_attention_badge(app: AppHandle, count: u32) -> Result<(), String> {
     let window = app.get_webview_window("main").ok_or("No main window")?;
     #[cfg(windows)]
     {
@@ -712,7 +712,7 @@ fn update_keep_awake(wake_lock: &WakeLock, enabled: bool, generation: u64) -> Re
 
 #[cfg(target_os = "linux")]
 #[tauri::command]
-async fn set_keep_awake<R: Runtime>(app: AppHandle<R>, enabled: bool) -> Result<(), String> {
+async fn set_keep_awake(app: AppHandle, enabled: bool) -> Result<(), String> {
     let generation = app.state::<WakeLock>().1.fetch_add(1, Ordering::SeqCst) + 1;
     tauri::async_runtime::spawn_blocking(move || {
         update_keep_awake(&app.state::<WakeLock>(), enabled, generation)
@@ -1303,7 +1303,7 @@ fn last_directory_path<R: Runtime>(app: &AppHandle<R>) -> Result<PathBuf, String
         .join("last-directory"))
 }
 
-fn repositories_record_path<R: Runtime>(app: &AppHandle<R>) -> Result<PathBuf, String> {
+fn repositories_record_path(app: &AppHandle) -> Result<PathBuf, String> {
     Ok(app
         .path()
         .app_data_dir()
@@ -1625,7 +1625,7 @@ fn ssh_native_session_state(
     }
 }
 
-fn load_codex_server<R: Runtime>(app: &AppHandle<R>) -> Result<CodexServer, String> {
+fn load_codex_server(app: &AppHandle) -> Result<CodexServer, String> {
     let endpoint = if cfg!(unix) {
         let home = std::env::var_os("CODEX_HOME")
             .filter(|home| !home.is_empty())
@@ -2436,8 +2436,8 @@ fn default_directory<R: Runtime>(
 }
 
 // The folder the user picks, canonical, starting from `start` when there is one; nothing if they cancel.
-fn pick_folder<R: Runtime>(
-    app: &AppHandle<R>,
+fn pick_folder(
+    app: &AppHandle,
     title: &str,
     start: Option<PathBuf>,
 ) -> Result<Option<PathBuf>, String> {
@@ -2454,8 +2454,8 @@ fn pick_folder<R: Runtime>(
 }
 
 #[tauri::command]
-async fn choose_directory<R: Runtime>(
-    app: AppHandle<R>,
+async fn choose_directory(
+    app: AppHandle,
     roots: State<'_, Roots>,
 ) -> Result<Option<DirectoryGrant>, String> {
     let Some(path) = pick_folder(&app, "Choose a project", default_directory_path(&app))? else {
@@ -2751,7 +2751,7 @@ async fn github_items(urls: Vec<String>) -> Vec<GitHubItem> {
 
 // Where Lite keeps the repositories it clones. The user may move it; otherwise it is `lite` in the home
 // folder, which every platform has.
-fn repositories_directory_path<R: Runtime>(app: &AppHandle<R>) -> Result<PathBuf, String> {
+fn repositories_directory_path(app: &AppHandle) -> Result<PathBuf, String> {
     match fs::read_to_string(repositories_record_path(app)?) {
         Ok(path) => Ok(PathBuf::from(path)),
         Err(_) => Ok(app
@@ -2763,14 +2763,12 @@ fn repositories_directory_path<R: Runtime>(app: &AppHandle<R>) -> Result<PathBuf
 }
 
 #[tauri::command]
-fn repositories_directory<R: Runtime>(app: AppHandle<R>) -> Result<String, String> {
+fn repositories_directory(app: AppHandle) -> Result<String, String> {
     repositories_directory_path(&app).map(|path| path_text(&path))
 }
 
 #[tauri::command]
-async fn choose_repositories_directory<R: Runtime>(
-    app: AppHandle<R>,
-) -> Result<Option<String>, String> {
+async fn choose_repositories_directory(app: AppHandle) -> Result<Option<String>, String> {
     let current = repositories_directory_path(&app)?;
     let Some(path) = pick_folder(
         &app,
@@ -2946,8 +2944,8 @@ fn list_github_repositories(
 }
 
 #[tauri::command]
-async fn github_repositories<R: Runtime>(
-    app: AppHandle<R>,
+async fn github_repositories(
+    app: AppHandle,
     query: String,
     known: Vec<String>,
 ) -> Result<GitHubRepositories, String> {
@@ -3003,8 +3001,8 @@ fn prepare_repository_path(
 }
 
 #[tauri::command]
-async fn prepare_repository<R: Runtime>(
-    app: AppHandle<R>,
+async fn prepare_repository(
+    app: AppHandle,
     roots: State<'_, Roots>,
     owner: String,
     name: String,
@@ -3585,8 +3583,8 @@ fn codex_thread_ids(server: &CodexServer, prefix: &str) -> Result<HashSet<String
 // A terminal title identifies the visible thread, which can be ephemeral (/btw) or
 // an unsaved fork. Only persisted threads can replace the session's resume target.
 #[tauri::command]
-async fn record_codex_session<R: Runtime>(
-    app: AppHandle<R>,
+async fn record_codex_session(
+    app: AppHandle,
     session_id: String,
     run_id: String,
     root_id: String,
@@ -3700,8 +3698,8 @@ fn codex_thread_resumable<R: Runtime>(
 // The saved conversation a fork of this tab copies, checked before the fork's tab exists. Codex names
 // a thread before its first message but saves nothing to fork until then.
 #[tauri::command]
-async fn fork_source<R: Runtime>(
-    app: AppHandle<R>,
+async fn fork_source(
+    app: AppHandle,
     session_id: String,
     agent: String,
     account: Option<String>,
@@ -4082,10 +4080,7 @@ fn load_api_keys<R: Runtime>(app: &AppHandle<R>) -> HashMap<String, String> {
 
 // The file is created owner-only rather than made so afterwards, so no save leaves it readable for a
 // moment between the rename and the change of mode.
-fn write_api_keys<R: Runtime>(
-    app: &AppHandle<R>,
-    keys: &HashMap<String, String>,
-) -> Result<(), String> {
+fn write_api_keys(app: &AppHandle, keys: &HashMap<String, String>) -> Result<(), String> {
     let path = api_keys_path(app)?;
     if let Some(directory) = path.parent() {
         fs::create_dir_all(directory).map_err(|error| error.to_string())?;
@@ -4115,10 +4110,7 @@ struct AccountIdentity {
 // Claude Code reports its own sign-in, per config folder, so a named account is asked the same way as
 // the default one and Lite never looks where either keeps its credentials. Signed in through a key, Claude
 // names no one, so the identity inside is only there for an account sign-in.
-fn claude_identity<R: Runtime>(
-    app: &AppHandle<R>,
-    account: Option<&str>,
-) -> Option<Option<AccountIdentity>> {
+fn claude_identity(app: &AppHandle, account: Option<&str>) -> Option<Option<AccountIdentity>> {
     let mut command = Command::new(resolve_executable("claude")?);
     command
         .args(["auth", "status", "--json"])
@@ -4169,8 +4161,8 @@ fn codex_identity(
 
 // The usage panel names the account a session's limits belong to.
 #[tauri::command]
-async fn claude_account<R: Runtime>(
-    app: AppHandle<R>,
+async fn claude_account(
+    app: AppHandle,
     account: Option<String>,
 ) -> Result<Option<AccountIdentity>, String> {
     tauri::async_runtime::spawn_blocking(move || {
@@ -4196,7 +4188,7 @@ fn key_hint(key: &str) -> String {
         .collect()
 }
 
-fn kimi_auth<R: Runtime>(app: &AppHandle<R>) -> Option<CliAuthMethod> {
+fn kimi_auth(app: &AppHandle) -> Option<CliAuthMethod> {
     let home = kimi_home(app).ok()?;
     // Check only whether Kimi has stored its sign-in.
     if home.join("credentials/kimi-code.json").is_file() {
@@ -4219,7 +4211,7 @@ fn kimi_auth<R: Runtime>(app: &AppHandle<R>) -> Option<CliAuthMethod> {
     .then_some(CliAuthMethod::Provider)
 }
 
-fn cli_auth<R: Runtime>(app: &AppHandle<R>, name: &str) -> Option<CliAuthMethod> {
+fn cli_auth(app: &AppHandle, name: &str) -> Option<CliAuthMethod> {
     match name {
         name if CODEX_PROVIDERS.iter().any(|provider| provider.id == name) => {
             let provider = codex_provider(Some(name))?;
@@ -4247,8 +4239,8 @@ struct ProviderAuth {
 }
 
 #[tauri::command]
-async fn provider_auth<R: Runtime>(
-    app: AppHandle<R>,
+async fn provider_auth(
+    app: AppHandle,
     accounts: HashMap<String, Vec<String>>,
 ) -> Result<Vec<ProviderAuth>, String> {
     tauri::async_runtime::spawn_blocking(move || {
@@ -4314,11 +4306,7 @@ async fn provider_auth<R: Runtime>(
 }
 
 #[tauri::command]
-async fn save_api_key<R: Runtime>(
-    app: AppHandle<R>,
-    name: String,
-    key: String,
-) -> Result<(), String> {
+async fn save_api_key(app: AppHandle, name: String, key: String) -> Result<(), String> {
     let key = key.trim().to_owned();
     if key.is_empty() {
         return Err("Enter an API key".into());
@@ -4332,7 +4320,7 @@ async fn save_api_key<R: Runtime>(
 }
 
 #[tauri::command]
-async fn delete_api_key<R: Runtime>(app: AppHandle<R>, name: String) -> Result<(), String> {
+async fn delete_api_key(app: AppHandle, name: String) -> Result<(), String> {
     let mut keys = load_api_keys(&app);
     if keys.remove(&name).is_some() {
         return write_api_keys(&app, &keys);
@@ -4528,7 +4516,7 @@ fn codex_config_states(path: &Path, stated: impl Fn(&str) -> bool) -> bool {
         .any(|line| stated(&line))
 }
 
-fn codex_declares_provider<R: Runtime>(app: &AppHandle<R>, provider: &str) -> bool {
+fn codex_declares_provider(app: &AppHandle, provider: &str) -> bool {
     let Ok(home) = codex_home(app) else {
         return false;
     };
@@ -4933,8 +4921,8 @@ struct Availability {
 }
 
 #[tauri::command]
-async fn agent_availability<R: Runtime>(
-    app: AppHandle<R>,
+async fn agent_availability(
+    app: AppHandle,
     agent: String,
     provider: Option<String>,
 ) -> Result<Availability, String> {
@@ -5023,10 +5011,7 @@ fn version_number(output: &str) -> Option<String> {
 
 // Resolves to no version when the install was cancelled, which is not a failure to report.
 #[tauri::command]
-async fn install_agent<R: Runtime>(
-    app: AppHandle<R>,
-    agent: String,
-) -> Result<Option<String>, String> {
+async fn install_agent(app: AppHandle, agent: String) -> Result<Option<String>, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let installer = app.state::<Installer>();
         let _turn = installer.turn()?;
@@ -5211,11 +5196,7 @@ fn installer_shell(script: &str) -> Result<Command, String> {
 }
 
 // Runs one installer where Cancel can stop it. False means it was cancelled.
-fn run_installer<R: Runtime>(
-    app: &AppHandle<R>,
-    mut command: Command,
-    name: &str,
-) -> Result<bool, String> {
+fn run_installer(app: &AppHandle, mut command: Command, name: &str) -> Result<bool, String> {
     if let Some(path) = user_path() {
         command.env("PATH", path);
     }
@@ -5281,7 +5262,7 @@ fn run_installer<R: Runtime>(
 // A new computer has no Git: macOS has only a stub until Apple's Command Line Tools are installed,
 // Windows has none, and Linux leaves it to the package manager. Each system's own installer adds it,
 // asking for the administrator's approval in its own window. False means it was cancelled.
-fn install_git<R: Runtime>(app: &AppHandle<R>) -> Result<bool, String> {
+fn install_git(app: &AppHandle) -> Result<bool, String> {
     // Apple's installer runs on its own once asked, and can be declined, so Lite does not wait for it.
     #[cfg(target_os = "macos")]
     {
@@ -5334,7 +5315,7 @@ fn install_git<R: Runtime>(app: &AppHandle<R>) -> Result<bool, String> {
 // a new computer gets both first. The CLI is GitHub's release build, unpacked into ~/.local/bin with no
 // administrator needed. False means it was cancelled.
 #[tauri::command]
-async fn prepare_github<R: Runtime>(app: AppHandle<R>) -> Result<bool, String> {
+async fn prepare_github(app: AppHandle) -> Result<bool, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let installer = app.state::<Installer>();
         let _turn = installer.turn()?;
@@ -5469,10 +5450,10 @@ async fn open_setup_docs(agent: String, provider: Option<String>) -> Result<(), 
 
 // Only clicks resolve paths. Files return to Lite's editor; directories and URLs open externally.
 #[tauri::command]
-async fn open_url<R: Runtime>(
+async fn open_url(
     url: String,
     root_id: Option<String>,
-    app: AppHandle<R>,
+    app: AppHandle,
 ) -> Result<Option<String>, String> {
     tauri::async_runtime::spawn_blocking(move || {
         if url.starts_with("https://") || url.starts_with("http://") {
@@ -8469,7 +8450,7 @@ async fn read_usage<R: Runtime>(
     .map_err(|error| error.to_string())?
 }
 
-fn stop_runtime<R: Runtime>(app: &AppHandle<R>) {
+fn stop_runtime(app: &AppHandle) {
     let sessions = app
         .state::<Sessions>()
         .0
@@ -8534,16 +8515,13 @@ fn local_repo() -> Option<&'static str> {
 // That same tree, opened for the one thing Lite does with it. It deliberately bypasses the last folder
 // preference because rebuilding Lite is not the same as choosing a workspace.
 #[tauri::command]
-async fn grant_repo<R: Runtime>(
-    app: AppHandle<R>,
-    roots: State<'_, Roots>,
-) -> Result<DirectoryGrant, String> {
+async fn grant_repo(app: AppHandle, roots: State<'_, Roots>) -> Result<DirectoryGrant, String> {
     let repo = option_env!("LITE_REPO").ok_or("This build did not record where it came from")?;
     grant_directory(&app, &roots, PathBuf::from(repo), None)
 }
 
 #[tauri::command]
-async fn check_update<R: Runtime>(app: AppHandle<R>) -> Result<Option<ReleaseInfo>, String> {
+async fn check_update(app: AppHandle) -> Result<Option<ReleaseInfo>, String> {
     app.updater_builder()
         // The latest release still owns useful notes when this version is current. Asking the updater
         // to retain an equal version lets one request answer both the update and release-note questions.
@@ -8601,7 +8579,7 @@ fn move_to_applications(bundle: &Path) -> Result<PathBuf, String> {
 }
 
 #[tauri::command]
-async fn install_update<R: Runtime>(app: AppHandle<R>) -> Result<(), String> {
+async fn install_update(app: AppHandle) -> Result<(), String> {
     // Lite reopens from where it can be updated, and the update is offered there again.
     #[cfg(target_os = "macos")]
     if let Some(bundle) = std::env::current_exe()
@@ -8671,7 +8649,7 @@ async fn install_update<R: Runtime>(app: AppHandle<R>) -> Result<(), String> {
 }
 
 #[tauri::command]
-fn startup_ready<R: Runtime>(app: AppHandle<R>) {
+fn startup_ready(app: AppHandle) {
     // Showing owns focus as well: a relaunch inherits no activation from the process an update replaced.
     if let Some(window) = app.get_webview_window("main") {
         let _ = window.show();
@@ -8756,7 +8734,7 @@ async fn paste_clipboard(window: tauri::WebviewWindow) -> Result<bool, String> {
 // Only the fields NSAboutPanel actually renders are set. It ignores authors, comments, license and
 // website, so setting those here would look thorough and show nothing.
 #[cfg(target_os = "macos")]
-fn describe_app<R: Runtime>(app: &AppHandle<R>) -> Result<(), Box<dyn std::error::Error>> {
+fn describe_app(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
     use tauri::menu::{AboutMetadata, Menu, MenuItem, MenuItemKind, PredefinedMenuItem};
 
     let about = AboutMetadata {
