@@ -112,8 +112,10 @@ describe("session", () => {
     expect(document.querySelector(".xterm-rows")?.textContent).toContain("hello from the shell");
     expect(document.body.textContent).toContain("build server");
     expect(document.body.textContent).toContain("/home/lite/repos/demo");
+    // Lite's private OSC 6973 reports activity without printing anything
     await print("\x1b]6973;lite-working\x07");
-    await print("\x1b]6973;lite-idle\x07\x07");
+    expect(document.body.innerHTML).toContain("Connected, working");
+    expect(document.querySelector(".xterm-rows")?.textContent).not.toContain("lite-working");
   });
 
   test("an exited session offers to resume and reattaches with resume", async () => {
