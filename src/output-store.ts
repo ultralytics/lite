@@ -190,14 +190,23 @@ const CONTINUATION_GUTTER = /^\s*(?:│\s)?/;
 const LINE_START = /^[\u2500-\u257f•⏺❯›⎿]/;
 const BORDER = /[\u2500-\u257f]$/;
 
-function continuation(previous: string, row: string, cols: number) {
+export function continuation(previous: string, row: string, cols: number) {
   const text = row.replace(CONTINUATION_GUTTER, "");
   const word = text.match(/^\S+/)?.[0];
   if (!previous || !word || LINE_START.test(word) || BORDER.test(previous) || BORDER.test(row.trimEnd())) return;
   // A wrapper cuts only a token longer than a row, and starts it on the row before; a full row can also end
   // exactly at a word.
-  const width = cols - (row.length - text.length);
-  if (previous.length >= cols && (previous.match(/\S+$/)?.[0].length ?? 0) + word.length > width) return text;
+  const indent = row.length - text.length;
+  const width = cols - indent;
+  const margin = Math.min(2, Math.max(1, indent));
+  const tail = previous.match(/\S+$/)?.[0] ?? "";
+  // A pane may leave a margin or wrap a path at its last fitting slash or hyphen.
+  const component = /[-/\\]$/.test(tail) ? (word.match(/^[^/\\-]+[-/\\]?/)?.[0].length ?? 0) : 0;
+  if (
+    (previous.length >= cols - margin && tail.length + word.length > width - margin) ||
+    (component && previous.length + component > cols && /[/\\]/.test(tail))
+  )
+    return text;
   if (previous.length + word.length > cols - 3 && word.length < width) return ` ${text}`;
 }
 
