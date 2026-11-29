@@ -52,10 +52,9 @@ const type = async (input: HTMLInputElement | HTMLTextAreaElement, value: string
 const field = (label: string) => document.querySelector<HTMLInputElement>(`[aria-label="${label}"]`);
 const row = (id: string) => document.querySelector<HTMLElement>(`[data-slot="item"][data-context-session="${id}"]`);
 const sessionId = () => spawned()?.launch.sessionId ?? "";
-const menuItem = (text: string) =>
-  // An item's icon may carry its own title, so the label is what the text ends with
-  [...document.querySelectorAll('[role="menuitem"]')].find((item) => item.textContent?.trim().endsWith(text)) as
-    HTMLElement | undefined;
+const menuItems = () => [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')];
+// An item's icon may carry its own title, so the label is what the text ends with
+const menuItem = (text: string) => menuItems().find((item) => item.textContent?.trim().endsWith(text));
 // A right click, the way the system menu opens on the element under the pointer
 const contextMenu = async (element: Element | null) => {
   await waitFor(() => !document.querySelector('[role="menu"]'), "the last menu to close");
@@ -82,9 +81,7 @@ const keydown = (target: Element, key: string, init: KeyboardEventInit & { keyCo
   if (init.keyCode) Object.defineProperty(event, "keyCode", { value: init.keyCode });
   target.dispatchEvent(event);
 };
-const menuItemStarting = (text: string) =>
-  [...document.querySelectorAll('[role="menuitem"]')].find((item) => item.textContent?.trim().startsWith(text)) as
-    HTMLElement | undefined;
+const menuItemStarting = (text: string) => menuItems().find((item) => item.textContent?.trim().startsWith(text));
 
 const startAgent = async (label: string) => {
   const from = calls.length;
