@@ -3,6 +3,8 @@
 use super::*;
 use std::ffi::OsStr;
 use std::sync::atomic::AtomicUsize;
+#[cfg(not(windows))]
+use tauri::{Listener, async_runtime::block_on, ipc::IpcResponse};
 
 #[test]
 fn antigravity_restores_the_recorded_conversation() {
@@ -179,68 +181,6 @@ fn scoped_entry_keeps_a_symlink_as_the_deletion_target() {
 }
 
 #[test]
-fn remove_entry_deletes_nonempty_directories() {
-    let directory =
-        std::env::temp_dir().join(format!("lite-delete-directory-{}", uuid::Uuid::new_v4()));
-    fs::create_dir_all(directory.join("nested")).unwrap();
-    fs::write(directory.join("nested/file.txt"), "delete").unwrap();
-
-    remove_entry(&directory).unwrap();
-
-    assert!(!directory.exists());
-}
-
-#[test]
-fn scoped_entry_rejects_parent_segments() {
-    let root = std::env::temp_dir().join(format!("lite-scoped-entry-{}", uuid::Uuid::new_v4()));
-    fs::create_dir_all(root.join("child")).unwrap();
-    let root = fs::canonicalize(root).unwrap();
-
-    assert!(scoped_entry(&root, &path_text(&root.join("child/.."))).is_err());
-
-    fs::remove_dir_all(root).unwrap();
-}
-
-#[cfg(not(windows))]
-#[test]
-fn git_changes_preserve_human_status_markers_in_filenames() {
-    let root = std::env::temp_dir().join(format!("lite-git-status-{}", uuid::Uuid::new_v4()));
-    fs::create_dir_all(root.join("sub")).unwrap();
-    fs::write(root.join("sub/a -> b.ts"), "change").unwrap();
-    fs::write(root.join("outside.txt"), "outside").unwrap();
-    assert!(
-        Command::new("git")
-            .arg("init")
-            .arg(&root)
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .unwrap()
-            .success()
-    );
-
-    let (changes, truncated) = bounded_git_changes(
-        Path::new("git"),
-        &root,
-        &[
-            "status",
-            "--porcelain=v1",
-            "-z",
-            "--untracked-files=all",
-            "--",
-            "sub",
-        ],
-    )
-    .unwrap();
-    fs::remove_dir_all(root).unwrap();
-
-    assert!(!truncated);
-    assert_eq!(changes.len(), 1);
-    assert_eq!(changes[0].status, "??");
-    assert_eq!(changes[0].path, "sub/a -> b.ts");
-}
-
-#[test]
 fn unborn_diff_includes_staged_and_worktree_content() {
     let root = std::env::temp_dir().join(format!("lite-git-diff-{}", uuid::Uuid::new_v4()));
     fs::create_dir_all(&root).unwrap();
@@ -400,31 +340,56 @@ fn reattaching_mid_flood_moves_output_to_the_new_page() {
     reader.join().unwrap();
 }
 
-// A real Git repository in a temporary folder, granted to a mock app the way `use_directory` grants one.
+// A mock app holding a real folder under the grant id "root", with the app's data in a sibling folder
+// rather than the real app data folder. Worktrees land beside `root`, inside `base`.
 // Not on Windows: a test binary built with Tauri's mock runtime exits there with STATUS_ENTRYPOINT_NOT_FOUND.
 #[cfg(not(windows))]
 struct Workspace {
     app: tauri::App<tauri::test::MockRuntime>,
+    base: PathBuf,
     root: PathBuf,
 }
 
 #[cfg(not(windows))]
 impl Workspace {
     fn new(name: &str) -> Self {
-        let root = std::env::temp_dir().join(format!("lite-{name}-{}", uuid::Uuid::new_v4()));
-        fs::create_dir_all(&root).unwrap();
-        let root = fs::canonicalize(root).unwrap();
+        let base = std::env::temp_dir().join(format!("lite-{name}-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(base.join("root")).unwrap();
+        let base = fs::canonicalize(base).unwrap();
+        let root = base.join("root");
+        let mut context = tauri::test::mock_context(tauri::test::noop_assets());
+        context.config_mut().app.app_directories_override = Some(
+            tauri::utils::config::AppDirectoriesOverride::Root(base.join("data")),
+        );
         let app = tauri::test::mock_builder()
             .manage(Roots::default())
             .manage(FileBrowserSettings::default())
-            .build(tauri::test::mock_context(tauri::test::noop_assets()))
+            .manage(Sessions::default())
+            .manage(ProviderSessions::default())
+            .build(context)
             .unwrap();
         app.state::<Roots>()
             .0
             .lock()
             .unwrap()
             .insert("root".into(), WorkspaceRoot::Local(root.clone()));
-        Self { app, root }
+        Self { app, base, root }
+    }
+
+    fn handle(&self) -> AppHandle<tauri::test::MockRuntime> {
+        self.app.handle().clone()
+    }
+
+    fn roots(&self) -> State<'_, Roots> {
+        self.app.state()
+    }
+
+    fn sessions(&self) -> State<'_, Sessions> {
+        self.app.state()
+    }
+
+    fn data(&self) -> PathBuf {
+        self.app.path().app_data_dir().unwrap()
     }
 
     fn git(&self, args: &[&str]) -> String {
@@ -436,12 +401,234 @@ impl Workspace {
     fn path(&self, relative: &str) -> String {
         path_text(&self.root.join(relative))
     }
+
+    fn write(&self, relative: &str, contents: &str) {
+        let path = self.root.join(relative);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, contents).unwrap();
+    }
+
+    fn commit(&self) {
+        self.git(&["init", "-b", "main"]);
+        self.write("tracked.txt", "one\ntwo\n");
+        self.write(".gitignore", "ignored.txt\n");
+        // Windows runners convert line endings by default, which would rewrite the committed text
+        self.write(".gitattributes", "* -text\n");
+        self.git(&["add", "."]);
+        self.git(&["commit", "-m", "First commit"]);
+    }
+
+    // A committed, a changed, an ignored and a new file, read the way the Git and Files tabs read them.
+    // Local and SSH workspaces must agree on every answer.
+    fn check_repository(&self, id: &str) {
+        self.git(&[
+            "remote",
+            "add",
+            "origin",
+            "git@github.com:ultralytics/lite.git",
+        ]);
+        self.write("tracked.txt", "one\nthree\nfour\n");
+        self.write("dir/a -> b.txt", "fresh\n");
+        self.write("ignored.txt", "hidden");
+        let roots = || self.roots();
+        let settings = self.app.state::<FileBrowserSettings>();
+        let listing = block_on(list_directory(
+            settings,
+            roots(),
+            id.into(),
+            self.path(""),
+            None,
+        ));
+        let names: Vec<_> = listing
+            .unwrap()
+            .entries
+            .into_iter()
+            .map(|entry| entry.name)
+            .collect();
+        let expected = [
+            ".git",
+            "dir",
+            ".gitattributes",
+            ".gitignore",
+            "ignored.txt",
+            "tracked.txt",
+        ];
+        assert_eq!(names, expected);
+        let status = block_on(git_status(roots(), id.into())).unwrap().unwrap();
+        let status = serde_json::to_value(status).unwrap();
+        assert_eq!(status["branch"], "main");
+        // A file name that looks like a rename stays one path
+        assert_eq!(
+            status["changes"],
+            serde_json::json!([
+                { "status": " M", "path": "tracked.txt" },
+                { "status": "??", "path": "dir/a -> b.txt" },
+            ])
+        );
+        assert_eq!(
+            status["lineDiffs"]["tracked.txt"],
+            serde_json::json!({ "additions": 2, "deletions": 1 })
+        );
+        assert_eq!(status["lastCommit"]["subject"], "First commit");
+        assert_eq!(status["sync"]["upstream"], serde_json::Value::Null);
+        assert_eq!(
+            block_on(git_remote(roots(), id.into())).unwrap().as_deref(),
+            Some("https://github.com/ultralytics/lite")
+        );
+        let diff = |path: &str| block_on(git_diff(roots(), id.into(), path.into()));
+        let tracked = diff("tracked.txt").unwrap();
+        assert!(
+            tracked.contains("-two") && tracked.contains("+three") && tracked.contains("+four")
+        );
+        assert!(diff("dir/a -> b.txt").unwrap().contains("+fresh"));
+        assert!(diff("../escape").is_err());
+
+        // The editor's baseline is the committed text; an ignored file has none, a new file is all added
+        let file = |path: &str| {
+            let file = block_on(read_text_file(roots(), id.into(), self.path(path))).unwrap();
+            serde_json::to_value(file).unwrap()
+        };
+        assert_eq!(file("tracked.txt")["contents"], "one\nthree\nfour\n");
+        assert_eq!(file("tracked.txt")["baseline"], "one\ntwo\n");
+        assert_eq!(file("ignored.txt")["baseline"], serde_json::Value::Null);
+        assert_eq!(file("dir/a -> b.txt")["baseline"], "");
+
+        // A save replaces the file only while it still holds what the editor loaded
+        let save = |contents: &str, original: &str| {
+            let path = self.path("tracked.txt");
+            block_on(write_text_file(
+                roots(),
+                id.into(),
+                path,
+                contents.into(),
+                original.into(),
+            ))
+        };
+        save("five\n", "one\nthree\nfour\n").unwrap();
+        assert!(
+            save("lost", "one\nthree\nfour\n")
+                .unwrap_err()
+                .contains("changed on disk")
+        );
+        assert_eq!(
+            fs::read_to_string(self.root.join("tracked.txt")).unwrap(),
+            "five\n"
+        );
+        let image = block_on(read_image_file(
+            roots(),
+            id.into(),
+            self.path("tracked.txt"),
+        ))
+        .unwrap();
+        assert!(
+            matches!(image.body().unwrap(), InvokeResponseBody::Raw(bytes) if bytes == b"five\n")
+        );
+
+        for path in ["dir", "ignored.txt"] {
+            block_on(delete_entry(roots(), id.into(), self.path(path))).unwrap();
+            assert!(!self.root.join(path).exists());
+        }
+        for path in ["../x".into(), self.path("tracked.txt/..")] {
+            assert!(block_on(delete_entry(roots(), id.into(), path)).is_err());
+        }
+    }
+
+    fn launch(&self, session_id: &str, run_id: &str, agent: &str) -> SessionLaunch {
+        SessionLaunch {
+            session_id: session_id.into(),
+            run_id: run_id.into(),
+            root_id: "root".into(),
+            cwd: path_text(&self.root),
+            host: None,
+            provider_session_id: None,
+            agent: agent.into(),
+            provider: None,
+            account: None,
+            model: None,
+            reasoning_effort: None,
+            flags: None,
+            mode: None,
+            initial_prompt: None,
+            theme: Some("light".into()),
+            resume: false,
+            fork: None,
+            cols: 80,
+            rows: 24,
+        }
+    }
+
+    fn spawn(&self, output: &Received, launch: SessionLaunch) -> Result<Option<String>, String> {
+        block_on(spawn_session(
+            self.handle(),
+            self.sessions(),
+            self.roots(),
+            self.app.state(),
+            output.channel(),
+            launch,
+        ))
+    }
+
+    fn type_text(&self, session_id: &str, text: &str) {
+        let data = text.as_bytes().to_vec();
+        block_on(write_session(self.sessions(), session_id.into(), data)).unwrap();
+    }
+
+    fn events(&self, name: &str) -> std::sync::mpsc::Receiver<serde_json::Value> {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        self.app.listen(name, move |event| {
+            let _ = sender.send(serde_json::from_str(event.payload()).unwrap());
+        });
+        receiver
+    }
 }
 
 #[cfg(not(windows))]
 impl Drop for Workspace {
     fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.root);
+        let _ = fs::remove_dir_all(&self.base);
+    }
+}
+
+#[cfg(not(windows))]
+fn next(events: &std::sync::mpsc::Receiver<serde_json::Value>) -> serde_json::Value {
+    events.recv_timeout(Duration::from_secs(20)).unwrap()
+}
+
+// What the page receives over a session's output channel, so a test can wait for text the PTY prints.
+#[cfg(not(windows))]
+#[derive(Clone, Default)]
+struct Received(Arc<(Mutex<Vec<u8>>, std::sync::Condvar)>);
+
+#[cfg(not(windows))]
+impl Received {
+    fn channel(&self) -> Channel<InvokeResponseBody> {
+        let received = self.clone();
+        Channel::new(move |body| {
+            if let InvokeResponseBody::Raw(bytes) = body {
+                received.0.0.lock().unwrap().extend_from_slice(&bytes);
+                received.0.1.notify_all();
+            }
+            Ok(())
+        })
+    }
+
+    fn text(&self) -> String {
+        String::from_utf8_lossy(&self.0.0.lock().unwrap()).into_owned()
+    }
+
+    // A generous bound only fails the test; the wait itself ends when the bytes arrive.
+    fn wait_for(&self, text: &str) {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let mut bytes = self.0.0.lock().unwrap();
+        while !String::from_utf8_lossy(&bytes).contains(text) {
+            let left = deadline.saturating_duration_since(Instant::now());
+            assert!(
+                !left.is_zero(),
+                "{text:?} never arrived in {:?}",
+                String::from_utf8_lossy(&bytes)
+            );
+            bytes = self.0.1.wait_timeout(bytes, left).unwrap().0;
+        }
     }
 }
 
@@ -449,199 +636,768 @@ impl Drop for Workspace {
 #[test]
 fn git_commands_report_a_real_repository() {
     let workspace = Workspace::new("git-commands");
-    let roots = || workspace.app.state::<Roots>();
-    use tauri::async_runtime::block_on;
-    // Outside a repository there is no status and no remote
+    // Outside a repository there is no status
     assert!(
-        block_on(git_status(roots(), "root".into()))
+        block_on(git_status(workspace.roots(), "root".into()))
             .unwrap()
             .is_none()
     );
-
-    workspace.git(&["init", "-b", "main"]);
-    fs::write(workspace.root.join("tracked.txt"), "one\ntwo\n").unwrap();
-    fs::write(workspace.root.join(".gitignore"), "ignored.txt\n").unwrap();
-    // Windows runners convert line endings by default, which would rewrite the committed text
-    fs::write(workspace.root.join(".gitattributes"), "* -text\n").unwrap();
-    workspace.git(&["add", "."]);
-    workspace.git(&["commit", "-m", "First commit"]);
-    workspace.git(&[
-        "remote",
-        "add",
-        "origin",
-        "git@github.com:ultralytics/lite.git",
-    ]);
-    fs::write(workspace.root.join("tracked.txt"), "one\nthree\nfour\n").unwrap();
-    fs::create_dir_all(workspace.root.join("dir")).unwrap();
-    fs::write(workspace.root.join("dir/new.txt"), "fresh\n").unwrap();
-    fs::write(workspace.root.join("ignored.txt"), "hidden").unwrap();
-
-    let status = serde_json::to_value(
-        block_on(git_status(roots(), "root".into()))
-            .unwrap()
-            .unwrap(),
-    )
-    .unwrap();
-    assert_eq!(status["branch"], "main");
-    assert_eq!(status["changesTruncated"], false);
-    assert_eq!(
-        status["changes"],
-        serde_json::json!([
-            { "status": " M", "path": "tracked.txt" },
-            { "status": "??", "path": "dir/new.txt" },
-        ])
-    );
-    assert_eq!(
-        status["lineDiffs"]["tracked.txt"],
-        serde_json::json!({ "additions": 2, "deletions": 1 })
-    );
-    assert_eq!(status["lastCommit"]["subject"], "First commit");
-    assert_eq!(status["sync"]["upstream"], serde_json::Value::Null);
-
-    assert_eq!(
-        block_on(git_remote(roots(), "root".into())).unwrap(),
-        Some("https://github.com/ultralytics/lite".into())
-    );
-
-    let tracked = block_on(git_diff(roots(), "root".into(), "tracked.txt".into())).unwrap();
-    assert!(tracked.contains("-two") && tracked.contains("+three") && tracked.contains("+four"));
-    let untracked = block_on(git_diff(roots(), "root".into(), "dir/new.txt".into())).unwrap();
-    assert!(untracked.contains("+fresh"));
-    assert!(block_on(git_diff(roots(), "root".into(), "../escape".into())).is_err());
-
-    // The editor's baseline is the committed text; an ignored file has none to compare against
-    let file = serde_json::to_value(
-        block_on(read_text_file(
-            roots(),
-            "root".into(),
-            workspace.path("tracked.txt"),
-        ))
-        .unwrap(),
-    )
-    .unwrap();
-    assert_eq!(file["contents"], "one\nthree\nfour\n");
-    assert_eq!(file["baseline"], "one\ntwo\n");
-    let ignored = serde_json::to_value(
-        block_on(read_text_file(
-            roots(),
-            "root".into(),
-            workspace.path("ignored.txt"),
-        ))
-        .unwrap(),
-    )
-    .unwrap();
-    assert_eq!(ignored["baseline"], serde_json::Value::Null);
-    let fresh = serde_json::to_value(
-        block_on(read_text_file(
-            roots(),
-            "root".into(),
-            workspace.path("dir/new.txt"),
-        ))
-        .unwrap(),
-    )
-    .unwrap();
-    assert_eq!(fresh["baseline"], "");
+    workspace.commit();
+    workspace.check_repository("root");
 }
 
 #[cfg(not(windows))]
 #[test]
 fn file_commands_list_edit_and_delete_inside_the_granted_folder() {
     let workspace = Workspace::new("file-commands");
-    let roots = || workspace.app.state::<Roots>();
+    let roots = || workspace.roots();
     let settings = || workspace.app.state::<FileBrowserSettings>();
-    use tauri::async_runtime::block_on;
-    fs::create_dir_all(workspace.root.join("Docs")).unwrap();
-    for name in ["b.txt", "A.txt", ".hidden", "c.txt"] {
-        fs::write(workspace.root.join(name), name).unwrap();
+    for name in ["b.txt", "A.txt", ".hidden", "c.txt", "Docs/nested.txt"] {
+        workspace.write(name, name);
     }
-
-    // Folders first, then names without regard to case
-    let names = |listing: &DirectoryListing| {
-        listing
-            .entries
-            .iter()
-            .map(|entry| entry.name.clone())
-            .collect::<Vec<_>>()
+    let list = |path: String, after| {
+        let listing = block_on(list_directory(
+            settings(),
+            roots(),
+            "root".into(),
+            path,
+            after,
+        ))?;
+        assert!(listing.next_cursor.is_none());
+        Ok::<_, String>(
+            listing
+                .entries
+                .into_iter()
+                .map(|entry| entry.name)
+                .collect::<Vec<_>>(),
+        )
     };
-    let listing = block_on(list_directory(
-        settings(),
-        roots(),
-        "root".into(),
-        workspace.path(""),
-        None,
-    ))
-    .unwrap();
+    // Folders first, then names without regard to case
     assert_eq!(
-        names(&listing),
+        list(workspace.path(""), None).unwrap(),
         ["Docs", ".hidden", "A.txt", "b.txt", "c.txt"]
     );
-    assert!(listing.entries[0].is_directory);
-    assert!(listing.next_cursor.is_none());
+    assert!(list(path_text(&std::env::temp_dir()), None).is_err());
 
-    settings().hide_hidden.store(true, Ordering::Relaxed);
+    // Hiding dotfiles is remembered across a restart, and a page resumes after its cursor
+    set_hide_hidden_files(workspace.handle(), settings(), true).unwrap();
+    assert!(
+        load_file_browser_settings(workspace.app.handle())
+            .hide_hidden
+            .load(Ordering::Relaxed)
+    );
     let after = DirectoryCursor {
         name: "A.txt".into(),
         path: workspace.path("A.txt"),
         is_directory: false,
     };
-    let rest = block_on(list_directory(
-        settings(),
-        roots(),
-        "root".into(),
-        workspace.path(""),
-        Some(after),
-    ))
-    .unwrap();
-    assert_eq!(names(&rest), ["b.txt", "c.txt"]);
-    let outside = std::env::temp_dir();
+    assert_eq!(
+        list(workspace.path(""), Some(after)).unwrap(),
+        ["b.txt", "c.txt"]
+    );
+    set_hide_hidden_files(workspace.handle(), settings(), false).unwrap();
     assert!(
-        block_on(list_directory(
-            settings(),
-            roots(),
-            "root".into(),
-            path_text(&outside),
-            None
-        ))
-        .is_err()
+        !load_file_browser_settings(workspace.app.handle())
+            .hide_hidden
+            .load(Ordering::Relaxed)
     );
 
-    // A save replaces the file only while it still holds what the editor loaded
-    let file = workspace.path("b.txt");
-    block_on(write_text_file(
-        roots(),
-        "root".into(),
-        file.clone(),
-        "edited".into(),
-        "b.txt".into(),
-    ))
-    .unwrap();
-    assert_eq!(fs::read_to_string(&file).unwrap(), "edited");
-    let stale = block_on(write_text_file(
-        roots(),
-        "root".into(),
-        file.clone(),
-        "lost".into(),
-        "b.txt".into(),
-    ))
-    .unwrap_err();
-    assert!(stale.contains("changed on disk"));
-    assert_eq!(fs::read_to_string(&file).unwrap(), "edited");
+    let docs = workspace.path("Docs");
     assert!(
         block_on(write_text_file(
             roots(),
             "root".into(),
-            workspace.path("Docs"),
+            docs.clone(),
             "x".into(),
-            String::new(),
+            String::new()
         ))
         .is_err()
     );
-
-    block_on(delete_entry(roots(), "root".into(), workspace.path("Docs"))).unwrap();
-    block_on(delete_entry(roots(), "root".into(), file.clone())).unwrap();
-    assert!(!workspace.root.join("Docs").exists() && !Path::new(&file).exists());
-    assert!(block_on(delete_entry(roots(), "root".into(), "../x".into())).is_err());
+    block_on(delete_entry(roots(), "root".into(), docs)).unwrap();
+    assert!(!workspace.root.join("Docs").exists());
     assert!(block_on(git_status(roots(), "missing".into())).is_err());
+}
+
+// The life of a worktree through session closes and restarts, against a real repository.
+#[cfg(not(windows))]
+#[test]
+fn worktrees_are_created_restored_and_removed_only_by_their_owner() {
+    let workspace = Workspace::new("worktrees");
+    let (app, roots) = (|| workspace.handle(), || workspace.roots());
+    workspace.commit();
+    let root = path_text(&workspace.root);
+    let sibling = |index: u32| path_text(&workspace.base.join(format!("root-worktree-{index}")));
+    let grant = || {
+        block_on(use_directory(app(), roots(), root.clone()))
+            .unwrap()
+            .id
+    };
+    let probe = |path: String| block_on(directory_probe(app(), path)).unwrap();
+    let state = |id: &str| block_on(worktree_state(app(), roots(), id.into())).unwrap();
+    let create = |id: &str, branch: &str, upstream| {
+        block_on(create_worktree(
+            app(),
+            roots(),
+            id.into(),
+            branch.into(),
+            upstream,
+        ))
+    };
+    let remove = |id: &str, force, covered| {
+        block_on(remove_worktree(app(), roots(), id.into(), force, covered))
+    };
+    let restore =
+        |id: &str, owned_only| block_on(restore_worktree(app(), roots(), id.into(), owned_only));
+
+    // The dialog's probe names the next free sibling before anything is granted
+    let repository = probe(root.clone()).repository.unwrap();
+    assert_eq!(repository.root, root);
+    assert_eq!(
+        (repository.branch.as_str(), repository.worktree),
+        ("lite/worktree-1", sibling(1))
+    );
+    assert!(!probe(sibling(9)).exists);
+    assert!(probe(path_text(&workspace.base)).repository.is_none());
+
+    let id = grant();
+    assert!(!state(&id).recorded);
+    assert!(create(&id, "bad..name", false).is_err());
+    assert_eq!(create(&id, " ", false).unwrap().path, sibling(1));
+    assert_eq!(
+        fs::read_to_string(workspace.base.join("root-worktree-1/tracked.txt")).unwrap(),
+        "one\ntwo\n"
+    );
+    let clean = state(&id);
+    assert!(clean.recorded && !clean.force && clean.branch == "lite/worktree-1");
+    assert_eq!(
+        probe(root.clone()).repository.unwrap().branch,
+        "lite/worktree-2"
+    );
+
+    // Force removal covers only the changes the confirmation saw
+    fs::write(workspace.base.join("root-worktree-1/new.txt"), "agent work").unwrap();
+    assert!(state(&id).force && state(&id).changes == 1);
+    assert!(
+        remove(&id, true, false)
+            .unwrap_err()
+            .contains("did not cover")
+    );
+    assert!(remove(&id, false, false).is_err());
+    remove(&id, true, true).unwrap();
+    assert!(!workspace.base.join("root-worktree-1").exists());
+    assert!(
+        workspace
+            .git(&["branch", "--list", "lite/worktree-1"])
+            .is_empty()
+    );
+    assert!(!state(&id).recorded);
+
+    // A folder deleted behind Lite's back comes back on its own branch once Git lets go of it
+    let id = grant();
+    let named = create(&id, "feature/x", true).unwrap().path;
+    workspace.git(&[
+        "-C",
+        &named,
+        "commit",
+        "--allow-empty",
+        "-m",
+        "Agent commit",
+    ]);
+    fs::remove_dir_all(&named).unwrap();
+    assert!(state(&id).gone);
+    assert!(
+        restore(&id, false)
+            .err()
+            .unwrap()
+            .contains("still registers")
+    );
+    assert!(
+        remove(&id, false, false)
+            .unwrap_err()
+            .contains("still registers")
+    );
+    workspace.git(&["worktree", "prune"]);
+    assert_eq!(restore(&id, false).unwrap().unwrap().path, named);
+    assert_eq!(
+        workspace.git(&["-C", &named, "log", "-1", "--format=%s"]),
+        "Agent commit"
+    );
+    assert!(restore(&id, true).unwrap().is_none());
+    assert!(
+        restore(&uuid::Uuid::new_v4().to_string(), false)
+            .unwrap()
+            .is_none()
+    );
+
+    // Gone and pruned, removal deletes the branch, agent commits included, and the record
+    fs::remove_dir_all(&named).unwrap();
+    workspace.git(&["worktree", "prune"]);
+    remove(&id, false, false).unwrap();
+    assert!(workspace.git(&["branch", "--list", "feature/x"]).is_empty());
+
+    // Keeping a worktree hands it to the user: Lite forgets it and never offers to delete it
+    let id = grant();
+    let kept = create(&id, "", false).unwrap().path;
+    block_on(forget_worktree(app(), roots(), id.clone())).unwrap();
+    assert!(!state(&id).recorded && Path::new(&kept).is_dir());
+    assert!(remove(&id, true, true).is_err());
+}
+
+// An empty repository has no commit: its diff compares against the empty tree, and its worktree starts
+// an unborn branch that removal keeps, since nothing proves Lite made the commits on it.
+#[cfg(not(windows))]
+#[test]
+fn empty_repositories_diff_and_make_worktrees_without_a_commit() {
+    let workspace = Workspace::new("empty-repository");
+    workspace.git(&["init", "-b", "main"]);
+    workspace.write("file.txt", "staged");
+    workspace.git(&["add", "file.txt"]);
+    workspace.write("file.txt", "stagedworking");
+    let diff = block_on(git_diff(
+        workspace.roots(),
+        "root".into(),
+        "file.txt".into(),
+    ))
+    .unwrap();
+    assert!(diff.contains("+stagedworking"));
+
+    let (app, roots) = (|| workspace.handle(), || workspace.roots());
+    let id = block_on(use_directory(app(), roots(), path_text(&workspace.root)))
+        .unwrap()
+        .id;
+    let created = block_on(create_worktree(
+        app(),
+        roots(),
+        id.clone(),
+        String::new(),
+        true,
+    ))
+    .unwrap();
+    let state = block_on(worktree_state(app(), roots(), id.clone())).unwrap();
+    assert!(state.recorded && state.branch.is_empty() && state.path == created.path);
+    block_on(remove_worktree(app(), roots(), id, false, false)).unwrap();
+    assert!(!Path::new(&created.path).exists());
+}
+
+// Sessions through the real PTY and the user's login shell, with bytes arriving on a real channel.
+#[cfg(not(windows))]
+#[test]
+fn terminal_sessions_run_reattach_watch_agents_and_exit() {
+    use std::os::unix::fs::PermissionsExt;
+    let workspace = Workspace::new("terminal");
+    let exits = workspace.events("pty-exit");
+    let agents = workspace.events("shell-agent");
+    let sessions = || workspace.sessions();
+    let id = uuid::Uuid::new_v4().to_string();
+    let first = Received::default();
+    assert_eq!(
+        workspace.spawn(&first, workspace.launch(&id, "run-1", "shell")),
+        Ok(None)
+    );
+    // The printed text differs from the typed text, so only the shell's own output matches
+    workspace.type_text(&id, "printf '%s|%s|' \"$TERM\" \"$COLORFGBG\"; pwd\r");
+    first.wait_for(&format!(
+        "xterm-256color|0;15|{}",
+        path_text(&workspace.root)
+    ));
+    resize_session(sessions(), id.clone(), 100, 30).unwrap();
+    workspace.type_text(&id, "stty size | sed 's/ /x/'\r");
+    first.wait_for("30x100");
+
+    // A reload hands the page a new channel and run id while the process keeps running
+    let second = Received::default();
+    workspace
+        .spawn(&second, workspace.launch(&id, "run-2", "shell"))
+        .unwrap();
+    workspace.type_text(&id, "printf 're%s' attached\r");
+    second.wait_for("reattached");
+    assert!(!first.text().contains("reattached"));
+
+    // Only the current run may record the conversation an Antigravity title names
+    let conversation = uuid::Uuid::new_v4().to_string();
+    for run in ["run-1", "run-2"] {
+        let provider_sessions = workspace.app.state::<ProviderSessions>();
+        record_antigravity_session(
+            workspace.handle(),
+            sessions(),
+            provider_sessions,
+            id.clone(),
+            run.into(),
+            conversation.clone(),
+        )
+        .unwrap();
+    }
+    let recorded = load_provider_sessions(workspace.app.handle());
+    assert_eq!(recorded.0.lock().unwrap().get(&id), Some(&conversation));
+
+    // An agent that runs a command through `sh -c`, as every harness does, is noticed until it exits
+    let agent = workspace.base.join("claude");
+    fs::write(
+        &agent,
+        "#!/bin/sh\nsh -c 'printf \"wor%s\" king; read line'\nprintf 'don%s' e\n",
+    )
+    .unwrap();
+    fs::set_permissions(&agent, fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(!block_on(agent_shells(sessions(), id.clone())).unwrap());
+    workspace.type_text(&id, &format!("{}\r", posix_quote(&path_text(&agent))));
+    second.wait_for("working");
+    assert!(block_on(agent_shells(sessions(), id.clone())).unwrap());
+    watch_shell_agent(workspace.handle(), sessions(), id.clone(), "claude".into()).unwrap();
+    assert_eq!(next(&agents)["agent"], "claude");
+    workspace.type_text(&id, "\r");
+    second.wait_for("done");
+    let ended = next(&agents);
+    assert_eq!(
+        (ended["runId"].as_str(), &ended["agent"]),
+        (Some("run-2"), &serde_json::Value::Null)
+    );
+
+    workspace.type_text(&id, "exit 3\r");
+    assert_eq!(
+        next(&exits),
+        serde_json::json!({ "sessionId": id, "runId": "run-2" })
+    );
+    assert!(block_on(write_session(sessions(), id.clone(), b"x".to_vec())).is_err());
+
+    // The rebuild mode reports completion through the private OSC 6973 marker. The folder is no Git
+    // checkout, so its pull fails at once. A stopped session reports its exit like one that ended.
+    let rebuild = Received::default();
+    let mut launch = workspace.launch(&id, "rebuild", "shell");
+    launch.mode = Some("rebuild".into());
+    workspace.spawn(&rebuild, launch).unwrap();
+    rebuild.wait_for("\x1b]6973;lite-rebuild-finished\x07");
+    stop_session(sessions(), id.clone()).unwrap();
+    assert_eq!(next(&exits)["runId"], "rebuild");
+
+    // Launches the app cannot honor are refused before anything starts
+    let refused = |change: fn(&mut SessionLaunch)| {
+        let mut launch = workspace.launch(&id, "run", "shell");
+        change(&mut launch);
+        workspace.spawn(&rebuild, launch).is_err()
+    };
+    assert!(refused(|launch| launch.account = Some("work".into())));
+    assert!(refused(|launch| launch.host = Some("server".into())));
+    assert!(refused(|launch| launch.root_id = "not-a-grant".into()));
+    assert!(refused(|launch| {
+        launch.agent = "claude".into();
+        launch.flags = Some("'unterminated".into());
+    }));
+    assert!(sessions().0.lock().unwrap().is_empty());
+}
+
+// Claude reports through files Lite names for the session, which `read_usage` merges across sessions.
+#[cfg(not(windows))]
+#[test]
+fn usage_reports_reach_the_page_and_are_deleted_with_the_session() {
+    let workspace = Workspace::new("usage");
+    let provider_sessions = || workspace.app.state::<ProviderSessions>();
+    let usage = |agent: &str, id: &str| {
+        let report = read_usage(
+            workspace.handle(),
+            provider_sessions(),
+            agent.into(),
+            None,
+            None,
+            id.into(),
+            None,
+        );
+        block_on(report)
+    };
+    let (id, other) = (
+        uuid::Uuid::new_v4().to_string(),
+        uuid::Uuid::new_v4().to_string(),
+    );
+    assert!(usage("claude", &id).unwrap().is_none());
+
+    // The settings point Claude's status line and hooks back at Lite, at this session's own files
+    let settings = claude_settings(workspace.app.handle(), None, &id, "run").unwrap();
+    let settings: serde_json::Value = serde_json::from_slice(&fs::read(settings).unwrap()).unwrap();
+    let status = settings["statusLine"]["command"].as_str().unwrap();
+    assert!(status.contains("--claude-statusline") && status.contains(&format!("usage-{id}.json")));
+    let hook = &settings["hooks"]["SubagentStart"][0]["hooks"][0]["command"];
+    assert!(hook.as_str().unwrap().contains("--claude-activity"));
+
+    // Another session's newer report supplies the account-wide limits, and an expired limit is dropped
+    let now = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let snapshot = |input: serde_json::Value, path: PathBuf| {
+        write_usage_snapshot(&input, &path_text(&path)).unwrap()
+    };
+    let own = snapshot(
+        serde_json::json!({
+            "model": { "display_name": "Opus" },
+            "effort": { "level": "high" },
+            "context_window": { "total_input_tokens": 1200, "total_output_tokens": 300, "used_percentage": 42.0 },
+            "rate_limits": { "five_hour": { "used_percentage": 10.0, "resets_at": 1 } }
+        }),
+        workspace.data().join(format!("usage-{id}.json")),
+    );
+    assert_eq!(own.context_tokens, Some(1500));
+    snapshot(
+        serde_json::json!({
+            "thinking": { "enabled": false },
+            "rate_limits": {
+                "five_hour": { "used_percentage": 20.0, "resets_at": now + 3600 },
+                "seven_day": { "used_percentage": 30.0, "resets_at": now + 3600 }
+            }
+        }),
+        workspace.data().join(format!("usage-{other}.json")),
+    );
+    let report = serde_json::to_value(usage("claude", &id).unwrap().unwrap()).unwrap();
+    assert_eq!(
+        (
+            report["reasoning"].as_str(),
+            report["contextUsedPercent"].as_f64()
+        ),
+        (Some("high"), Some(42.0))
+    );
+    let limits: Vec<_> = report["windows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|window| {
+            (
+                window["label"].as_str().unwrap(),
+                window["usedPercent"].as_f64().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(limits, [("5h", 20.0), ("Week", 30.0)]);
+    assert_eq!(
+        usage("claude", &other)
+            .unwrap()
+            .unwrap()
+            .reasoning
+            .as_deref(),
+        Some("off")
+    );
+
+    // Antigravity's quota is named by model family and stays out of Claude's merge
+    let quota = snapshot(
+        serde_json::json!({ "quota": {
+            "gemini-5h": { "remaining_fraction": 0.75, "reset_in_seconds": 60 },
+            "3p-weekly": { "remaining_fraction": 0.5 },
+            "gemini-argon-wtu-weekly": { "remaining_fraction": 1.0 },
+            "off-5h": { "remaining_fraction": 0.1, "disabled": true }
+        } }),
+        workspace.base.join("gemini.json"),
+    );
+    let labels: Vec<_> = quota
+        .windows
+        .iter()
+        .map(|window| (window.label.as_str(), window.used_percent))
+        .collect();
+    assert_eq!(
+        labels,
+        [
+            ("Gemini argon · Week", 0.0),
+            ("Gemini · 5h", 25.0),
+            ("Claude and GPT · Week", 50.0)
+        ]
+    );
+    assert!(
+        quota
+            .windows
+            .iter()
+            .all(|window| window.window_minutes.is_none())
+    );
+    // Nothing is reported where nothing was recorded, and remote sessions keep their usage remote
+    for agent in ["shell", "qwen", "kimi"] {
+        assert!(usage(agent, &id).unwrap().is_none(), "{agent}");
+    }
+    let remote = read_usage(
+        workspace.handle(),
+        provider_sessions(),
+        "claude".into(),
+        None,
+        None,
+        id.clone(),
+        Some("host".into()),
+    );
+    assert!(block_on(remote).unwrap().is_none());
+    assert!(usage("unknown", &id).is_err());
+
+    // A provider session id belongs to one tab, and it survives a restart
+    let claim = |session: &str, provider_session: &str| {
+        update_provider_session(
+            workspace.app.handle(),
+            &provider_sessions(),
+            session,
+            Some(provider_session.into()),
+        )
+    };
+    assert_eq!(claim(&id, "thread-1"), Ok(true));
+    assert_eq!(claim(&id, "thread-1"), Ok(true));
+    assert_eq!(claim(&other, "thread-1"), Ok(false));
+    assert!(claim(&id, "../x").is_err());
+    fs::write(
+        workspace.data().join("provider-sessions/not-a-session"),
+        "thread-2",
+    )
+    .unwrap();
+    let reloaded = load_provider_sessions(workspace.app.handle());
+    assert_eq!(
+        *reloaded.0.lock().unwrap(),
+        HashMap::from([(id.clone(), "thread-1".to_owned())])
+    );
+
+    delete_session_data(workspace.handle(), provider_sessions(), id.clone(), None).unwrap();
+    let left: Vec<_> = fs::read_dir(workspace.data())
+        .unwrap()
+        .flatten()
+        .map(|entry| entry.file_name().into_string().unwrap())
+        .filter(|name| name.contains(&id))
+        .collect();
+    assert!(left.is_empty(), "{left:?}");
+    assert!(
+        load_provider_sessions(workspace.app.handle())
+            .0
+            .lock()
+            .unwrap()
+            .is_empty()
+    );
+}
+
+// Codex and Qwen keep each session's context in their own logs; only the newest complete report counts.
+#[test]
+fn codex_and_qwen_context_comes_from_the_newest_report() {
+    let directory = std::env::temp_dir().join(format!("lite-context-{}", uuid::Uuid::new_v4()));
+    fs::create_dir_all(&directory).unwrap();
+    let log = |name: &str, lines: Vec<serde_json::Value>| {
+        let path = directory.join(name);
+        let mut text: Vec<_> = lines.iter().map(ToString::to_string).collect();
+        text.push("{\"token_count\": broken".into());
+        fs::write(&path, text.join("\n")).unwrap();
+        path
+    };
+    let token_count = |total: u64| {
+        serde_json::json!({ "type": "event_msg", "payload": { "type": "token_count", "info": {
+            "last_token_usage": { "total_tokens": total }, "model_context_window": 112_000 } } })
+    };
+    let codex = codex_context(&log(
+        "rollout.jsonl",
+        vec![token_count(5_000), token_count(62_000)],
+    ))
+    .unwrap();
+    assert_eq!(
+        (codex.context_tokens, codex.context_used_percent),
+        (Some(62_000), Some(50.0))
+    );
+    assert!(codex_context(&directory.join("missing.jsonl")).is_none());
+
+    let assistant = |tokens: u64| {
+        serde_json::json!({ "type": "assistant", "model": "qwen3-coder",
+            "usageMetadata": { "promptTokenCount": tokens }, "contextWindowSize": 1000 })
+    };
+    let user = serde_json::json!({ "type": "user" });
+    let qwen = qwen_context(&log(
+        "chat.jsonl",
+        vec![assistant(100), assistant(250), user],
+    ))
+    .unwrap();
+    fs::remove_dir_all(directory).unwrap();
+    assert_eq!(qwen.model.as_deref(), Some("qwen3-coder"));
+    assert_eq!(
+        (qwen.context_used_percent, qwen.context_window),
+        (Some(25.0), Some(1000))
+    );
+}
+
+// Grants live in the app data folder, so the folder a session uses survives a restart.
+#[cfg(not(windows))]
+#[test]
+fn folder_grants_survive_a_restart() {
+    let workspace = Workspace::new("grants");
+    let (app, roots) = (|| workspace.handle(), || workspace.roots());
+    assert!(default_directory(app(), roots(), None).unwrap().is_none());
+    let grant = block_on(use_directory(app(), roots(), workspace.path("new"))).unwrap();
+    assert!(workspace.root.join("new").is_dir());
+    assert_eq!(
+        default_directory(app(), roots(), None)
+            .unwrap()
+            .unwrap()
+            .path,
+        grant.path
+    );
+
+    // A shell's cd moves its grant; a reload sees the move and the revocation
+    workspace.write("sub/file.txt", "");
+    block_on(follow_directory(
+        app(),
+        roots(),
+        grant.id.clone(),
+        workspace.path("sub"),
+    ))
+    .unwrap();
+    let reloaded = load_roots(workspace.app.handle());
+    assert!(matches!(
+        reloaded.0.lock().unwrap().get(&grant.id),
+        Some(WorkspaceRoot::Local(path)) if path == &workspace.root.join("sub")
+    ));
+    revoke_directory(app(), roots(), grant.id.clone()).unwrap();
+    assert!(
+        !load_roots(workspace.app.handle())
+            .0
+            .lock()
+            .unwrap()
+            .contains_key(&grant.id)
+    );
+    assert!(
+        block_on(follow_directory(
+            app(),
+            roots(),
+            grant.id,
+            workspace.path("sub")
+        ))
+        .is_err()
+    );
+    assert!(
+        block_on(use_directory(
+            app(),
+            roots(),
+            workspace.path("sub/file.txt")
+        ))
+        .is_err()
+    );
+}
+
+// The font picker reads the system's real font files and keeps only monospaced families.
+#[cfg(not(windows))]
+#[test]
+fn monospace_fonts_lists_only_monospaced_system_families() {
+    let workspace = Workspace::new("fonts");
+    let families = block_on(monospace_fonts(workspace.handle())).unwrap();
+    let (monospaced, proportional) = if cfg!(target_os = "macos") {
+        ("Menlo", "Helvetica")
+    } else {
+        ("DejaVu Sans Mono", "DejaVu Sans")
+    };
+    if cfg!(target_os = "macos") || Path::new("/usr/share/fonts/truetype/dejavu").is_dir() {
+        assert!(
+            families.iter().any(|family| family == monospaced),
+            "{families:?}"
+        );
+    }
+    assert!(
+        !families.iter().any(|family| family == proportional),
+        "{families:?}"
+    );
+    assert!(families.is_sorted_by_key(|family| family.to_lowercase()));
+}
+
+// A real sshd on a free localhost port, running as the current user with its own host key. OpenSSH
+// reads its client config and keys only from the account's home, so the client reaches this server
+// through the `lite-test` alias CI writes to ~/.ssh/config, and the test skips where that alias is
+// missing. Linux only: Lite's remote scripts use GNU find and head.
+#[cfg(target_os = "linux")]
+struct Sshd(std::process::Child);
+
+#[cfg(target_os = "linux")]
+impl Drop for Sshd {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn ssh_workspaces_browse_edit_and_run_sessions_over_a_real_connection() {
+    let workspace = Workspace::new("ssh");
+    let key = std::env::home_dir().unwrap().join(".ssh/lite-test.pub");
+    if !key.is_file() {
+        eprintln!("skipped: needs the lite-test SSH alias that CI sets up");
+        return;
+    }
+    let directory = workspace.base.join("sshd");
+    fs::create_dir_all(&directory).unwrap();
+    let host_key = path_text(&directory.join("host_key"));
+    command_output(
+        Path::new("ssh-keygen"),
+        &directory,
+        &["-q", "-t", "ed25519", "-N", "", "-f", &host_key],
+    )
+    .unwrap();
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let config = directory.join("sshd_config");
+    fs::write(&config, format!(
+        "Port {port}\nListenAddress 127.0.0.1\nHostKey {host_key}\nAuthorizedKeysFile {}\nPidFile none\nStrictModes no\nUsePAM no\nPasswordAuthentication no\n",
+        path_text(&key),
+    )).unwrap();
+    // Where CI set the alias up the test must run, so a missing sshd fails here
+    let mut child = Command::new("/usr/sbin/sshd")
+        .args(["-D", "-e", "-f"])
+        .arg(&config)
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut log = BufReader::new(child.stderr.take().unwrap());
+    let _sshd = Sshd(child);
+    // sshd says when it listens; the rest of its log is drained so it never blocks on the pipe
+    let mut line = String::new();
+    while !line.contains("Server listening") {
+        line.clear();
+        assert!(log.read_line(&mut line).unwrap() > 0, "sshd exited: {line}");
+    }
+    thread::spawn(move || std::io::copy(&mut log, &mut std::io::sink()));
+    let host = format!("ssh://lite-test:{port}");
+
+    let (app, roots) = (|| workspace.handle(), || workspace.roots());
+    let open = |host: &str, path: &str| {
+        block_on(use_ssh_directory(app(), roots(), host.into(), path.into()))
+    };
+    for (host, path) in [
+        (host.as_str(), " "),
+        (host.as_str(), "~user"),
+        ("-oProxyCommand=x", "/"),
+    ] {
+        assert!(open(host, path).is_err(), "{host} {path}");
+    }
+    let grant = open(&host, &path_text(&workspace.root)).unwrap();
+    assert_eq!(
+        (grant.path.as_str(), grant.host.as_deref()),
+        (path_text(&workspace.root).as_str(), Some(host.as_str()))
+    );
+    let settings = workspace.app.state::<FileBrowserSettings>();
+    let listing = block_on(list_directory(
+        settings,
+        roots(),
+        grant.id.clone(),
+        "/etc".into(),
+        None,
+    ));
+    assert!(listing.is_err());
+    workspace.commit();
+    workspace.check_repository(&grant.id);
+
+    // Sessions run over ssh -tt in the real PTY, in the granted folder. The host has no agent CLIs, so
+    // an agent launch ends with its login shell naming the program; a Claude resume first asks the host
+    // whether the conversation exists.
+    let exits = workspace.events("pty-exit");
+    for agent in ["shell", "claude", "codex"] {
+        let (session, output) = (uuid::Uuid::new_v4().to_string(), Received::default());
+        let mut launch = workspace.launch(&session, agent, agent);
+        (launch.root_id, launch.host, launch.resume) = (grant.id.clone(), Some(host.clone()), true);
+        workspace.spawn(&output, launch).unwrap();
+        if agent == "shell" {
+            workspace.type_text(&session, "printf 're%s|' mote; pwd; exit\r");
+            output.wait_for(&format!("remote|{}", path_text(&workspace.root)));
+        }
+        assert_eq!(next(&exits)["runId"], agent);
+        assert!(
+            agent == "shell" || output.text().contains(&format!("{agent}: not found")),
+            "{}",
+            output.text()
+        );
+    }
+    let followed = block_on(follow_directory(app(), roots(), grant.id, "/".into())).unwrap();
+    assert_eq!(followed.path, "/");
 }
 
 #[test]

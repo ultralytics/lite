@@ -18,7 +18,7 @@ use std::{
 };
 use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
 use tauri::ipc::{Channel, InvokeResponseBody};
-use tauri::{AppHandle, Emitter, Manager, State};
+use tauri::{AppHandle, Emitter, Manager, Runtime, State};
 use tauri_plugin_dialog::DialogExt;
 use tauri_plugin_updater::UpdaterExt;
 use tungstenite::Message;
@@ -1279,7 +1279,7 @@ fn command_text(command: &mut Command) -> Result<String, String> {
     }
 }
 
-fn roots_path(app: &AppHandle) -> Result<PathBuf, String> {
+fn roots_path<R: Runtime>(app: &AppHandle<R>) -> Result<PathBuf, String> {
     Ok(app
         .path()
         .app_data_dir()
@@ -1287,7 +1287,7 @@ fn roots_path(app: &AppHandle) -> Result<PathBuf, String> {
         .join("roots.json"))
 }
 
-fn provider_sessions_path(app: &AppHandle) -> Result<PathBuf, String> {
+fn provider_sessions_path<R: Runtime>(app: &AppHandle<R>) -> Result<PathBuf, String> {
     Ok(app
         .path()
         .app_data_dir()
@@ -1295,7 +1295,7 @@ fn provider_sessions_path(app: &AppHandle) -> Result<PathBuf, String> {
         .join("provider-sessions"))
 }
 
-fn last_directory_path(app: &AppHandle) -> Result<PathBuf, String> {
+fn last_directory_path<R: Runtime>(app: &AppHandle<R>) -> Result<PathBuf, String> {
     Ok(app
         .path()
         .app_data_dir()
@@ -1311,7 +1311,7 @@ fn repositories_record_path(app: &AppHandle) -> Result<PathBuf, String> {
         .join("repositories-directory"))
 }
 
-fn hide_hidden_path(app: &AppHandle) -> Result<PathBuf, String> {
+fn hide_hidden_path<R: Runtime>(app: &AppHandle<R>) -> Result<PathBuf, String> {
     Ok(app
         .path()
         .app_data_dir()
@@ -1319,7 +1319,7 @@ fn hide_hidden_path(app: &AppHandle) -> Result<PathBuf, String> {
         .join("hide-hidden-files"))
 }
 
-fn load_file_browser_settings(app: &AppHandle) -> FileBrowserSettings {
+fn load_file_browser_settings<R: Runtime>(app: &AppHandle<R>) -> FileBrowserSettings {
     FileBrowserSettings {
         hide_hidden: AtomicBool::new(hide_hidden_path(app).is_ok_and(|path| path.is_file())),
     }
@@ -1332,7 +1332,7 @@ fn read_roots(path: &Path) -> HashMap<String, WorkspaceRoot> {
         .unwrap_or_default()
 }
 
-fn load_roots(app: &AppHandle) -> Roots {
+fn load_roots<R: Runtime>(app: &AppHandle<R>) -> Roots {
     Roots(Mutex::new(
         roots_path(app)
             .as_deref()
@@ -1344,7 +1344,7 @@ fn load_roots(app: &AppHandle) -> Roots {
 // The worktrees Lite created, one file per grant id like provider sessions: two copies of Lite
 // never share a file to race over, and a shell session's grant following its cd never touches
 // them, so cleanup can only ever remove the exact folder Lite made for that grant.
-fn worktrees_path(app: &AppHandle) -> Result<PathBuf, String> {
+fn worktrees_path<R: Runtime>(app: &AppHandle<R>) -> Result<PathBuf, String> {
     Ok(app
         .path()
         .app_data_dir()
@@ -1366,8 +1366,8 @@ struct WorktreeRecord {
     head: String,
 }
 
-fn record_worktree(
-    app: &AppHandle,
+fn record_worktree<R: Runtime>(
+    app: &AppHandle<R>,
     root_id: &str,
     worktree: &Path,
     branch: &str,
@@ -1440,8 +1440,8 @@ fn grant_known(roots: &Roots, root_id: &str) -> Result<(), String> {
 // The user chose to keep a worktree Lite made: Lite forgets it made it. From here the folder is
 // the user's own worktree, never offered for deletion again.
 #[tauri::command]
-async fn forget_worktree(
-    app: AppHandle,
+async fn forget_worktree<R: Runtime>(
+    app: AppHandle<R>,
     roots: State<'_, Roots>,
     root_id: String,
 ) -> Result<(), String> {
@@ -1520,7 +1520,7 @@ fn is_provider_session_id(value: &str) -> bool {
         })
 }
 
-fn load_provider_sessions(app: &AppHandle) -> ProviderSessions {
+fn load_provider_sessions<R: Runtime>(app: &AppHandle<R>) -> ProviderSessions {
     let mut sessions = HashMap::new();
     if let Ok(entries) = provider_sessions_path(app)
         .and_then(|path| fs::read_dir(path).map_err(|error| error.to_string()))
@@ -1660,8 +1660,8 @@ fn write_atomic(path: &Path, contents: &[u8]) -> Result<(), String> {
         .map_err(|error| error.to_string())
 }
 
-fn update_roots(
-    app: &AppHandle,
+fn update_roots<R: Runtime>(
+    app: &AppHandle<R>,
     roots: &Roots,
     update: impl FnOnce(&mut HashMap<String, WorkspaceRoot>),
 ) -> Result<(), String> {
@@ -1683,8 +1683,8 @@ fn update_roots(
     Ok(())
 }
 
-fn update_provider_session(
-    app: &AppHandle,
+fn update_provider_session<R: Runtime>(
+    app: &AppHandle<R>,
     sessions: &ProviderSessions,
     session_id: &str,
     provider_session_id: Option<String>,
@@ -1722,8 +1722,8 @@ fn update_provider_session(
     Ok(true)
 }
 
-fn grant_directory(
-    app: &AppHandle,
+fn grant_directory<R: Runtime>(
+    app: &AppHandle<R>,
     roots: &Roots,
     path: PathBuf,
     root_id: Option<String>,
@@ -1740,8 +1740,8 @@ fn grant_directory(
     })
 }
 
-async fn grant_ssh_directory(
-    app: &AppHandle,
+async fn grant_ssh_directory<R: Runtime>(
+    app: &AppHandle<R>,
     roots: &Roots,
     host: String,
     script: String,
@@ -1774,7 +1774,7 @@ async fn grant_ssh_directory(
     })
 }
 
-fn default_directory_path(app: &AppHandle) -> Option<PathBuf> {
+fn default_directory_path<R: Runtime>(app: &AppHandle<R>) -> Option<PathBuf> {
     let path = last_directory_path(app)
         .and_then(|path| fs::read_to_string(path).map_err(|error| error.to_string()))
         .ok()
@@ -1782,7 +1782,7 @@ fn default_directory_path(app: &AppHandle) -> Option<PathBuf> {
     path.is_dir().then_some(path)
 }
 
-fn typed_path(app: &AppHandle, path: &str) -> Result<PathBuf, String> {
+fn typed_path<R: Runtime>(app: &AppHandle<R>, path: &str) -> Result<PathBuf, String> {
     let path = match path.trim().strip_prefix('~') {
         Some(rest) => app
             .path()
@@ -1848,7 +1848,11 @@ fn provider_home_parts(agent: &str) -> Option<(&'static str, &'static str)> {
     }
 }
 
-fn provider_home(app: &AppHandle, agent: &str, account: Option<&str>) -> Result<PathBuf, String> {
+fn provider_home<R: Runtime>(
+    app: &AppHandle<R>,
+    agent: &str,
+    account: Option<&str>,
+) -> Result<PathBuf, String> {
     let (variable, fallback) = provider_home_parts(agent).ok_or("Unknown session type")?;
     if let Some(account) = account {
         let folder = account_folder(agent, account)?;
@@ -1952,7 +1956,11 @@ fn shared_entries(agent: &str) -> &'static [&'static str] {
     }
 }
 
-fn prepare_account_home(app: &AppHandle, agent: &str, account: &str) -> Result<PathBuf, String> {
+fn prepare_account_home<R: Runtime>(
+    app: &AppHandle<R>,
+    agent: &str,
+    account: &str,
+) -> Result<PathBuf, String> {
     let home = provider_home(app, agent, Some(account))?;
     let shared = provider_home(app, agent, None)?;
     fs::create_dir_all(&home).map_err(|error| error.to_string())?;
@@ -2095,7 +2103,7 @@ fn codex_profile_source(shared: &Path) -> Result<Option<PathBuf>, String> {
 // The default account's `.claude.json`, which holds its user MCP servers beside its identity. It cannot
 // be linked, so a named account's session is pointed at it and Claude reads only those servers. Claude
 // refuses the file when it has none, which is until the first user server is added.
-fn claude_global_config(app: &AppHandle) -> Option<PathBuf> {
+fn claude_global_config<R: Runtime>(app: &AppHandle<R>) -> Option<PathBuf> {
     let path = match std::env::var_os("CLAUDE_CONFIG_DIR").filter(|home| !home.is_empty()) {
         Some(home) => PathBuf::from(home),
         None => app.path().home_dir().ok()?,
@@ -2135,7 +2143,11 @@ fn claude_transcript_has_messages(path: &Path) -> bool {
 
 // `/resume` leaves the launched id as a marker holding no message and stamps the turns that follow into
 // the conversation it moved to. Returns the id to launch and whether it names one to resume.
-fn claude_launch_id(app: &AppHandle, account: Option<&str>, session_id: &str) -> (String, bool) {
+fn claude_launch_id<R: Runtime>(
+    app: &AppHandle<R>,
+    account: Option<&str>,
+    session_id: &str,
+) -> (String, bool) {
     let transcript = format!("{session_id}.jsonl");
     let Some(project) = provider_home(app, "claude", account)
         .ok()
@@ -2166,7 +2178,10 @@ fn claude_launch_id(app: &AppHandle, account: Option<&str>, session_id: &str) ->
 
 // Claude's limits are account-wide and `read_usage` merges them across every snapshot in one folder, so
 // each named account's sessions report into a folder of its own and two accounts never mix.
-fn usage_directory(app: &AppHandle, account: Option<&str>) -> Result<PathBuf, String> {
+fn usage_directory<R: Runtime>(
+    app: &AppHandle<R>,
+    account: Option<&str>,
+) -> Result<PathBuf, String> {
     let directory = app
         .path()
         .app_data_dir()
@@ -2179,8 +2194,8 @@ fn usage_directory(app: &AppHandle, account: Option<&str>) -> Result<PathBuf, St
     }
 }
 
-fn claude_settings(
-    app: &AppHandle,
+fn claude_settings<R: Runtime>(
+    app: &AppHandle<R>,
     account: Option<&str>,
     session_id: &str,
     run_id: &str,
@@ -2408,8 +2423,8 @@ pub fn antigravity_title() -> Result<(), String> {
 }
 
 #[tauri::command]
-fn default_directory(
-    app: AppHandle,
+fn default_directory<R: Runtime>(
+    app: AppHandle<R>,
     roots: State<Roots>,
     path: Option<String>,
 ) -> Result<Option<DirectoryGrant>, String> {
@@ -2453,8 +2468,8 @@ async fn choose_directory(
 // A typed path is a folder like any other and goes through the same grant. The field tells the user
 // before submit when a missing folder will be created; an existing non-folder remains invalid.
 #[tauri::command]
-async fn use_directory(
-    app: AppHandle,
+async fn use_directory<R: Runtime>(
+    app: AppHandle<R>,
     roots: State<'_, Roots>,
     path: String,
 ) -> Result<DirectoryGrant, String> {
@@ -2471,8 +2486,8 @@ async fn use_directory(
 }
 
 #[tauri::command]
-async fn use_ssh_directory(
-    app: AppHandle,
+async fn use_ssh_directory<R: Runtime>(
+    app: AppHandle<R>,
     roots: State<'_, Roots>,
     host: String,
     path: String,
@@ -2505,8 +2520,8 @@ async fn use_ssh_directory(
 }
 
 #[tauri::command]
-async fn follow_directory(
-    app: AppHandle,
+async fn follow_directory<R: Runtime>(
+    app: AppHandle<R>,
     roots: State<'_, Roots>,
     root_id: String,
     path: String,
@@ -3038,7 +3053,11 @@ async fn refresh_repository(roots: State<'_, Roots>, root_id: String) -> Result<
 }
 
 #[tauri::command]
-fn revoke_directory(app: AppHandle, roots: State<Roots>, root_id: String) -> Result<(), String> {
+fn revoke_directory<R: Runtime>(
+    app: AppHandle<R>,
+    roots: State<Roots>,
+    root_id: String,
+) -> Result<(), String> {
     update_roots(&app, &roots, |roots| {
         roots.remove(&root_id);
     })
@@ -3352,8 +3371,8 @@ fn limit_label(window_minutes: Option<u64>) -> String {
     }
 }
 
-fn with_codex_server<T>(
-    app: &AppHandle,
+fn with_codex_server<R: Runtime, T>(
+    app: &AppHandle<R>,
     account: Option<&str>,
     fresh_login: bool,
     read: impl FnOnce(&CodexServer) -> Result<T, String>,
@@ -3397,8 +3416,8 @@ fn with_codex_server<T>(
     result
 }
 
-fn codex_usage(
-    app: &AppHandle,
+fn codex_usage<R: Runtime>(
+    app: &AppHandle<R>,
     thread_id: Option<&str>,
     openai: bool,
     account: Option<&str>,
@@ -3628,8 +3647,8 @@ async fn record_codex_session(
 }
 
 #[tauri::command]
-fn record_antigravity_session(
-    app: AppHandle,
+fn record_antigravity_session<R: Runtime>(
+    app: AppHandle<R>,
     sessions: State<'_, Sessions>,
     provider_sessions: State<'_, ProviderSessions>,
     session_id: String,
@@ -3652,8 +3671,8 @@ fn record_antigravity_session(
     Ok(())
 }
 
-fn codex_thread_resumable(
-    app: &AppHandle,
+fn codex_thread_resumable<R: Runtime>(
+    app: &AppHandle<R>,
     account: Option<&str>,
     thread_id: &str,
 ) -> Result<bool, String> {
@@ -3862,7 +3881,7 @@ fn refresh_user_path() {
 // name so a launch never waits on Codex refreshing its models over the network. Every failure here
 // returns None and leaves the warning in place, because a catalog Codex cannot parse would stop it from
 // starting.
-fn codex_catalog(app: &AppHandle, provider: &CodexProvider) -> Option<PathBuf> {
+fn codex_catalog<R: Runtime>(app: &AppHandle<R>, provider: &CodexProvider) -> Option<PathBuf> {
     let mut probe = Command::new(resolve_executable("codex")?);
     probe.args(["debug", "models", "--bundled"]);
     // The CLI is a Node launcher, so without the user PATH its shebang cannot find Node.
@@ -3983,7 +4002,7 @@ fn codex_catalog(app: &AppHandle, provider: &CodexProvider) -> Option<PathBuf> {
     Some(path)
 }
 
-fn api_keys_path(app: &AppHandle) -> Result<PathBuf, String> {
+fn api_keys_path<R: Runtime>(app: &AppHandle<R>) -> Result<PathBuf, String> {
     Ok(app
         .path()
         .app_data_dir()
@@ -4042,12 +4061,16 @@ fn api_key_env(agent: &str, provider: Option<&str>) -> Option<(&'static str, &'s
     }
 }
 
-fn saved_api_key(app: &AppHandle, agent: &str, provider: Option<&str>) -> Option<String> {
+fn saved_api_key<R: Runtime>(
+    app: &AppHandle<R>,
+    agent: &str,
+    provider: Option<&str>,
+) -> Option<String> {
     let (name, _) = api_key_env(agent, provider)?;
     load_api_keys(app).remove(name)
 }
 
-fn load_api_keys(app: &AppHandle) -> HashMap<String, String> {
+fn load_api_keys<R: Runtime>(app: &AppHandle<R>) -> HashMap<String, String> {
     api_keys_path(app)
         .ok()
         .and_then(|path| fs::read(path).ok())
@@ -4476,7 +4499,7 @@ fn check_session_flags(agent: String, flags: String) -> Result<(), String> {
     session_flags(&agent, Some(&flags)).map(drop)
 }
 
-fn codex_home(app: &AppHandle) -> Result<PathBuf, String> {
+fn codex_home<R: Runtime>(app: &AppHandle<R>) -> Result<PathBuf, String> {
     provider_home(app, "codex", None)
 }
 
@@ -4503,7 +4526,7 @@ fn codex_declares_provider(app: &AppHandle, provider: &str) -> bool {
 
 // A catalog is a replacement rather than a merge, so one the user configured is left to win. A profile
 // carries its catalog only for a launch that names it, so its file is asked only then.
-fn codex_declares_catalog(app: &AppHandle, provider: &str, profile: bool) -> bool {
+fn codex_declares_catalog<R: Runtime>(app: &AppHandle<R>, provider: &str, profile: bool) -> bool {
     let Ok(home) = codex_home(app) else {
         return false;
     };
@@ -4516,15 +4539,15 @@ fn codex_declares_catalog(app: &AppHandle, provider: &str, profile: bool) -> boo
         })
 }
 
-fn codex_profile_exists(app: &AppHandle, provider: &str) -> bool {
+fn codex_profile_exists<R: Runtime>(app: &AppHandle<R>, provider: &str) -> bool {
     codex_home(app).is_ok_and(|home| home.join(format!("{provider}.config.toml")).is_file())
 }
 
-fn qwen_home(app: &AppHandle) -> Result<PathBuf, String> {
+fn qwen_home<R: Runtime>(app: &AppHandle<R>) -> Result<PathBuf, String> {
     provider_home(app, "qwen", None)
 }
 
-fn qwen_session_path(app: &AppHandle, session_id: &str) -> Option<PathBuf> {
+fn qwen_session_path<R: Runtime>(app: &AppHandle<R>, session_id: &str) -> Option<PathBuf> {
     let projects = qwen_home(app)
         .and_then(|home| fs::read_dir(home.join("projects")).map_err(|error| error.to_string()))
         .ok()?;
@@ -4535,11 +4558,11 @@ fn qwen_session_path(app: &AppHandle, session_id: &str) -> Option<PathBuf> {
     })
 }
 
-fn kimi_home(app: &AppHandle) -> Result<PathBuf, String> {
+fn kimi_home<R: Runtime>(app: &AppHandle<R>) -> Result<PathBuf, String> {
     provider_home(app, "kimi", None)
 }
 
-fn kimi_context(app: &AppHandle, session_id: &str) -> Option<UsageSnapshot> {
+fn kimi_context<R: Runtime>(app: &AppHandle<R>, session_id: &str) -> Option<UsageSnapshot> {
     let sessions = fs::read_dir(kimi_home(app).ok()?.join("sessions")).ok()?;
     let path = sessions
         .flatten()
@@ -4598,7 +4621,7 @@ fn kimi_context(app: &AppHandle, session_id: &str) -> Option<UsageSnapshot> {
 }
 
 // Kimi groups sessions under an opaque per-directory key that its workspace index maps back to a path.
-fn kimi_workspace_key(app: &AppHandle, cwd: &Path) -> Option<String> {
+fn kimi_workspace_key<R: Runtime>(app: &AppHandle<R>, cwd: &Path) -> Option<String> {
     let bytes = fs::read(kimi_home(app).ok()?.join("workspaces.json")).ok()?;
     let index: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
     index
@@ -4619,7 +4642,7 @@ fn kimi_workspace_key(app: &AppHandle, cwd: &Path) -> Option<String> {
 // Launching Kimi without an id attaches to whatever session the directory already has rather than making
 // one, so the session a tab is showing is that directory's most recent, and a tab records it by claiming
 // it. A second tab there attaches to the same session until `/new` gives it one of its own to claim.
-fn kimi_current_session(app: &AppHandle, cwd: &Path) -> Option<String> {
+fn kimi_current_session<R: Runtime>(app: &AppHandle<R>, cwd: &Path) -> Option<String> {
     let key = kimi_workspace_key(app, cwd)?;
     let home = kimi_home(app).ok()?;
     fs::read_dir(home.join("sessions").join(key))
@@ -4637,7 +4660,7 @@ fn kimi_current_session(app: &AppHandle, cwd: &Path) -> Option<String> {
 }
 
 // Only this directory's group is read, so a Kimi session started elsewhere is never claimed by this tab.
-fn kimi_session_ids(app: &AppHandle, cwd: &Path) -> HashSet<String> {
+fn kimi_session_ids<R: Runtime>(app: &AppHandle<R>, cwd: &Path) -> HashSet<String> {
     let mut ids = HashSet::new();
     let Some(key) = kimi_workspace_key(app, cwd) else {
         return ids;
@@ -4695,7 +4718,10 @@ impl SessionCommand<'_> {
     }
 }
 
-fn agent_command(app: &AppHandle, launch: &SessionCommand<'_>) -> Result<CommandBuilder, String> {
+fn agent_command<R: Runtime>(
+    app: &AppHandle<R>,
+    launch: &SessionCommand<'_>,
+) -> Result<CommandBuilder, String> {
     let agent = launch.agent;
     let provider = launch.provider;
     let model = launch.model;
@@ -4859,8 +4885,8 @@ fn agent_command(app: &AppHandle, launch: &SessionCommand<'_>) -> Result<Command
 
 // Each CLI owns its sign-in and opens the browser itself, so Lite only runs the command and shows it.
 // A shell sign-in is GitHub's: the GitHub CLI owns the sign-in Lite's repository list and clones use.
-fn login_command(
-    app: &AppHandle,
+fn login_command<R: Runtime>(
+    app: &AppHandle<R>,
     agent: &str,
     account: Option<&str>,
 ) -> Result<CommandBuilder, String> {
@@ -5753,8 +5779,8 @@ struct SessionLaunch {
 }
 
 #[tauri::command]
-async fn spawn_session(
-    app: AppHandle,
+async fn spawn_session<R: Runtime>(
+    app: AppHandle<R>,
     sessions: State<'_, Sessions>,
     roots: State<'_, Roots>,
     provider_sessions: State<'_, ProviderSessions>,
@@ -6295,8 +6321,8 @@ async fn agent_shells(sessions: State<'_, Sessions>, session_id: String) -> Resu
 }
 
 #[tauri::command]
-fn watch_shell_agent(
-    app: AppHandle,
+fn watch_shell_agent<R: Runtime>(
+    app: AppHandle<R>,
     sessions: State<Sessions>,
     session_id: String,
     agent: String,
@@ -6322,7 +6348,7 @@ fn watch_shell_agent(
     };
     thread::spawn(move || {
         // The run id is read when an event goes out, since a page that reattached has renamed it.
-        let run_id = |app: &AppHandle| {
+        let run_id = |app: &AppHandle<R>| {
             app.state::<Sessions>()
                 .0
                 .lock()
@@ -6462,8 +6488,8 @@ fn stop_session(sessions: State<Sessions>, session_id: String) -> Result<(), Str
 }
 
 #[tauri::command]
-fn delete_session_data(
-    app: AppHandle,
+fn delete_session_data<R: Runtime>(
+    app: AppHandle<R>,
     provider_sessions: State<ProviderSessions>,
     session_id: String,
     account: Option<String>,
@@ -6848,7 +6874,7 @@ async fn delete_entry(
 // directly, only as far as the check needs, so every platform answers the same way without a font library.
 // macOS hides its interface faces behind names that begin with a period.
 #[tauri::command]
-async fn monospace_fonts(app: AppHandle) -> Result<Vec<String>, String> {
+async fn monospace_fonts<R: Runtime>(app: AppHandle<R>) -> Result<Vec<String>, String> {
     let home = app.path().home_dir().map_err(|error| error.to_string())?;
     let data = app
         .path()
@@ -7042,8 +7068,8 @@ fn hide_hidden_files(settings: State<'_, FileBrowserSettings>) -> bool {
 }
 
 #[tauri::command]
-fn set_hide_hidden_files(
-    app: AppHandle,
+fn set_hide_hidden_files<R: Runtime>(
+    app: AppHandle<R>,
     settings: State<'_, FileBrowserSettings>,
     hide: bool,
 ) -> Result<(), String> {
@@ -7363,8 +7389,8 @@ async fn git_status(roots: State<'_, Roots>, root_id: String) -> Result<Option<G
                     "root={}; repository=$(git -C \"$root\" rev-parse --show-toplevel 2>/dev/null) || {{ printf '%s\\0\\0\\0' {}; exit 0; }}; case \"$root\" in \"$repository\") scope=.;; \"$repository\"/*) scope=${{root#\"$repository\"/}};; *) printf '%s\\n' 'The selected folder is outside the Git repository' >&2; exit 1;; esac; branch=$(git -C \"$root\" branch --show-current) || exit; upstream=; counts=; test -n \"$branch\" && upstream=$(git -C \"$root\" rev-parse --abbrev-ref --symbolic-full-name '@{{upstream}}' 2>/dev/null) && counts=$(git -C \"$root\" rev-list --left-right --count '@{{upstream}}...HEAD' 2>/dev/null); last=$(git -C \"$root\" log -1 --format=%cI%n%s 2>/dev/null); {SSH_GIT_BASE} code=$(mktemp) || exit; trap 'rm -f -- \"$code\"' EXIT; printf '%s\\0%s\\0%s\\0%s\\0%s\\0%s\\0' {} \"$repository\" \"$branch\" \"$upstream\" \"$counts\" \"$last\"; {{ git -C \"$repository\" --literal-pathspecs status --porcelain=v1 -z --no-renames --untracked-files=all -- \"$scope\"; printf '%s' $? > \"$code\"; }} | head -z -n {} | head -c {status_limit}; result=$(cat \"$code\"); test \"$result\" = 0 || test \"$result\" = 141 || exit \"$result\"; printf '\\0%s\\0' {}; {{ git -C \"$repository\" --literal-pathspecs diff --no-ext-diff --no-textconv --no-renames --numstat -z \"$base\" -- \"$scope\"; printf '%s' $? > \"$code\"; }} | head -c {MAX_GIT_DIFF_BYTES}; result=$(cat \"$code\"); test \"$result\" = 0 || test \"$result\" = 141 || exit \"$result\"; rm -f -- \"$code\"; trap - EXIT",
                     posix_quote(&root.path),
                     posix_quote(&marker),
-                    MAX_GIT_CHANGES + 1,
                     posix_quote(&marker),
+                    MAX_GIT_CHANGES + 1,
                     posix_quote(&marker),
                 ),
             )?;
@@ -7689,7 +7715,10 @@ struct DirectoryProbe {
 // available for a Lite worktree. The new-session dialog asks before it has granted anything, so this
 // takes the bare path — the same folder the grant would name — and only reads from it.
 #[tauri::command]
-async fn directory_probe(app: AppHandle, path: String) -> Result<DirectoryProbe, String> {
+async fn directory_probe<R: Runtime>(
+    app: AppHandle<R>,
+    path: String,
+) -> Result<DirectoryProbe, String> {
     let path = typed_path(&app, &path)?;
     // Several folders are probed at once when the Local tab opens, each through a few git calls, so they
     // wait off the runtime other commands share.
@@ -7733,8 +7762,8 @@ async fn directory_probe(app: AppHandle, path: String) -> Result<DirectoryProbe,
 // A session that shares its project with another gets the next numbered sibling folder. A missing
 // worktree this grant already owns is recreated here too, through the same marks and transaction.
 #[tauri::command]
-async fn create_worktree(
-    app: AppHandle,
+async fn create_worktree<R: Runtime>(
+    app: AppHandle<R>,
     roots: State<'_, Roots>,
     root_id: String,
     branch: String,
@@ -7758,8 +7787,8 @@ async fn create_worktree(
 // `upstream` starts the branch from the remote's default branch as last fetched instead of the folder's
 // commit, which in a clone Lite or the user keeps may sit on any branch; a clone without one starts from
 // its commit.
-fn create_worktree_inner(
-    app: &AppHandle,
+fn create_worktree_inner<R: Runtime>(
+    app: &AppHandle<R>,
     roots: &Roots,
     root_id: String,
     branch: String,
@@ -7947,8 +7976,8 @@ fn create_worktree_inner(
 }
 
 #[tauri::command]
-async fn restore_worktree(
-    app: AppHandle,
+async fn restore_worktree<R: Runtime>(
+    app: AppHandle<R>,
     roots: State<'_, Roots>,
     root_id: String,
     owned_only: bool,
@@ -8029,8 +8058,8 @@ struct WorktreeState {
 // The state of the recorded worktree — the removal target — not of wherever the session's grant
 // points now. Answers for the close dialog; the removal itself re-validates regardless.
 #[tauri::command]
-async fn worktree_state(
-    app: AppHandle,
+async fn worktree_state<R: Runtime>(
+    app: AppHandle<R>,
     roots: State<'_, Roots>,
     root_id: String,
 ) -> Result<WorktreeState, String> {
@@ -8187,8 +8216,8 @@ fn forget_record(record: &Path) -> Result<(), String> {
 // not from renderer state sampled earlier. An already-gone or recreated branch is no failure;
 // any other deletion error is reported.
 #[tauri::command]
-async fn remove_worktree(
-    app: AppHandle,
+async fn remove_worktree<R: Runtime>(
+    app: AppHandle<R>,
     roots: State<'_, Roots>,
     root_id: String,
     force: bool,
@@ -8300,8 +8329,8 @@ async fn remove_worktree(
 }
 
 #[tauri::command]
-async fn read_usage(
-    app: AppHandle,
+async fn read_usage<R: Runtime>(
+    app: AppHandle<R>,
     provider_sessions: State<'_, ProviderSessions>,
     agent: String,
     provider: Option<String>,
