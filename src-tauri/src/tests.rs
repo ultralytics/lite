@@ -431,6 +431,29 @@ impl Workspace {
         self.write("dir/a -> b.txt", "fresh\n");
         self.write("ignored.txt", "hidden");
         let roots = || self.roots();
+        let settings = self.app.state::<FileBrowserSettings>();
+        let listing = block_on(list_directory(
+            settings,
+            roots(),
+            id.into(),
+            self.path(""),
+            None,
+        ));
+        let names: Vec<_> = listing
+            .unwrap()
+            .entries
+            .into_iter()
+            .map(|entry| entry.name)
+            .collect();
+        let expected = [
+            ".git",
+            "dir",
+            ".gitattributes",
+            ".gitignore",
+            "ignored.txt",
+            "tracked.txt",
+        ];
+        assert_eq!(names, expected);
         let status = block_on(git_status(roots(), id.into())).unwrap().unwrap();
         let status = serde_json::to_value(status).unwrap();
         assert_eq!(status["branch"], "main");
@@ -501,9 +524,11 @@ impl Workspace {
             matches!(image.body().unwrap(), InvokeResponseBody::Raw(bytes) if bytes == b"five\n")
         );
 
-        block_on(delete_entry(roots(), id.into(), self.path("dir"))).unwrap();
-        assert!(!self.root.join("dir").exists());
-        for path in ["../x".into(), self.path("ignored.txt/..")] {
+        for path in ["dir", "ignored.txt"] {
+            block_on(delete_entry(roots(), id.into(), self.path(path))).unwrap();
+            assert!(!self.root.join(path).exists());
+        }
+        for path in ["../x".into(), self.path("tracked.txt/..")] {
             assert!(block_on(delete_entry(roots(), id.into(), path)).is_err());
         }
     }
@@ -1078,6 +1103,20 @@ fn usage_reports_reach_the_page_and_are_deleted_with_the_session() {
             .iter()
             .all(|window| window.window_minutes.is_none())
     );
+    // Nothing is reported where nothing was recorded, and remote sessions keep their usage remote
+    for agent in ["shell", "qwen", "kimi"] {
+        assert!(usage(agent, &id).unwrap().is_none(), "{agent}");
+    }
+    let remote = read_usage(
+        workspace.handle(),
+        provider_sessions(),
+        "claude".into(),
+        None,
+        None,
+        id.clone(),
+        Some("host".into()),
+    );
+    assert!(block_on(remote).unwrap().is_none());
     assert!(usage("unknown", &id).is_err());
 
     // A provider session id belongs to one tab, and it survives a restart
@@ -1089,6 +1128,7 @@ fn usage_reports_reach_the_page_and_are_deleted_with_the_session() {
             Some(provider_session.into()),
         )
     };
+    assert_eq!(claim(&id, "thread-1"), Ok(true));
     assert_eq!(claim(&id, "thread-1"), Ok(true));
     assert_eq!(claim(&other, "thread-1"), Ok(false));
     assert!(claim(&id, "../x").is_err());
