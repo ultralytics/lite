@@ -1064,8 +1064,10 @@ fn shell_sessions_run_in_a_real_terminal_and_reattach_after_a_reload() {
     );
     // The printed text differs from the typed text, so only the shell's own output matches
     workspace.type_text(&id, "printf '%s|%s|' \"$TERM\" \"$COLORFGBG\"; pwd\r");
-    first.wait_for("xterm-256color|0;15|");
-    assert!(first.text().contains(&path_text(&workspace.root)));
+    first.wait_for(&format!(
+        "xterm-256color|0;15|{}",
+        path_text(&workspace.root)
+    ));
     acknowledge_output(sessions(), id.clone(), first.text().len());
 
     resize_session(sessions(), id.clone(), 100, 30).unwrap();
@@ -1654,10 +1656,24 @@ fn ssh_workspaces_browse_edit_and_run_sessions_over_a_real_connection() {
     launch.host = Some(sshd.host.clone());
     workspace.spawn(&output, launch).unwrap();
     workspace.type_text(&session, "printf 're%s|' mote; pwd\r");
-    output.wait_for("remote|");
-    assert!(output.text().contains(&path("")));
+    output.wait_for(&format!("remote|{}", path_text(&workspace.root)));
     workspace.type_text(&session, "exit\r");
     assert_eq!(next_event(&exits)["runId"], "remote");
+
+    // Agents launch on the host through its login shell. This host has no agent CLIs, so each launch
+    // ends with the shell naming the program it could not find. A Claude resume first asks the host
+    // whether the conversation exists, and starts a new one when it does not.
+    for agent in ["claude", "codex"] {
+        let session = uuid::Uuid::new_v4().to_string();
+        let output = Received::default();
+        let mut launch = workspace.launch(&session, agent, agent, None);
+        launch.root_id = id.clone();
+        launch.host = Some(sshd.host.clone());
+        launch.resume = true;
+        workspace.spawn(&output, launch).unwrap();
+        assert_eq!(next_event(&exits)["runId"], agent);
+        assert!(output.text().contains(agent), "{}", output.text());
+    }
 
     let followed = block_on(follow_directory(app(), roots(), id.clone(), "/".into())).unwrap();
     assert_eq!(followed.path, "/");
