@@ -2,13 +2,6 @@
 
 import { describe, expect, test } from "bun:test";
 
-const stored = new Map<string, string>();
-globalThis.localStorage = {
-  getItem: (key: string) => stored.get(key) ?? null,
-  setItem: (key: string, value: string) => void stored.set(key, value),
-  removeItem: (key: string) => void stored.delete(key),
-} as Storage;
-
 import { eventCombo, fixedShortcut, IS_MAC, matchesShortcut, setShortcutKeys } from "../src/shortcuts";
 
 const key = (init: Partial<KeyboardEvent> & { key: string; code: string }) =>

@@ -1,0 +1,41 @@
+// Ultralytics 🚀 AGPL-3.0 License - https://ultralytics.com/license
+
+// Preloaded by bunfig.toml: a DOM, the Tauri IPC boundary, and every module in src loaded once.
+
+import { GlobalRegistrator } from "@happy-dom/global-registrator";
+
+GlobalRegistrator.register({ url: "http://localhost/" });
+const { mockIPC, mockWindows } = await import("@tauri-apps/api/mocks");
+
+// Vite's eager `?url` glob: each matching file maps to its own URL
+Object.assign(globalThis, {
+  importMetaGlob: (pattern: string) =>
+    Object.fromEntries([...new Bun.Glob(pattern.slice(1)).scanSync()].map((path) => [`/${path}`, `/${path}`])),
+});
+
+// Native commands answer from this table; a test replaces entries to stage what Rust would return
+export const ipc: Record<string, (args: Record<string, unknown>) => unknown> = {
+  agent_availability: () => ({ available: true, installable: false, detail: "" }),
+  codex_pickers: () => [],
+  default_directory: () => ({ id: "home", path: "/home/lite", host: null }),
+  directory_probe: ({ path }) => ({
+    exists: true,
+    isDirectory: true,
+    repository: { branch: "main", root: path, worktree: false },
+  }),
+  github_repositories: () => ({ signedIn: true, repositories: [] }),
+  monospace_fonts: () => ["Menlo"],
+  provider_auth: () => [],
+  repositories_directory: () => "/home/lite/repos",
+};
+export const calls: [string, Record<string, unknown>][] = [];
+mockWindows("main");
+mockIPC((cmd, args) => {
+  calls.push([cmd, args as Record<string, unknown>]);
+  return ipc[cmd]?.(args as Record<string, unknown>) ?? null;
+});
+
+// Bun reports only modules a test loads, so load all of src to count untested files as uncovered.
+// main.tsx mounts the app into #root, which tests/app.test.tsx then drives.
+document.body.innerHTML = '<div id="root"></div>';
+for (const path of [...new Bun.Glob("src/**/*.{ts,tsx}").scanSync()].sort()) await import(`../${path}`);

@@ -1,0 +1,9 @@
+# Ultralytics 🚀 AGPL-3.0 License - https://ultralytics.com/license
+
+# Vite expands import.meta.glob at build time; under bun test, tests/setup.ts provides it instead
+[define]
+"import.meta.glob" = "globalThis.importMetaGlob"
+
+[test]
+preload = ["./tests/setup.ts"]
+coveragePathIgnorePatterns = ["tests/**"]

@@ -20,6 +20,9 @@ jobs:
         os: [macos-latest, ubuntu-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
+    permissions:
+      contents: read
+      id-token: write # Codecov OIDC upload
     steps:
       - name: Checkout
         uses: actions/checkout@v7
@@ -62,13 +65,47 @@ jobs:
         run: bun run check
 
       - name: Test frontend
-        run: bun test
+        run: bun test --coverage --coverage-reporter=lcov
+
+      - name: Upload frontend coverage to Codecov
+        continue-on-error: true
+        uses: codecov/codecov-action@v7
+        with:
+          files: ./coverage/lcov.info
+          flags: javascript
+          disable_search: true
+          fail_ci_if_error: false
+          plugins: noop
+          use_oidc: true
 
       - name: Check Rust formatting
         run: cargo fmt --check --manifest-path src-tauri/Cargo.toml
 
       - name: Test Rust
+        if: runner.os != 'Linux'
         run: cargo test --manifest-path src-tauri/Cargo.toml
+
+      - name: Install cargo-llvm-cov
+        if: runner.os == 'Linux'
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-llvm-cov
+
+      - name: Test Rust with coverage
+        if: runner.os == 'Linux'
+        run: cargo llvm-cov --manifest-path src-tauri/Cargo.toml --lcov --output-path coverage/rust.info
+
+      - name: Upload Rust coverage to Codecov
+        if: runner.os == 'Linux'
+        continue-on-error: true
+        uses: codecov/codecov-action@v7
+        with:
+          files: ./coverage/rust.info
+          flags: rust
+          disable_search: true
+          fail_ci_if_error: false
+          plugins: noop
+          use_oidc: true
 
       # CI answers whether the app compiles and links, which installers it can be packed into is
       # publish.yml's question. Packing them here cost more than everything else combined: on Linux
