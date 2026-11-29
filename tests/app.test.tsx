@@ -125,9 +125,7 @@ const fileRow = (path: string) => document.querySelector(`button[data-context-va
 
 describe("app", () => {
   test("starts up through the native commands", async () => {
-    await settle();
-    const commands = calls.map(([cmd]) => cmd);
-    for (const cmd of ["startup_ready", "local_repo", "notifications_supported"]) expect(commands).toContain(cmd);
+    for (const cmd of ["startup_ready", "local_repo", "notifications_supported"]) await recorded(cmd, 0);
     expect(document.querySelector("header")?.textContent).toContain("Lite");
   });
 
@@ -206,8 +204,7 @@ describe("session", () => {
     const { emit } = await import("@tauri-apps/api/event");
     const { sessionId, runId } = spawned()?.launch ?? { sessionId: "", runId: "" };
     await emit("pty-exit", { sessionId, runId });
-    await settle();
-    expect(document.body.textContent).toContain("This session is not running");
+    await waitFor(() => document.body.textContent?.includes("This session is not running"), "the exit notice");
     await click(byText("Resume session"));
     expect(spawned()?.launch).toMatchObject({ sessionId, agent: "shell", resume: true });
     expect(spawned()?.launch.runId).not.toBe(runId);
