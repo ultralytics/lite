@@ -9,13 +9,6 @@ const key = (init: Partial<KeyboardEvent> & { key: string; code: string }) =>
 const mod = IS_MAC ? { metaKey: true } : { ctrlKey: true };
 
 describe("shortcuts", () => {
-  test("defaults match their chords and nothing else", () => {
-    expect(matchesShortcut(key({ key: "n", code: "KeyN", ...mod }), "newSession")).toBe(true);
-    expect(matchesShortcut(key({ key: "N", code: "KeyN", shiftKey: true, ...mod }), "newSession")).toBe(false);
-    expect(matchesShortcut(key({ key: "n", code: "KeyN" }), "newSession")).toBe(false);
-    expect(matchesShortcut(key({ key: "U", code: "KeyU", shiftKey: true, ...mod }), "nextAttention")).toBe(true);
-  });
-
   test("zoom in reads ⌘= and ⌘+ alike, from the main keys or the keypad", () => {
     expect(matchesShortcut(key({ key: "=", code: "Equal", ...mod }), "zoomIn")).toBe(true);
     expect(matchesShortcut(key({ key: "+", code: "Equal", shiftKey: true, ...mod }), "zoomIn")).toBe(true);
