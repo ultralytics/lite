@@ -1,3 +1,5 @@
+// Ultralytics 🚀 AGPL-3.0 License - https://ultralytics.com/license
+
 use super::*;
 use std::ffi::OsStr;
 use std::sync::atomic::AtomicUsize;

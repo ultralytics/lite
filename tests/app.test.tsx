@@ -22,8 +22,7 @@ const click = async (element: Element | null | undefined) => {
 };
 const spawned = () =>
   calls.findLast(([cmd]) => cmd === "spawn_session")?.[1] as
-    | { output: { id: number }; launch: Record<string, unknown> & { sessionId: string; runId: string } }
-    | undefined;
+    { output: { id: number }; launch: Record<string, unknown> & { sessionId: string; runId: string } } | undefined;
 // Bytes the PTY prints, delivered the way Rust sends them: in order through the session's output channel
 let sent = 0;
 const print = async (text: string) => {
