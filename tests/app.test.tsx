@@ -15,7 +15,8 @@ const press = async (key: string, code: string, init: KeyboardEventInit = {}) =>
 };
 const mod = IS_MAC ? { metaKey: true } : { ctrlKey: true };
 const button = (label: string) => document.querySelector<HTMLButtonElement>(`button[aria-label="${label}"]`);
-const dialog = () => document.querySelector('[role="dialog"]');
+// Toasts are dialogs too, so a dialog here is anything else
+const dialog = () => document.querySelector('[role="dialog"]:not([data-slot="toast"])');
 const click = async (element: Element | null | undefined) => {
   (element as HTMLElement).click();
   await settle(0);
@@ -896,5 +897,67 @@ describe("session order", () => {
     await drag(second, 10);
     expect(await recorded("stop_session", from)).toEqual({ sessionId: second });
     await waitFor(() => !order().includes(second), "the archived session");
+  });
+});
+
+describe("agent setup", () => {
+  test("a missing agent installs from its row, and one without an installer opens its setup guide", async () => {
+    const available = ipc.agent_availability;
+    let installed = false;
+    ipc.agent_availability = (args) =>
+      args.agent === "claude" && !installed
+        ? { available: false, installable: true, detail: "claude not found" }
+        : args.agent === "gemini"
+          ? { available: false, installable: false, detail: "Install Antigravity" }
+          : available(args);
+    ipc.install_agent = () => {
+      installed = true;
+      return "2.1.0";
+    };
+    await click(button("New session"));
+    await click(byText("Local"));
+    const from = calls.length;
+    await click(await enabled("Install Claude Code"));
+    expect(await recorded("install_agent", from)).toEqual({ agent: "claude" });
+    await waitFor(() => document.body.textContent?.includes("Claude Code installation complete"), "the toast");
+    await waitFor(() => !button("Install Claude Code"), "the installed row");
+    await click(await waitFor(() => byText("Set up"), "the setup button"));
+    expect(await recorded("open_setup_docs", from)).toMatchObject({ agent: "gemini" });
+    ipc.agent_availability = available;
+    await press("Escape", "Escape");
+    await waitFor(() => !dialog(), "the dialog to close");
+  });
+});
+
+describe("GitHub activity", () => {
+  test("pull requests and issues a session prints show in the Git tab and open on GitHub", async () => {
+    ipc.github_items = ({ urls }) =>
+      (urls as string[]).map((url) => ({
+        url,
+        title: url.includes("/pull/") ? "Speed up startup" : "Crash on resume",
+        state: url.includes("/pull/") ? "merged" : "open",
+        occurredAt: new Date(Date.now() - 3600000).toISOString(),
+        updatedAt: null,
+        additions: url.includes("/pull/") ? 12 : null,
+        deletions: url.includes("/pull/") ? 3 : null,
+        headBranch: null,
+      }));
+    await startAgent("Shell");
+    await waitFor(terminalInput, "the terminal");
+    const from = calls.length;
+    await print(
+      "Opened https://github.com/ultralytics/lite/pull/300 for https://github.com/ultralytics/lite/issues/12\r\n",
+    );
+    await click(button("Git"));
+    const panel = () => document.querySelector('[role="tabpanel"]:not([hidden])')?.textContent ?? "";
+    await waitFor(() => panel().includes("Speed up startup"), "the pull request");
+    expect(await recorded("github_items", from)).toMatchObject({
+      urls: expect.arrayContaining(["https://github.com/ultralytics/lite/pull/300"]),
+    });
+    for (const text of ["Crash on resume", "#300 · merged", "+12", "-3", "1 open"]) expect(panel()).toContain(text);
+    await click(document.querySelector('button[data-context-url="https://github.com/ultralytics/lite/pull/300"]'));
+    expect(calls.findLast(([cmd]) => cmd === "open_url")?.[1]).toEqual({
+      url: "https://github.com/ultralytics/lite/pull/300",
+    });
   });
 });
