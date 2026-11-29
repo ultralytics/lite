@@ -1452,8 +1452,8 @@ fn codex_and_qwen_context_comes_from_the_newest_report() {
 
 // A real sshd on a free localhost port, running as the current user with its own host key. The client
 // reaches it through the `lite-test` host alias CI writes to ~/.ssh/config (OpenSSH reads its config
-// and keys from the account's home, not from anything a test can set), so without that alias, or
-// without sshd, the SSH tests skip. Linux only: Lite's remote scripts use GNU find and head.
+// and keys from the account's home, not from anything a test can set), so without that alias the
+// SSH tests skip. Linux only: Lite's remote scripts use GNU find and head.
 #[cfg(target_os = "linux")]
 struct Sshd {
     child: std::process::Child,
@@ -1464,11 +1464,16 @@ struct Sshd {
 impl Sshd {
     fn start(directory: &Path) -> Option<Self> {
         let key = std::env::home_dir()?.join(".ssh/lite-test.pub");
-        let sshd = Path::new("/usr/sbin/sshd");
-        if !sshd.is_file() || !key.is_file() {
-            eprintln!("skipped: needs /usr/sbin/sshd and the lite-test SSH alias that CI sets up");
+        if !key.is_file() {
+            eprintln!("skipped: needs the lite-test SSH alias that CI sets up");
             return None;
         }
+        // Where the alias is set up the test must run, so a runner image without sshd fails it
+        let sshd = Path::new("/usr/sbin/sshd");
+        assert!(
+            sshd.is_file(),
+            "the lite-test SSH alias needs /usr/sbin/sshd"
+        );
         fs::create_dir_all(directory).unwrap();
         let host_key = directory.join("host_key");
         assert!(
