@@ -24,7 +24,7 @@ export const ipc: Record<string, (args: Record<string, unknown>) => unknown> = {
   directory_probe: ({ path }) => ({
     exists: true,
     isDirectory: true,
-    repository: { branch: "main", root: path, worktree: false },
+    repository: { branch: "main", root: path, worktree: `${path}-worktree-1` },
   }),
   follow_directory: ({ path }) => ({ id: `root:${path}`, path, host: null }),
   github_repositories: () => ({ signedIn: true, repositories: [] }),
