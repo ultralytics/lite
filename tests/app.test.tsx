@@ -23,14 +23,19 @@ const click = async (element: Element | null | undefined) => {
 };
 type Spawn = { output: { id: number }; launch: Record<string, unknown> & { sessionId: string; runId: string } };
 const spawned = () => calls.findLast(([cmd]) => cmd === "spawn_session")?.[1] as Spawn | undefined;
-// Bytes the PTY prints, delivered the way Rust sends them: in order through the session's output channel
+// Bytes the PTY prints, delivered the way Rust sends them: in order through the session's output channel. With the
+// text the terminal should then show, it resolves once that text is drawn.
 let sent = 0;
-const print = async (text: string) => {
+const print = async (text: string, shows?: string) => {
   const channel = spawned()?.output;
   const internals = (window as unknown as { __TAURI_INTERNALS__: { runCallback: (id: number, data: unknown) => void } })
     .__TAURI_INTERNALS__;
   internals.runCallback(channel?.id ?? 0, { index: sent++, message: new TextEncoder().encode(text).buffer });
-  await settle(150);
+  if (shows)
+    await waitFor(
+      () => [...document.querySelectorAll(".xterm-rows")].some((rows) => rows.textContent?.includes(shows)),
+      `"${shows}" in the terminal`,
+    );
 };
 const byText = (text: string, selector = "button, [role=tab], [role=option]") =>
   [...document.querySelectorAll(selector)].find((element) => element.textContent?.trim() === text);
@@ -190,13 +195,15 @@ describe("session", () => {
   });
 
   test("output from the PTY reaches the terminal, the title, and the folder", async () => {
-    await print("hello from the shell\r\n\x1b]0;build server\x07\x1b]7;file:///home/lite/repos/demo\x07");
-    expect(document.querySelector(".xterm-rows")?.textContent).toContain("hello from the shell");
-    expect(document.body.textContent).toContain("build server");
-    expect(document.body.textContent).toContain("/home/lite/repos/demo");
+    await print(
+      "hello from the shell\r\n\x1b]0;build server\x07\x1b]7;file:///home/lite/repos/demo\x07",
+      "hello from the shell",
+    );
+    await waitFor(() => document.body.textContent?.includes("build server"), "the title");
+    await waitFor(() => document.body.textContent?.includes("/home/lite/repos/demo"), "the folder");
     // Lite's private OSC 6973 reports activity without printing anything
     await print("\x1b]6973;lite-working\x07");
-    expect(document.body.innerHTML).toContain("Connected, working");
+    await waitFor(() => document.body.innerHTML.includes("Connected, working"), "the working status");
     expect(document.querySelector(".xterm-rows")?.textContent).not.toContain("lite-working");
   });
 
@@ -359,7 +366,7 @@ describe("terminal", () => {
   });
 
   test("find in the terminal counts and steps through printed matches", async () => {
-    await print("alpha beta\r\nalpha gamma\r\n");
+    await print("alpha beta\r\nalpha gamma\r\n", "alpha gamma");
     keydown(terminalInput(), "f", { ...mod, keyCode: 70 });
     const find = await waitFor(
       () => document.querySelector<HTMLInputElement>('[data-context-zoom] input[aria-label="Find in terminal"]'),
@@ -830,7 +837,7 @@ describe("agent terminal", () => {
   test("copying a found match keeps its bold and italic as Markdown and HTML", async () => {
     await startAgent("Claude Code");
     await waitFor(terminalInput, "the terminal");
-    await print("\x1b[1mBold claim\x1b[0m and \x1b[3mitalic note\x1b[0m end\r\n");
+    await print("\x1b[1mBold claim\x1b[0m and \x1b[3mitalic note\x1b[0m end\r\n", "italic note end");
     keydown(terminalInput(), "f", { ...mod, keyCode: 70 });
     const find = await waitFor(
       () => document.querySelector<HTMLInputElement>('[data-context-zoom] input[aria-label="Find in terminal"]'),
@@ -941,6 +948,7 @@ describe("GitHub activity", () => {
     const from = calls.length;
     await print(
       "Opened https://github.com/ultralytics/lite/pull/300 for https://github.com/ultralytics/lite/issues/12\r\n",
+      "issues/12",
     );
     await click(button("Git"));
     const panel = () => document.querySelector('[role="tabpanel"]:not([hidden])')?.textContent ?? "";
