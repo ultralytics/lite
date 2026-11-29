@@ -1662,3 +1662,30 @@ fn ssh_workspaces_browse_edit_and_run_sessions_over_a_real_connection() {
     let followed = block_on(follow_directory(app(), roots(), id.clone(), "/".into())).unwrap();
     assert_eq!(followed.path, "/");
 }
+
+// The font picker reads the system's real font files and keeps only monospaced families.
+#[cfg(not(windows))]
+#[test]
+fn monospace_fonts_lists_only_monospaced_system_families() {
+    let workspace = Workspace::new("fonts");
+    let families =
+        tauri::async_runtime::block_on(monospace_fonts(workspace.app.handle().clone())).unwrap();
+    let (monospaced, proportional) = if cfg!(target_os = "macos") {
+        ("Menlo", "Helvetica")
+    } else {
+        ("DejaVu Sans Mono", "DejaVu Sans")
+    };
+    if cfg!(target_os = "macos") || Path::new("/usr/share/fonts/truetype/dejavu").is_dir() {
+        assert!(
+            families.iter().any(|family| family == monospaced),
+            "{families:?}"
+        );
+    }
+    assert!(
+        !families.iter().any(|family| family == proportional),
+        "{families:?}"
+    );
+    let mut sorted = families.clone();
+    sorted.sort_by_key(|family| family.to_lowercase());
+    assert_eq!(families, sorted);
+}

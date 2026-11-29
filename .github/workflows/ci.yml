@@ -99,7 +99,6 @@ jobs:
           install -d -m 700 ~/.ssh
           ssh-keygen -q -t ed25519 -N '' -f ~/.ssh/lite-test
           printf 'Host lite-test\n  HostName 127.0.0.1\n  IdentityFile ~/.ssh/lite-test\n  StrictHostKeyChecking no\n  UserKnownHostsFile /dev/null\n  LogLevel ERROR\n' >> ~/.ssh/config
-          ls -l /usr/sbin/sshd || echo "sshd is not installed"
 
       - name: Test Rust with coverage
         if: runner.os == 'Linux'

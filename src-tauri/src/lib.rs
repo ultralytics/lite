@@ -7408,8 +7408,8 @@ async fn git_status(roots: State<'_, Roots>, root_id: String) -> Result<Option<G
                     "root={}; repository=$(git -C \"$root\" rev-parse --show-toplevel 2>/dev/null) || {{ printf '%s\\0\\0\\0' {}; exit 0; }}; case \"$root\" in \"$repository\") scope=.;; \"$repository\"/*) scope=${{root#\"$repository\"/}};; *) printf '%s\\n' 'The selected folder is outside the Git repository' >&2; exit 1;; esac; branch=$(git -C \"$root\" branch --show-current) || exit; upstream=; counts=; test -n \"$branch\" && upstream=$(git -C \"$root\" rev-parse --abbrev-ref --symbolic-full-name '@{{upstream}}' 2>/dev/null) && counts=$(git -C \"$root\" rev-list --left-right --count '@{{upstream}}...HEAD' 2>/dev/null); last=$(git -C \"$root\" log -1 --format=%cI%n%s 2>/dev/null); {SSH_GIT_BASE} code=$(mktemp) || exit; trap 'rm -f -- \"$code\"' EXIT; printf '%s\\0%s\\0%s\\0%s\\0%s\\0%s\\0' {} \"$repository\" \"$branch\" \"$upstream\" \"$counts\" \"$last\"; {{ git -C \"$repository\" --literal-pathspecs status --porcelain=v1 -z --no-renames --untracked-files=all -- \"$scope\"; printf '%s' $? > \"$code\"; }} | head -z -n {} | head -c {status_limit}; result=$(cat \"$code\"); test \"$result\" = 0 || test \"$result\" = 141 || exit \"$result\"; printf '\\0%s\\0' {}; {{ git -C \"$repository\" --literal-pathspecs diff --no-ext-diff --no-textconv --no-renames --numstat -z \"$base\" -- \"$scope\"; printf '%s' $? > \"$code\"; }} | head -c {MAX_GIT_DIFF_BYTES}; result=$(cat \"$code\"); test \"$result\" = 0 || test \"$result\" = 141 || exit \"$result\"; rm -f -- \"$code\"; trap - EXIT",
                     posix_quote(&root.path),
                     posix_quote(&marker),
-                    MAX_GIT_CHANGES + 1,
                     posix_quote(&marker),
+                    MAX_GIT_CHANGES + 1,
                     posix_quote(&marker),
                 ),
             )?;
