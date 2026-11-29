@@ -355,9 +355,7 @@ function selectedLines(terminal: Terminal) {
       lines.push(line);
       continue;
     }
-    // A row filled to the edge splits a link or path mid-token rather than at a space.
-    const tail = previous.text.slice(previous.text.lastIndexOf(" ") + 1);
-    const space = previous.end >= terminal.cols - 1 && /[/\\]/.test(tail) ? "" : " ";
+    const space = continuation(previous.text, line.text, terminal.cols, previous.end) === head ? "" : " ";
     previous.text += space + head;
     previous.styles.push(...(space ? [0] : []), ...line.styles.slice(line.text.length - head.length));
     previous.end = line.end;

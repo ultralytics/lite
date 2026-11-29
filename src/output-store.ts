@@ -190,24 +190,24 @@ const CONTINUATION_GUTTER = /^\s*(?:│\s)?/;
 const LINE_START = /^[\u2500-\u257f•⏺❯›⎿]/;
 const BORDER = /[\u2500-\u257f]$/;
 
-export function continuation(previous: string, row: string, cols: number) {
+export function continuation(previous: string, row: string, cols: number, end = previous.length) {
   const text = row.replace(CONTINUATION_GUTTER, "");
   const word = text.match(/^\S+/)?.[0];
   if (!previous || !word || LINE_START.test(word) || BORDER.test(previous) || BORDER.test(row.trimEnd())) return;
-  // A wrapper cuts only a token longer than a row, and starts it on the row before; a full row can also end
-  // exactly at a word.
   const indent = row.length - text.length;
   const width = cols - indent;
   const margin = Math.min(2, Math.max(1, indent));
   const tail = previous.match(/\S+$/)?.[0] ?? "";
-  // A pane may leave a margin or wrap a path at its last fitting slash or hyphen.
-  const component = /[-/\\]$/.test(tail) ? (word.match(/^[^/\\-]+[-/\\]?/)?.[0].length ?? 0) : 0;
+  const path = /[/\\]/.test(tail);
+  // A pane can cut a path at the edge or at its last fitting slash or hyphen. A new URL starts its own token.
+  const component = path && /[-/\\]$/.test(tail) ? (word.match(/^[^/\\-]+[-/\\]?/)?.[0].length ?? 0) : 0;
   if (
-    (previous.length >= cols - margin && tail.length + word.length > width - margin) ||
-    (component && previous.length + component > cols && /[/\\]/.test(tail))
+    !/^(?:https?|file):\/\//i.test(word) &&
+    ((end >= cols - margin && (tail.length + word.length > width - margin || (path && /[/\\]|\.\w|:\d/.test(word)))) ||
+      (component && end + component > cols))
   )
     return text;
-  if (previous.length + word.length > cols - 3 && word.length < width) return ` ${text}`;
+  if (end + word.length > cols - 3 && word.length < width) return ` ${text}`;
 }
 
 // What a person reads in the terminal: soft-wrapped rows and rows an agent wrapped itself are joined back
