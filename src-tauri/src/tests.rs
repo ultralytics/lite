@@ -37,6 +37,47 @@ fn antigravity_restores_the_recorded_conversation() {
 }
 
 #[test]
+fn claude_resume_finds_moved_conversations_without_a_marker() {
+    let projects = std::env::temp_dir().join(format!("lite-claude-{}", uuid::Uuid::new_v4()));
+    let id = uuid::Uuid::new_v4().to_string();
+    let saved = uuid::Uuid::new_v4().to_string();
+    assert_eq!(claude_launch_id(&projects, &id), (id.clone(), false));
+    let project = projects.join("project");
+    fs::create_dir_all(&project).unwrap();
+    let marker = project.join(format!("{id}.jsonl"));
+    let conversation = project.join(format!("{saved}.jsonl"));
+    fs::write(
+        project.join("unrelated.jsonl"),
+        serde_json::json!({ "type": "user", "message": id }).to_string(),
+    )
+    .unwrap();
+    assert_eq!(claude_launch_id(&projects, &id), (id.clone(), false));
+    fs::write(
+        &conversation,
+        serde_json::json!({ "type": "user", "sessionId": saved, "session_id": id }).to_string(),
+    )
+    .unwrap();
+    assert_eq!(claude_launch_id(&projects, &id), (saved.clone(), true));
+
+    // Older sessions leave a marker; a real conversation at the original id still takes priority.
+    fs::write(&marker, r#"{"type":"file-history-snapshot"}"#).unwrap();
+    assert_eq!(claude_launch_id(&projects, &id), (saved, true));
+    fs::write(&marker, r#"{"type":"user","message":"hello"}"#).unwrap();
+    assert_eq!(claude_launch_id(&projects, &id), (id.clone(), true));
+
+    // An empty marker needs a fresh id, while deleted history can reuse the original one.
+    fs::remove_file(&conversation).unwrap();
+    fs::write(&marker, "").unwrap();
+    let (fresh, resume) = claude_launch_id(&projects, &id);
+    assert!(!resume);
+    assert_ne!(fresh, id);
+    assert!(uuid::Uuid::parse_str(&fresh).is_ok());
+    fs::remove_file(&marker).unwrap();
+    assert_eq!(claude_launch_id(&projects, &id), (id, false));
+    fs::remove_dir_all(projects).unwrap();
+}
+
+#[test]
 fn claude_flags_preserve_lites_session_and_workspace() {
     let accepted = [
         "--bg",

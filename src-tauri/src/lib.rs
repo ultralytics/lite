@@ -2141,39 +2141,35 @@ fn claude_transcript_has_messages(path: &Path) -> bool {
         })
 }
 
-// `/resume` leaves the launched id as a marker holding no message and stamps the turns that follow into
-// the conversation it moved to. Returns the id to launch and whether it names one to resume.
-fn claude_launch_id<R: Runtime>(
-    app: &AppHandle<R>,
-    account: Option<&str>,
-    session_id: &str,
-) -> (String, bool) {
+// Follow `/resume`'s stamped id even when the original marker is gone.
+fn claude_launch_id(projects: &Path, session_id: &str) -> (String, bool) {
     let transcript = format!("{session_id}.jsonl");
-    let Some(project) = provider_home(app, "claude", account)
-        .ok()
-        .and_then(|home| fs::read_dir(home.join("projects")).ok())
-        .and_then(|projects| {
-            projects
-                .flatten()
-                .map(|project| project.path())
-                .find(|project| project.join(&transcript).is_file())
-        })
-    else {
-        return (session_id.to_owned(), false);
-    };
-    let marker = project.join(&transcript);
-    if claude_transcript_has_messages(&marker) {
-        return (session_id.to_owned(), true);
-    }
-    fs::read_dir(&project)
+    let projects: Vec<_> = fs::read_dir(projects)
         .into_iter()
         .flatten()
         .flatten()
+        .collect();
+    let marker = projects
+        .iter()
+        .map(|project| project.path().join(&transcript))
+        .find(|path| path.is_file());
+    if marker
+        .as_ref()
+        .is_some_and(|path| claude_transcript_has_messages(path))
+    {
+        return (session_id.to_owned(), true);
+    }
+    projects
+        .into_iter()
+        .flat_map(|project| fs::read_dir(project.path()).into_iter().flatten().flatten())
         .map(|conversation| conversation.path())
-        .filter(|path| path.extension() == Some("jsonl".as_ref()) && path != &marker)
+        .filter(|path| path.extension() == Some("jsonl".as_ref()) && Some(path) != marker.as_ref())
         .find(|path| claude_transcript_quotes(path, session_id))
         .and_then(|path| Some((path.file_stem()?.to_str()?.to_owned(), true)))
-        .unwrap_or_else(|| (uuid::Uuid::new_v4().to_string(), false))
+        .unwrap_or_else(|| match marker {
+            Some(_) => (uuid::Uuid::new_v4().to_string(), false),
+            None => (session_id.to_owned(), false),
+        })
 }
 
 // Claude's limits are account-wide and `read_usage` merges them across every snapshot in one folder, so
@@ -3717,8 +3713,7 @@ async fn fork_source(
         let saved = match (agent.as_str(), remote) {
             ("claude", None) => {
                 let (id, saved) = claude_launch_id(
-                    &app,
-                    account.as_deref(),
+                    &provider_home(&app, "claude", account.as_deref())?.join("projects"),
                     known.as_deref().unwrap_or(&session_id),
                 );
                 saved.then_some(id)
@@ -5862,13 +5857,17 @@ async fn spawn_session<R: Runtime>(
     // A sign-in runs the provider's own login command and owns no session of its own.
     let signing_in = mode.as_deref() == Some("login");
     // A tab whose provider history was removed starts again instead of becoming permanently unusable.
-    let claude_launch = (resume && !signing_in && agent == "claude" && ssh.is_none()).then(|| {
-        claude_launch_id(
-            &app,
-            account.as_deref(),
-            provider_session_id.as_deref().unwrap_or(&session_id),
+    let claude_launch = if resume && !signing_in && agent == "claude" && ssh.is_none() {
+        let projects = provider_home(&app, "claude", account.as_deref())?.join("projects");
+        let id = provider_session_id.as_ref().unwrap_or(&session_id).clone();
+        Some(
+            tauri::async_runtime::spawn_blocking(move || claude_launch_id(&projects, &id))
+                .await
+                .map_err(|error| error.to_string())?,
         )
-    });
+    } else {
+        None
+    };
     let mut resume = resume
         && match agent.as_str() {
             "claude" if ssh.is_none() => claude_launch.as_ref().is_some_and(|(_, resume)| *resume),
