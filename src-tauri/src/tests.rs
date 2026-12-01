@@ -985,11 +985,37 @@ fn terminal_sessions_run_reattach_watch_agents_and_exit() {
     assert!(sessions().0.lock().unwrap().is_empty());
 }
 
+#[test]
+fn fable_usage_belongs_to_the_active_account_and_requires_positive_usage() {
+    let mut config: ClaudeConfig = serde_json::from_value(serde_json::json!({
+        "oauthAccount": {"accountUuid": "a"},
+        "cachedUsageUtilization": {"accountUuid": "a", "utilization": {"limits": [
+            {"kind": "weekly_all", "percent": 64},
+            {"kind": "weekly_scoped", "scope": {"model": {"display_name": "Fable"}},
+             "percent": 39, "resets_at": "2026-12-01T00:00:00Z"}
+        ]}}
+    }))
+    .unwrap();
+    let window = fable_usage(&config).unwrap();
+    assert_eq!(
+        (window.used_percent, window.resets_at),
+        (39.0, Some(1796083200))
+    );
+    config.oauth_account["accountUuid"] = "b".into();
+    assert!(fable_usage(&config).is_none());
+    config.oauth_account["accountUuid"] = "a".into();
+    config.cached_usage_utilization["utilization"]["limits"][1]["percent"] = 0.into();
+    assert!(fable_usage(&config).is_none());
+}
+
 // Claude reports through files Lite names for the session, which `read_usage` merges across sessions.
 #[cfg(not(windows))]
 #[test]
 fn usage_reports_reach_the_page_and_are_deleted_with_the_session() {
     let workspace = Workspace::new("usage");
+    // Use an isolated account so the developer's current plan limits cannot enter this report.
+    let account = uuid::Uuid::new_v4().simple().to_string();
+    let directory = usage_directory(workspace.app.handle(), Some(&account)).unwrap();
     let provider_sessions = || workspace.app.state::<ProviderSessions>();
     let usage = |agent: &str, id: &str| {
         let report = read_usage(
@@ -997,7 +1023,7 @@ fn usage_reports_reach_the_page_and_are_deleted_with_the_session() {
             provider_sessions(),
             agent.into(),
             None,
-            None,
+            Some(account.clone()),
             id.into(),
             None,
         );
@@ -1010,7 +1036,7 @@ fn usage_reports_reach_the_page_and_are_deleted_with_the_session() {
     assert!(usage("claude", &id).unwrap().is_none());
 
     // The settings point Claude's status line and hooks back at Lite, at this session's own files
-    let settings = claude_settings(workspace.app.handle(), None, &id, "run").unwrap();
+    let settings = claude_settings(workspace.app.handle(), Some(&account), &id, "run").unwrap();
     let settings: serde_json::Value = serde_json::from_slice(&fs::read(settings).unwrap()).unwrap();
     let status = settings["statusLine"]["command"].as_str().unwrap();
     assert!(status.contains("--claude-statusline") && status.contains(&format!("usage-{id}.json")));
@@ -1032,7 +1058,7 @@ fn usage_reports_reach_the_page_and_are_deleted_with_the_session() {
             "context_window": { "total_input_tokens": 1200, "total_output_tokens": 300, "used_percentage": 42.0 },
             "rate_limits": { "five_hour": { "used_percentage": 10.0, "resets_at": 1 } }
         }),
-        workspace.data().join(format!("usage-{id}.json")),
+        directory.join(format!("usage-{id}.json")),
     );
     assert_eq!(own.context_tokens, Some(1500));
     snapshot(
@@ -1043,7 +1069,7 @@ fn usage_reports_reach_the_page_and_are_deleted_with_the_session() {
                 "seven_day": { "used_percentage": 30.0, "resets_at": now + 3600 }
             }
         }),
-        workspace.data().join(format!("usage-{other}.json")),
+        directory.join(format!("usage-{other}.json")),
     );
     let report = serde_json::to_value(usage("claude", &id).unwrap().unwrap()).unwrap();
     assert_eq!(
@@ -1143,7 +1169,14 @@ fn usage_reports_reach_the_page_and_are_deleted_with_the_session() {
         HashMap::from([(id.clone(), "thread-1".to_owned())])
     );
 
-    delete_session_data(workspace.handle(), provider_sessions(), id.clone(), None).unwrap();
+    delete_session_data(
+        workspace.handle(),
+        provider_sessions(),
+        id.clone(),
+        Some(account),
+    )
+    .unwrap();
+    assert!(!directory.join(format!("usage-{id}.json")).exists());
     let left: Vec<_> = fs::read_dir(workspace.data())
         .unwrap()
         .flatten()

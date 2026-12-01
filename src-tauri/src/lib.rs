@@ -2100,17 +2100,56 @@ fn codex_profile_source(shared: &Path) -> Result<Option<PathBuf>, String> {
     }
 }
 
-// The default account's `.claude.json`, which holds its user MCP servers beside its identity. It cannot
-// be linked, so a named account's session is pointed at it and Claude reads only those servers. Claude
-// refuses the file when it has none, which is until the first user server is added.
-fn claude_global_config<R: Runtime>(app: &AppHandle<R>) -> Option<PathBuf> {
-    let path = match std::env::var_os("CLAUDE_CONFIG_DIR").filter(|home| !home.is_empty()) {
-        Some(home) => PathBuf::from(home),
-        None => app.path().home_dir().ok()?,
+// Claude's global config holds MCP servers and cached plan usage alongside unrelated project history.
+#[derive(Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct ClaudeConfig {
+    mcp_servers: serde_json::Value,
+    oauth_account: serde_json::Value,
+    cached_usage_utilization: serde_json::Value,
+}
+
+fn claude_global_config<R: Runtime>(
+    app: &AppHandle<R>,
+    account: Option<&str>,
+) -> Option<(PathBuf, ClaudeConfig)> {
+    let directory = if account.is_some() {
+        provider_home(app, "claude", account).ok()?
+    } else {
+        std::env::var_os("CLAUDE_CONFIG_DIR")
+            .filter(|home| !home.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| app.path().home_dir().ok())?
+    };
+    let path = directory.join(".claude.json");
+    let config = serde_json::from_reader(BufReader::new(fs::File::open(&path).ok()?)).ok()?;
+    Some((path, config))
+}
+
+// Claude's status line omits model-specific limits. Its account cache carries the weekly Fable meter.
+fn fable_usage(config: &ClaudeConfig) -> Option<UsageWindow> {
+    let cache = &config.cached_usage_utilization;
+    if cache["accountUuid"].as_str()? != config.oauth_account["accountUuid"].as_str()? {
+        return None;
     }
-    .join(".claude.json");
-    let config: serde_json::Value = serde_json::from_slice(&fs::read(&path).ok()?).ok()?;
-    config["mcpServers"].is_object().then_some(path)
+    let limit = cache
+        .pointer("/utilization/limits")?
+        .as_array()?
+        .iter()
+        .find(|limit| {
+            limit["kind"] == "weekly_scoped" && limit["scope"]["model"]["display_name"] == "Fable"
+        })?;
+    let used_percent = limit["percent"].as_f64().filter(|percent| *percent > 0.0)?;
+    let resets_at = limit["resets_at"]
+        .as_str()
+        .and_then(|reset| chrono::DateTime::parse_from_rfc3339(reset).ok())
+        .and_then(|reset| reset.timestamp().try_into().ok());
+    Some(UsageWindow {
+        label: "Fable · Week".into(),
+        used_percent,
+        resets_at,
+        window_minutes: Some(10080),
+    })
 }
 
 fn claude_transcript_lines(path: &Path) -> impl Iterator<Item = String> {
@@ -4853,7 +4892,8 @@ fn agent_command<R: Runtime>(
         command.env(variable, home);
         // Lite's `--settings` always follows, ending this option's list of files.
         if agent == "claude"
-            && let Some(config) = claude_global_config(app)
+            && let Some((config, contents)) = claude_global_config(app, None)
+            && contents.mcp_servers.is_object()
         {
             command.args(["--mcp-config", &path_text(&config)]);
         }
@@ -8410,6 +8450,11 @@ async fn read_usage<R: Runtime>(
                         usage.windows = windows;
                     }
                 }
+                if agent == "claude"
+                    && let Some((_, config)) = claude_global_config(&app, account.as_deref())
+                {
+                    usage.windows.extend(fable_usage(&config));
+                }
                 let now = SystemTime::now()
                     .duration_since(SystemTime::UNIX_EPOCH)
                     .map_or(0, |duration| duration.as_secs());
@@ -8650,13 +8695,24 @@ async fn install_update(app: AppHandle) -> Result<(), String> {
 
 #[tauri::command]
 fn startup_ready(app: AppHandle) {
-    // Showing owns focus as well: a relaunch inherits no activation from the process an update replaced.
     if let Some(window) = app.get_webview_window("main") {
         let _ = window.show();
         let _ = window.set_focus();
     }
     if let Some(window) = app.get_webview_window("splash") {
         let _ = window.close();
+        // Tauri restarts bundles with `open -g`. Launch Services can activate that background
+        // launch once the workspace is ready, including when an older Lite installed this build.
+        #[cfg(target_os = "macos")]
+        {
+            use objc2_app_kit::{NSRunningApplication, NSWorkspace};
+            let running = NSRunningApplication::currentApplication();
+            if !running.isActive()
+                && let Some(url) = running.bundleURL()
+            {
+                NSWorkspace::sharedWorkspace().openURL(&url);
+            }
+        }
     }
 }
 
