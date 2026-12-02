@@ -2483,6 +2483,8 @@ function App() {
             : item,
         ),
       );
+      // Claude Code takes its opening prompt as an argument; every other harness has it typed in.
+      if (initialPrompt && session.agent !== "claude") runOnStart(session.id, initialPrompt);
       return true;
     } catch (reason) {
       if (runs.current.get(session.id)?.id === runId) runs.current.delete(session.id);
@@ -2500,11 +2502,8 @@ function App() {
       // when another mount effect or click reaches the same in-flight process.
       const shouldContinue = session.agent !== "shell" && interrupted.current.delete(session.id);
       const prompt = "Lite restarted while you were working. Continue the previous task.";
-      const launched = await launch(session, true, shouldContinue && session.agent === "claude" ? prompt : undefined);
-      if (shouldContinue) {
-        if (!launched) interrupted.current.add(session.id);
-        else if (session.agent !== "claude") runOnStart(session.id, prompt);
-      }
+      const launched = await launch(session, true, shouldContinue ? prompt : undefined);
+      if (shouldContinue && !launched) interrupted.current.add(session.id);
       return launched;
     },
     [launch],
@@ -2643,14 +2642,14 @@ function App() {
     }
   }
 
-  function createSession(session: Session, fork?: string) {
+  function createSession(session: Session, fork?: string, prompt?: string) {
     session = { ...session, createdAt: session.createdAt ?? Date.now() };
     resumed.current = session.id;
     setRecentFolders((folders) => rememberFolder(folders, session));
     recentSessions.current = [session.id, ...recentSessions.current];
     setSessions((current) => [session, ...current]);
     setSelectedId(session.id);
-    void launch(session, false, undefined, fork);
+    void launch(session, false, prompt, fork);
   }
 
   // A fork continues a copy of the conversation in the same folder under its own folder grant, so

@@ -9,6 +9,7 @@ import {
   Download,
   FolderOpen,
   GitBranch,
+  History,
   Lock,
   Plus,
   RefreshCw,
@@ -239,7 +240,8 @@ export function NewSessionDialog({
   recentFolders: string[];
   onRemoveRecent: (path: string) => void;
   onOpenChange: (open: boolean) => void;
-  onCreate: (session: Session) => void;
+  // The prompt, when there is one, is what the session opens with.
+  onCreate: (session: Session, fork?: string, prompt?: string) => void;
   onGitHubSignIn: () => void;
   // Settings, opened where API keys are kept.
   onApiKeys: () => void;
@@ -632,8 +634,10 @@ export function NewSessionDialog({
     onOpenChange(open);
   }
 
-  async function create(choice: Choice) {
+  async function create(choice: Choice, resume = false) {
     setError("");
+    // A conversation is resumed where it was saved, so resuming never makes a worktree.
+    const making = worktreeOn && !resume;
     const sessionFlags = (flagsOn && flags.trim()) || undefined;
     // Checked once the dialog is busy but before anything is cloned or created, so a refused flag fails its
     // own step and is fixed after Back rather than left in a session that cannot start.
@@ -660,7 +664,7 @@ export function NewSessionDialog({
             ...(repository.local
               ? []
               : [[`Cloning ${fullName(repository)}`, `Cloned ${fullName(repository)}`] as [string, string]]),
-            ...(worktreeOn ? [["Creating worktree", "Created worktree"] as [string, string]] : []),
+            ...(making ? [["Creating worktree", "Created worktree"] as [string, string]] : []),
             [`Starting ${agentLabel(choice.agent)}`, `Started ${agentLabel(choice.agent)}`],
           ],
           done: 0,
@@ -673,7 +677,7 @@ export function NewSessionDialog({
         });
         if (!repository.local) advance();
         place = main;
-        if (worktreeOn) {
+        if (making) {
           try {
             place = await invoke<DirectoryGrant>("create_worktree", {
               rootId: main.id,
@@ -695,13 +699,12 @@ export function NewSessionDialog({
         if (directory) void invoke("revoke_directory", { rootId: directory.id });
         setSelectedName(fullName(repository));
       } else {
-        const making = !remote && Boolean(repo) && worktreeOn;
         setLaunching({
           choice,
           place: placeLabel,
           steps: [
             ...checking,
-            ...(making ? [["Creating worktree", "Created worktree"] as [string, string]] : []),
+            ...(making && !remote && repo ? [["Creating worktree", "Created worktree"] as [string, string]] : []),
             [`Starting ${agentLabel(choice.agent)}`, `Started ${agentLabel(choice.agent)}`],
           ],
           done: 0,
@@ -714,7 +717,7 @@ export function NewSessionDialog({
           root = (await invoke<DirectoryProbe>("directory_probe", { path: place.path })).repository?.root ?? null;
         // The switch must still describe this folder: root === repo fails when the folder changed
         // after the probe that enabled the option, and a worktree is never made on a stale answer.
-        if (root && root === repo && worktreeOn) {
+        if (root && root === repo && making) {
           place = await invoke<DirectoryGrant>("create_worktree", {
             rootId: place.id,
             branch: branch.trim(),
@@ -727,7 +730,7 @@ export function NewSessionDialog({
       }
       const name = title.trim();
       const panel = pickers.find((picker) => picker.id === choice.id);
-      onCreate({
+      const session: Session = {
         id: crypto.randomUUID(),
         agent: choice.agent,
         provider: choice.provider,
@@ -743,7 +746,9 @@ export function NewSessionDialog({
         renamed: Boolean(name),
         worktree,
         repo: root || undefined,
-      });
+      };
+      // Each of these CLIs lists its own saved conversations, and Lite follows the one picked.
+      onCreate(session, undefined, resume ? "/resume" : undefined);
       localStorage.setItem(CHOICE_KEY, choice.id);
       setChoiceId(choice.id);
       setDirectory(undefined);
@@ -824,13 +829,13 @@ export function NewSessionDialog({
     else setError(status.detail);
   }
 
-  function launch(agent: Agent) {
+  function launch(agent: Agent, resume = false) {
     const choice = harnessChoice(agent);
     const status = availability[choice.id];
     // Locally an agent starts only once its check answered that it can; SSH checks on the host.
     if (busy || !placeReady || remoteUnsupported(remote, choice) || (!remote && !status)) return;
     if (!remote && status && !status.available) setUp(choice);
-    else void create(choice);
+    else void create(choice, resume);
   }
 
   // What an agent that is not ready needs, wherever the session would run: its install, its API key, or
@@ -1015,6 +1020,19 @@ export function NewSessionDialog({
             <RefreshCw className={installing === choice.id ? "animate-spin" : undefined} />
             {installing === choice.id ? "Updating…" : "Update"}
           </Button>
+        ) : null}
+        {agent === "claude" || agent === "codex" || agent === "gemini" ? (
+          <ActionIconButton
+            type="button"
+            variant="outline"
+            size="icon-sm"
+            tooltip="Resume a conversation"
+            aria-label={`Resume with ${agentLabel(agent)}${placeLabel ? ` in ${placeLabel}` : ""}`}
+            disabled={disabled}
+            onClick={() => launch(agent, true)}
+          >
+            <History aria-hidden="true" />
+          </ActionIconButton>
         ) : null}
         {agent === "codex" || agent === "claude" ? (
           <DropdownMenu>
