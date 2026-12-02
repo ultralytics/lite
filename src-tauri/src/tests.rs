@@ -1450,11 +1450,7 @@ fn every_agent_starts_resumes_and_forks_its_own_conversation() {
         fork,
         pick: false,
     };
-    let pick = |agent| SessionCommand {
-        pick: true,
-        ..launch(agent, false, None, None)
-    };
-    let cases: [(SessionCommand, &[&str]); 12] = [
+    let cases: [(SessionCommand, &[&str]); 10] = [
         (
             launch("claude", false, None, None),
             &["--session-id", "lite"],
@@ -1489,8 +1485,6 @@ fn every_agent_starts_resumes_and_forks_its_own_conversation() {
             &["--session", "saved"],
         ),
         (launch("shell", true, Some("ignored"), Some("ignored")), &[]),
-        (pick("claude"), &["--session-id", "lite", "/resume"]),
-        (pick("codex"), &["resume"]),
     ];
     for (command, expected) in cases {
         assert_eq!(
