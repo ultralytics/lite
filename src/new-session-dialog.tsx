@@ -240,8 +240,8 @@ export function NewSessionDialog({
   recentFolders: string[];
   onRemoveRecent: (path: string) => void;
   onOpenChange: (open: boolean) => void;
-  // The prompt, when there is one, is what the session opens with.
-  onCreate: (session: Session, fork?: string, prompt?: string) => void;
+  // A picked session opens on its CLI's own list of saved conversations.
+  onCreate: (session: Session, pick: boolean) => void;
   onGitHubSignIn: () => void;
   // Settings, opened where API keys are kept.
   onApiKeys: () => void;
@@ -747,8 +747,7 @@ export function NewSessionDialog({
         worktree,
         repo: root || undefined,
       };
-      // Each of these CLIs lists its own saved conversations, and Lite follows the one picked.
-      onCreate(session, undefined, resume ? "/resume" : undefined);
+      onCreate(session, resume);
       localStorage.setItem(CHOICE_KEY, choice.id);
       setChoiceId(choice.id);
       setDirectory(undefined);
@@ -1021,14 +1020,15 @@ export function NewSessionDialog({
             {installing === choice.id ? "Updating…" : "Update"}
           </Button>
         ) : null}
-        {agent === "claude" || agent === "codex" || agent === "gemini" ? (
+        {/* Lite follows the conversation picked in these two, which a remote Claude Code does not report. */}
+        {agent === "codex" || (agent === "claude" && !remote) ? (
           <ActionIconButton
             type="button"
             variant="outline"
             size="icon-sm"
-            tooltip="Resume a conversation"
+            tooltip="Resume a conversation saved in this folder"
             aria-label={`Resume with ${agentLabel(agent)}${placeLabel ? ` in ${placeLabel}` : ""}`}
-            disabled={disabled}
+            disabled={disabled || (!remote && !state?.available)}
             onClick={() => launch(agent, true)}
           >
             <History aria-hidden="true" />

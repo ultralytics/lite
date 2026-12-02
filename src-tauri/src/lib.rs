@@ -4416,6 +4416,7 @@ fn session_arguments(launch: &SessionCommand<'_>) -> Result<Vec<String>, String>
         session_id,
         provider_session_id,
         fork,
+        pick,
         ..
     } = *launch;
     // A fork copies a saved conversation and then starts as a new one would.
@@ -4425,10 +4426,14 @@ fn session_arguments(launch: &SessionCommand<'_>) -> Result<Vec<String>, String>
         _ => Vec::new(),
     };
     match agent {
-        "claude" => Ok(vec![
+        // `/resume` as the opening prompt lists the saved conversations, after any trust prompt.
+        "claude" => Ok([
             if resume { "--resume" } else { "--session-id" }.into(),
             provider_session_id.unwrap_or(session_id).into(),
-        ]),
+        ]
+        .into_iter()
+        .chain(pick.then(|| "/resume".into()))
+        .collect()),
         "qwen" => Ok(vec![
             if resume { "--resume" } else { "--session-id" }.into(),
             session_id.into(),
@@ -4436,9 +4441,12 @@ fn session_arguments(launch: &SessionCommand<'_>) -> Result<Vec<String>, String>
         "gemini" => Ok(provider_session_id
             .map(|id| vec!["--conversation".into(), id.into()])
             .unwrap_or_default()),
-        "codex" => Ok(provider_session_id
-            .map(|id| vec!["resume".into(), id.into()])
-            .unwrap_or_default()),
+        // `resume` without an id lists the saved conversations.
+        "codex" => Ok(match provider_session_id {
+            Some(id) => vec!["resume".into(), id.into()],
+            None if pick => vec!["resume".into()],
+            None => Vec::new(),
+        }),
         "kimi" => Ok(provider_session_id
             .map(|id| vec!["--session".into(), id.into()])
             .unwrap_or_default()),
@@ -4735,6 +4743,8 @@ struct SessionCommand<'a> {
     session_id: &'a str,
     provider_session_id: Option<&'a str>,
     fork: Option<&'a str>,
+    // The new session opens on the CLI's own list of saved conversations.
+    pick: bool,
 }
 
 fn antigravity_settings(title: &str, api_key: bool) -> String {
@@ -5814,6 +5824,7 @@ struct SessionLaunch {
     resume: bool,
     // The conversation `fork_source` found for this new session to copy.
     fork: Option<String>,
+    pick: bool,
     cols: u16,
     rows: u16,
 }
@@ -5845,6 +5856,7 @@ async fn spawn_session<R: Runtime>(
         theme,
         resume,
         fork,
+        pick,
         cols,
         rows,
     } = launch;
@@ -6073,6 +6085,7 @@ async fn spawn_session<R: Runtime>(
         session_id: &session_id,
         provider_session_id: provider_session_id.as_deref(),
         fork: fork.as_deref(),
+        pick,
     };
     let mut command = if let Some(root) = ssh.as_ref() {
         ssh_session_command(root, &launch, initial_prompt.as_deref())?

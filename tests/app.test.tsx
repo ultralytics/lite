@@ -471,16 +471,14 @@ describe("app", () => {
     worktreeId = launch.sessionId;
     await waitFor(() => !dialog(), "the dialog to close");
 
-    // Resuming runs in the clone itself, the worktree switch still on, and opens the CLI's own picker
+    // Resuming opens the CLI's own picker in the clone itself, the worktree switch still on
     from = calls.length;
     await click(button("New session"));
     await click(await waitFor(() => repoRow("ultralytics/lite"), "the repositories"));
     await click(await enabled("Resume with Codex"));
-    const resumed = (await recorded("spawn_session", from)) as Spawn;
-    expect(resumed.launch).toMatchObject({ agent: "codex", cwd: "/home/lite/repos/lite" });
+    const resumed = ((await recorded("spawn_session", from)) as Spawn).launch;
+    expect(resumed).toMatchObject({ agent: "codex", cwd: "/home/lite/repos/lite", pick: true });
     await waitFor(() => !dialog(), "the dialog to close");
-    await print("ready", undefined, resumed);
-    await waitFor(() => written(from).includes("/resume\r"), "the typed /resume");
 
     ipc.prepare_repository = () => {
       throw new Error("clone failed: network unreachable");
