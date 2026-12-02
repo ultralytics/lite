@@ -1027,7 +1027,7 @@ export function NewSessionDialog({
             variant="outline"
             size="icon-sm"
             tooltip="Resume a conversation saved in this folder"
-            aria-label={`Resume with ${agentLabel(agent)}${placeLabel ? ` in ${placeLabel}` : ""}`}
+            aria-label={`Resume with ${sessionLabel({ agent, account })}${placeLabel ? ` in ${placeLabel}` : ""}`}
             disabled={disabled || (!remote && !state?.available)}
             onClick={() => launch(agent, true)}
           >

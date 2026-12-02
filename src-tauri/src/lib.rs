@@ -2180,7 +2180,8 @@ fn claude_launch_id<R: Runtime>(
         .ok()
         .and_then(|directory| fs::read(directory.join(format!("usage-{session_id}.json"))).ok())
         .and_then(|usage| serde_json::from_slice::<UsageSnapshot>(&usage).ok())
-        .and_then(|usage| usage.conversation);
+        .and_then(|usage| usage.conversation)
+        .filter(|id| uuid::Uuid::parse_str(id).is_ok());
     let projects: Vec<PathBuf> = provider_home(app, "claude", account)
         .ok()
         .and_then(|home| fs::read_dir(home.join("projects")).ok())
@@ -2426,7 +2427,6 @@ fn write_usage_snapshot(input: &serde_json::Value, path: &str) -> Result<UsageSn
         conversation: input
             .get("session_id")
             .and_then(serde_json::Value::as_str)
-            .filter(|id| uuid::Uuid::parse_str(id).is_ok())
             .map(str::to_owned),
         ..UsageSnapshot::default()
     };
@@ -5956,8 +5956,11 @@ async fn spawn_session<R: Runtime>(
         }
     }
     // The tab keeps the id it was given so the next launch reopens the same conversation, and a
-    // conversation another tab already owns is left to it rather than written by both.
-    if let Some((claude_id, _)) = claude_launch.filter(|(id, _)| id != &session_id) {
+    // conversation another tab already owns is left to it rather than written by both. Its own id
+    // needs recording only in place of another it held.
+    if let Some((claude_id, _)) =
+        claude_launch.filter(|(id, _)| id != &session_id || provider_session_id.is_some())
+    {
         let claimed = update_provider_session(
             &app,
             &provider_sessions,
