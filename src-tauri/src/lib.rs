@@ -2169,19 +2169,21 @@ fn claude_transcript_has_messages(path: &Path) -> bool {
 }
 
 // The id to launch and whether it names a conversation to resume. The status line records the one the
-// tab last showed, which a `/resume` changes; a tab that has reported none keeps the id it was given.
+// tab last showed, which a `/resume` changes; a tab that has reported none, or one that is not `free`
+// for it to take, keeps the id it was given.
 fn claude_launch_id<R: Runtime>(
     app: &AppHandle<R>,
     account: Option<&str>,
     session_id: &str,
     known: Option<&str>,
+    free: impl Fn(&str) -> bool,
 ) -> (String, bool) {
     let reported = usage_directory(app, account)
         .ok()
         .and_then(|directory| fs::read(directory.join(format!("usage-{session_id}.json"))).ok())
         .and_then(|usage| serde_json::from_slice::<UsageSnapshot>(&usage).ok())
         .and_then(|usage| usage.conversation)
-        .filter(|id| uuid::Uuid::parse_str(id).is_ok());
+        .filter(|id| uuid::Uuid::parse_str(id).is_ok() && free(id));
     let projects: Vec<PathBuf> = provider_home(app, "claude", account)
         .ok()
         .and_then(|home| fs::read_dir(home.join("projects")).ok())
@@ -3753,8 +3755,9 @@ async fn fork_source(
             .cloned();
         let saved = match (agent.as_str(), remote) {
             ("claude", None) => {
+                let known = known.as_deref();
                 let (id, saved) =
-                    claude_launch_id(&app, account.as_deref(), &session_id, known.as_deref());
+                    claude_launch_id(&app, account.as_deref(), &session_id, known, |_| true);
                 saved.then_some(id)
             }
             ("claude" | "codex", Some(root)) => {
@@ -5910,11 +5913,18 @@ async fn spawn_session<R: Runtime>(
     let signing_in = mode.as_deref() == Some("login");
     // A tab whose provider history was removed starts again instead of becoming permanently unusable.
     let claude_launch = (resume && !signing_in && agent == "claude" && ssh.is_none()).then(|| {
+        let held = provider_sessions.0.lock();
         claude_launch_id(
             &app,
             account.as_deref(),
             &session_id,
             provider_session_id.as_deref(),
+            |id| {
+                !held
+                    .iter()
+                    .flat_map(|held| held.iter())
+                    .any(|(tab, claimed)| tab != &session_id && claimed == id)
+            },
         )
     });
     let mut resume = resume
