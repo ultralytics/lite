@@ -2424,7 +2424,8 @@ function App() {
     setRemoteSsh(enabled);
   }, []);
 
-  const launch = useCallback(async (session: Session, resume: boolean, initialPrompt?: string, fork?: string) => {
+  // What a launch opens on: the tab's own conversation, a new one, or one picked from the CLI's own list.
+  const launch = useCallback(async (session: Session, resume: boolean | "pick", prompt?: string, fork?: string) => {
     if (runs.current.has(session.id)) return true;
     recoveryFailures.current.delete(session.id);
     const runId = crypto.randomUUID();
@@ -2463,10 +2464,11 @@ function App() {
           reasoningEffort: session.reasoningEffort,
           flags: session.flags,
           mode: session.mode,
-          initialPrompt: initialPrompt ?? null,
+          initialPrompt: prompt ?? null,
           theme: themeRef.current,
-          resume,
+          resume: resume === true,
           fork,
+          pick: resume === "pick",
           cols,
           rows,
         },
@@ -2643,14 +2645,14 @@ function App() {
     }
   }
 
-  function createSession(session: Session, fork?: string) {
+  function createSession(session: Session, fork?: string, pick?: boolean) {
     session = { ...session, createdAt: session.createdAt ?? Date.now() };
     resumed.current = session.id;
     setRecentFolders((folders) => rememberFolder(folders, session));
     recentSessions.current = [session.id, ...recentSessions.current];
     setSessions((current) => [session, ...current]);
     setSelectedId(session.id);
-    void launch(session, false, undefined, fork);
+    void launch(session, pick ? "pick" : false, undefined, fork);
   }
 
   // A fork continues a copy of the conversation in the same folder under its own folder grant, so
@@ -4098,7 +4100,7 @@ function App() {
                 setNewSessionPath(undefined);
               }
             }}
-            onCreate={createSession}
+            onCreate={(session, pick) => createSession(session, undefined, pick)}
             onGitHubSignIn={() => void signIn({ agent: "shell" })}
             onApiKeys={() => {
               setSettingsTab("accounts");

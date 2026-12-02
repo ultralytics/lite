@@ -986,6 +986,8 @@ pub struct UsageSnapshot {
     #[serde(default)]
     banked_reset_expiries: Vec<Option<u64>>,
     windows: Vec<UsageWindow>,
+    // The Claude conversation the snapshot came from, kept for `claude_launch_id`.
+    conversation: Option<String>,
 }
 
 fn path_text(path: &Path) -> String {
@@ -2152,25 +2154,11 @@ fn fable_usage(config: &ClaudeConfig) -> Option<UsageWindow> {
     })
 }
 
-fn claude_transcript_lines(path: &Path) -> impl Iterator<Item = String> {
+fn claude_transcript_has_messages(path: &Path) -> bool {
     fs::File::open(path)
         .map(|file| BufReader::new(file).lines().map_while(Result::ok))
         .into_iter()
         .flatten()
-}
-
-// Only the stamped field is a link, since ordinary output quotes ids too, a directory listing among it.
-fn claude_transcript_quotes(path: &Path, session_id: &str) -> bool {
-    claude_transcript_lines(path)
-        .filter(|line| line.contains(session_id))
-        .filter_map(|line| serde_json::from_str::<serde_json::Value>(&line).ok())
-        .any(|record| {
-            record.get("session_id").and_then(serde_json::Value::as_str) == Some(session_id)
-        })
-}
-
-fn claude_transcript_has_messages(path: &Path) -> bool {
-    claude_transcript_lines(path)
         .filter_map(|line| serde_json::from_str::<serde_json::Value>(&line).ok())
         .any(|record| {
             matches!(
@@ -2180,39 +2168,47 @@ fn claude_transcript_has_messages(path: &Path) -> bool {
         })
 }
 
-// `/resume` leaves the launched id as a marker holding no message and stamps the turns that follow into
-// the conversation it moved to. Returns the id to launch and whether it names one to resume.
+// The id to launch and whether it names a conversation to resume. The status line records the one the
+// tab last showed, which a `/resume` changes; a tab that has reported none, or one that is not `free`
+// for it to take, keeps the id it was given.
 fn claude_launch_id<R: Runtime>(
     app: &AppHandle<R>,
     account: Option<&str>,
     session_id: &str,
+    known: Option<&str>,
+    free: impl Fn(&str) -> bool,
 ) -> (String, bool) {
-    let transcript = format!("{session_id}.jsonl");
-    let Some(project) = provider_home(app, "claude", account)
+    let reported = usage_directory(app, account)
+        .ok()
+        .and_then(|directory| fs::read(directory.join(format!("usage-{session_id}.json"))).ok())
+        .and_then(|usage| serde_json::from_slice::<UsageSnapshot>(&usage).ok())
+        .and_then(|usage| usage.conversation)
+        .filter(|id| uuid::Uuid::parse_str(id).is_ok() && free(id));
+    let projects: Vec<PathBuf> = provider_home(app, "claude", account)
         .ok()
         .and_then(|home| fs::read_dir(home.join("projects")).ok())
-        .and_then(|projects| {
-            projects
-                .flatten()
-                .map(|project| project.path())
-                .find(|project| project.join(&transcript).is_file())
-        })
-    else {
-        return (session_id.to_owned(), false);
-    };
-    let marker = project.join(&transcript);
-    if claude_transcript_has_messages(&marker) {
-        return (session_id.to_owned(), true);
-    }
-    fs::read_dir(&project)
         .into_iter()
         .flatten()
         .flatten()
-        .map(|conversation| conversation.path())
-        .filter(|path| path.extension() == Some("jsonl".as_ref()) && path != &marker)
-        .find(|path| claude_transcript_quotes(path, session_id))
-        .and_then(|path| Some((path.file_stem()?.to_str()?.to_owned(), true)))
-        .unwrap_or_else(|| (uuid::Uuid::new_v4().to_string(), false))
+        .map(|project| project.path())
+        .collect();
+    let transcript = |id: &str| {
+        projects
+            .iter()
+            .map(|project| project.join(format!("{id}.jsonl")))
+            .find(|path| path.is_file())
+    };
+    let known = known.unwrap_or(session_id);
+    for id in reported.iter().map(String::as_str).chain([known]) {
+        if transcript(id).is_some_and(|path| claude_transcript_has_messages(&path)) {
+            return (id.to_owned(), true);
+        }
+    }
+    // An id whose transcript holds no message is taken, so a new conversation needs another.
+    match transcript(known) {
+        Some(_) => (uuid::Uuid::new_v4().to_string(), false),
+        None => (known.to_owned(), false),
+    }
 }
 
 // Claude's limits are account-wide and `read_usage` merges them across every snapshot in one folder, so
@@ -2430,6 +2426,10 @@ fn write_usage_snapshot(input: &serde_json::Value, path: &str) -> Result<UsageSn
             .pointer("/cost/total_cost_usd")
             .and_then(serde_json::Value::as_f64),
         windows,
+        conversation: input
+            .get("session_id")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned),
         ..UsageSnapshot::default()
     };
     let usage = serde_json::to_vec(&snapshot).map_err(|error| error.to_string())?;
@@ -3755,11 +3755,9 @@ async fn fork_source(
             .cloned();
         let saved = match (agent.as_str(), remote) {
             ("claude", None) => {
-                let (id, saved) = claude_launch_id(
-                    &app,
-                    account.as_deref(),
-                    known.as_deref().unwrap_or(&session_id),
-                );
+                let known = known.as_deref();
+                let (id, saved) =
+                    claude_launch_id(&app, account.as_deref(), &session_id, known, |_| true);
                 saved.then_some(id)
             }
             ("claude" | "codex", Some(root)) => {
@@ -4416,6 +4414,7 @@ fn session_arguments(launch: &SessionCommand<'_>) -> Result<Vec<String>, String>
         session_id,
         provider_session_id,
         fork,
+        pick,
         ..
     } = *launch;
     // A fork copies a saved conversation and then starts as a new one would.
@@ -4425,10 +4424,14 @@ fn session_arguments(launch: &SessionCommand<'_>) -> Result<Vec<String>, String>
         _ => Vec::new(),
     };
     match agent {
-        "claude" => Ok(vec![
+        // `/resume` as the opening prompt lists the saved conversations, after any trust prompt.
+        "claude" => Ok([
             if resume { "--resume" } else { "--session-id" }.into(),
             provider_session_id.unwrap_or(session_id).into(),
-        ]),
+        ]
+        .into_iter()
+        .chain(pick.then(|| "/resume".into()))
+        .collect()),
         "qwen" => Ok(vec![
             if resume { "--resume" } else { "--session-id" }.into(),
             session_id.into(),
@@ -4436,9 +4439,12 @@ fn session_arguments(launch: &SessionCommand<'_>) -> Result<Vec<String>, String>
         "gemini" => Ok(provider_session_id
             .map(|id| vec!["--conversation".into(), id.into()])
             .unwrap_or_default()),
-        "codex" => Ok(provider_session_id
-            .map(|id| vec!["resume".into(), id.into()])
-            .unwrap_or_default()),
+        // `resume` without an id lists the saved conversations.
+        "codex" => Ok(match provider_session_id {
+            Some(id) => vec!["resume".into(), id.into()],
+            None if pick => vec!["resume".into()],
+            None => Vec::new(),
+        }),
         "kimi" => Ok(provider_session_id
             .map(|id| vec!["--session".into(), id.into()])
             .unwrap_or_default()),
@@ -4735,6 +4741,8 @@ struct SessionCommand<'a> {
     session_id: &'a str,
     provider_session_id: Option<&'a str>,
     fork: Option<&'a str>,
+    // The new session opens on the CLI's own list of saved conversations.
+    pick: bool,
 }
 
 fn antigravity_settings(title: &str, api_key: bool) -> String {
@@ -5814,6 +5822,7 @@ struct SessionLaunch {
     resume: bool,
     // The conversation `fork_source` found for this new session to copy.
     fork: Option<String>,
+    pick: bool,
     cols: u16,
     rows: u16,
 }
@@ -5845,6 +5854,7 @@ async fn spawn_session<R: Runtime>(
         theme,
         resume,
         fork,
+        pick,
         cols,
         rows,
     } = launch;
@@ -5903,10 +5913,18 @@ async fn spawn_session<R: Runtime>(
     let signing_in = mode.as_deref() == Some("login");
     // A tab whose provider history was removed starts again instead of becoming permanently unusable.
     let claude_launch = (resume && !signing_in && agent == "claude" && ssh.is_none()).then(|| {
+        let held = provider_sessions.0.lock();
         claude_launch_id(
             &app,
             account.as_deref(),
-            provider_session_id.as_deref().unwrap_or(&session_id),
+            &session_id,
+            provider_session_id.as_deref(),
+            |id| {
+                !held
+                    .iter()
+                    .flat_map(|held| held.iter())
+                    .any(|(tab, claimed)| tab != &session_id && claimed == id)
+            },
         )
     });
     let mut resume = resume
@@ -5948,8 +5966,11 @@ async fn spawn_session<R: Runtime>(
         }
     }
     // The tab keeps the id it was given so the next launch reopens the same conversation, and a
-    // conversation another tab already owns is left to it rather than written by both.
-    if let Some((claude_id, _)) = claude_launch.filter(|(id, _)| id != &session_id) {
+    // conversation another tab already owns is left to it rather than written by both. Its own id
+    // needs recording only in place of another it held.
+    if let Some((claude_id, _)) =
+        claude_launch.filter(|(id, _)| id != &session_id || provider_session_id.is_some())
+    {
         let claimed = update_provider_session(
             &app,
             &provider_sessions,
@@ -6073,6 +6094,7 @@ async fn spawn_session<R: Runtime>(
         session_id: &session_id,
         provider_session_id: provider_session_id.as_deref(),
         fork: fork.as_deref(),
+        pick,
     };
     let mut command = if let Some(root) = ssh.as_ref() {
         ssh_session_command(root, &launch, initial_prompt.as_deref())?

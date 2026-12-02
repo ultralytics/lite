@@ -421,6 +421,7 @@ interface UsageSnapshot {
   bankedResets: number | null;
   bankedResetExpiries: (number | null)[];
   windows: UsageWindow[];
+  conversation: string | null;
 }
 
 const formatNumber = new Intl.NumberFormat(undefined, {

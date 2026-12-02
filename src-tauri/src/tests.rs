@@ -19,6 +19,7 @@ fn antigravity_restores_the_recorded_conversation() {
         session_id: "lite-session",
         provider_session_id: None,
         fork: None,
+        pick: false,
     };
     assert!(session_arguments(&launch).unwrap().is_empty());
     launch.resume = true;
@@ -552,6 +553,7 @@ impl Workspace {
             theme: Some("light".into()),
             resume: false,
             fork: None,
+            pick: false,
             cols: 80,
             rows: 24,
         }
@@ -1446,6 +1448,7 @@ fn every_agent_starts_resumes_and_forks_its_own_conversation() {
         session_id: "lite",
         provider_session_id,
         fork,
+        pick: false,
     };
     let cases: [(SessionCommand, &[&str]); 10] = [
         (
