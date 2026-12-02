@@ -1768,11 +1768,14 @@ function GitPanel({
   const [diffLoading, setDiffLoading] = useState(false);
   const diffRequest = useRef(0);
 
-  // While Git is visible, follow the terminal text it summarizes after xterm has applied redraws.
+  // While Git is visible, follow the terminal text it summarizes after xterm has applied redraws. A working
+  // agent redraws several times a second, so a scan follows the first unread output by a fixed second
+  // instead of waiting for output to stop, which would hold every new reference back until the turn ends.
   useEffect(() => {
     if (!active) return;
     let settle = 0;
     const scan = () => {
+      settle = 0;
       const next = namedInSession(sessionId, remote);
       setReferences((current) => {
         // Alternate-screen redraws can hide earlier conversation text, so an observed reference stays
@@ -1789,8 +1792,7 @@ function GitPanel({
       });
     };
     const unsubscribe = subscribeTerminalOutput(sessionId, () => {
-      window.clearTimeout(settle);
-      settle = window.setTimeout(scan, 250);
+      settle ||= window.setTimeout(scan, 1000);
     });
     scan();
     return () => {

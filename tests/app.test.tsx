@@ -189,6 +189,11 @@ describe("app", () => {
     expect(await recorded("github_items", from)).toMatchObject({ urls: expect.arrayContaining([pull]) });
     for (const shown of ["Uncommitted changes", "2 to push", "Crash on resume", "#300 · merged", "1 open"])
       expect(panel()).toContain(shown);
+    // A working agent redraws without pause, and a link it prints mid-turn still reaches the open panel
+    const working = setInterval(() => void print("\r"), 100);
+    await print("https://github.com/ultralytics/lite/pull/301\r\n", "pull/301");
+    await waitFor(() => panel().includes("#301 · merged"), "the pull request printed mid-turn");
+    clearInterval(working);
     await click(document.querySelector(`button[data-context-url="${pull}"]`));
     expect(calls.findLast(([cmd]) => cmd === "open_url")?.[1]).toEqual({ url: pull });
     await click(button("View diff for src/app.ts"));
