@@ -2027,7 +2027,8 @@ function missingUsage(session: Session, fromShell: boolean): string {
   return `${sessionLabel(session)} reports session context after its first response.`;
 }
 
-// Lite gives each harness it starts the hooks that report session context; one started from a shell has none.
+// Lite gives each harness it starts the hooks that report session context; one started from a shell has
+// none, except Claude, whose transcript reports it.
 const SHELL_CONTEXT = "Session context appears only for sessions Lite starts.";
 
 function UsagePanel({
@@ -2201,7 +2202,9 @@ function UsagePanel({
                 </section>
               ) : (
                 <p className="text-sm text-muted-foreground">
-                  {fromShell ? SHELL_CONTEXT : "Session context appears after this harness reports its first response."}
+                  {fromShell && session.agent !== "claude"
+                    ? SHELL_CONTEXT
+                    : "Session context appears after this harness reports its first response."}
                 </p>
               )}
               {usage.windows.length || usage.bankedResets != null || usage.lifetimeTokens != null ? (

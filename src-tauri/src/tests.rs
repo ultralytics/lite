@@ -988,7 +988,7 @@ fn terminal_sessions_run_reattach_watch_agents_and_exit() {
 }
 
 #[test]
-fn fable_usage_belongs_to_the_active_account_and_requires_positive_usage() {
+fn fable_usage_belongs_to_the_active_account() {
     let mut config: ClaudeConfig = serde_json::from_value(serde_json::json!({
         "oauthAccount": {"accountUuid": "a"},
         "cachedUsageUtilization": {"accountUuid": "a", "utilization": {"limits": [
@@ -1004,9 +1004,6 @@ fn fable_usage_belongs_to_the_active_account_and_requires_positive_usage() {
         (39.0, Some(1796083200))
     );
     config.oauth_account["accountUuid"] = "b".into();
-    assert!(fable_usage(&config).is_none());
-    config.oauth_account["accountUuid"] = "a".into();
-    config.cached_usage_utilization["utilization"]["limits"][1]["percent"] = 0.into();
     assert!(fable_usage(&config).is_none());
 }
 

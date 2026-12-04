@@ -2141,7 +2141,7 @@ fn fable_usage(config: &ClaudeConfig) -> Option<UsageWindow> {
         .find(|limit| {
             limit["kind"] == "weekly_scoped" && limit["scope"]["model"]["display_name"] == "Fable"
         })?;
-    let used_percent = limit["percent"].as_f64().filter(|percent| *percent > 0.0)?;
+    let used_percent = limit["percent"].as_f64()?;
     let resets_at = limit["resets_at"]
         .as_str()
         .and_then(|reset| chrono::DateTime::parse_from_rfc3339(reset).ok())
@@ -2152,6 +2152,60 @@ fn fable_usage(config: &ClaudeConfig) -> Option<UsageWindow> {
         resets_at,
         window_minutes: Some(10080),
     })
+}
+
+// A Claude started from a shell has no status line to report its context, so the newest main-thread
+// response in its transcript does. Claude names each running process's conversation in a file per pid.
+fn claude_shell_context<R: Runtime>(
+    app: &AppHandle<R>,
+    account: Option<&str>,
+    root: u32,
+) -> Option<UsageSnapshot> {
+    let home = provider_home(app, "claude", account).ok()?;
+    let mut system = System::new();
+    system.refresh_processes_specifics(
+        ProcessesToUpdate::All,
+        true,
+        ProcessRefreshKind::nothing()
+            .with_cmd(UpdateKind::OnlyIfNotSet)
+            .without_tasks(),
+    );
+    let id = agent_descendants(&system, sysinfo::Pid::from_u32(root), "claude")
+        .into_iter()
+        .find_map(|pid| {
+            let bytes = fs::read(home.join("sessions").join(format!("{pid}.json"))).ok()?;
+            let process: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+            uuid::Uuid::parse_str(process.get("sessionId")?.as_str()?).ok()
+        })?;
+    let path = fs::read_dir(home.join("projects"))
+        .ok()?
+        .flatten()
+        .map(|project| project.path().join(format!("{id}.jsonl")))
+        .find(|path| path.is_file())?;
+    file_tail(&path)?
+        .lines()
+        .rev()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .find_map(|record| {
+            if record["type"] != "assistant" || record["isSidechain"] == true {
+                return None;
+            }
+            let message = &record["message"];
+            let tokens = [
+                "input_tokens",
+                "cache_creation_input_tokens",
+                "cache_read_input_tokens",
+                "output_tokens",
+            ]
+            .iter()
+            .filter_map(|key| message["usage"][key].as_u64())
+            .sum();
+            (tokens > 0).then(|| UsageSnapshot {
+                model: message["model"].as_str().map(str::to_owned),
+                context_tokens: Some(tokens),
+                ..UsageSnapshot::default()
+            })
+        })
 }
 
 fn claude_transcript_has_messages(path: &Path) -> bool {
@@ -8413,6 +8467,17 @@ async fn read_usage<R: Runtime>(
     } else {
         None
     };
+    // A Claude this session's terminal runs without Lite's status line reports through its transcript.
+    let root = if agent == "claude" {
+        app.state::<Sessions>()
+            .0
+            .lock()
+            .map_err(|error| error.to_string())?
+            .get(&session_id)
+            .and_then(|session| session.child.process_id())
+    } else {
+        None
+    };
     tauri::async_runtime::spawn_blocking(move || {
         match agent.as_str() {
             "claude" | "gemini" => {
@@ -8422,9 +8487,9 @@ async fn read_usage<R: Runtime>(
                     Ok(bytes) => {
                         serde_json::from_slice(&bytes).map_err(|error| error.to_string())?
                     }
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                        UsageSnapshot::default()
-                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => root
+                        .and_then(|root| claude_shell_context(&app, account.as_deref(), root))
+                        .unwrap_or_default(),
                     Err(error) => return Err(error.to_string()),
                 };
                 // Claude's limits are account-wide, while its context and cost belong to this session.
