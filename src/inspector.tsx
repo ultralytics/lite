@@ -2233,7 +2233,7 @@ function UsagePanel({
                     return (
                       <div
                         key={`${window.label}-${window.windowMinutes ?? ""}`}
-                        className={cn("flex flex-col gap-1.5", joinsPrevious && "-mt-2.5")}
+                        className={cn("flex flex-col gap-1.5", joinsPrevious && "-mt-3.5")}
                       >
                         {joinsPrevious ? null : label}
                         <Meter label={window.label} value={window.usedPercent} />
