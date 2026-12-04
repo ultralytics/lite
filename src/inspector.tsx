@@ -2211,21 +2211,27 @@ function UsagePanel({
                 <section className="flex flex-col gap-4">
                   <h3 className="text-xs font-medium text-muted-foreground">Plan limits</h3>
                   {usage.windows.map((window, index, windows) => {
-                    // Limits that reset together, such as Claude's week and its Fable week, stack their meters
-                    // between one wait above and one day and time below; a joined limit's label sits under its meter.
+                    // Two limits that reset together, such as Claude's week and its Fable week, pair their meters
+                    // between one wait above and one day and time below, the second label under its meter. Only
+                    // pairs join, since a third label would sit between two meters.
                     const reset = (at?: number | null) => (at == null ? undefined : dayAndTime(at));
                     const day = reset(window.resetsAt);
-                    const joinsPrevious = day != null && day === reset(windows[index - 1]?.resetsAt);
-                    const joinsNext = day != null && day === reset(windows[index + 1]?.resetsAt);
+                    const previous = reset(windows[index - 1]?.resetsAt);
+                    const joinsPrevious =
+                      day != null && day === previous && previous !== reset(windows[index - 2]?.resetsAt);
+                    const joinsNext = day != null && day !== previous && day === reset(windows[index + 1]?.resetsAt);
                     const wait = window.resetsAt == null ? undefined : waitUntil(window.resetsAt);
-                    const aside = joinsPrevious ? (joinsNext ? undefined : day) : wait && `${wait} left`;
                     const label = (
                       <p className="flex items-baseline gap-2 text-sm">
                         <span className="truncate">{window.label}</span>
                         <span className="text-muted-foreground tabular-nums">{Math.round(window.usedPercent)}%</span>
-                        {aside ? (
-                          <span className="ml-auto shrink-0 text-xs text-muted-foreground tabular-nums first-letter:uppercase">
-                            {aside}
+                        {joinsPrevious ? (
+                          <span className="ml-auto shrink-0 text-xs text-muted-foreground first-letter:uppercase">
+                            {day}
+                          </span>
+                        ) : wait ? (
+                          <span className="ml-auto shrink-0 text-xs text-muted-foreground tabular-nums">
+                            {wait} left
                           </span>
                         ) : null}
                       </p>
