@@ -441,6 +441,8 @@ struct PtySession {
     alive: Arc<AtomicBool>,
     backlog: Arc<Backlog>,
     agent_watch: Arc<AtomicU64>,
+    // The processes of the agent `watch_shell_agent` found the shell running, while it runs.
+    agent_processes: Arc<Mutex<Vec<sysinfo::Pid>>>,
 }
 
 // Output the page has been sent but not yet drawn. Kept under the page's own replay buffer, so a
@@ -2141,7 +2143,7 @@ fn fable_usage(config: &ClaudeConfig) -> Option<UsageWindow> {
         .find(|limit| {
             limit["kind"] == "weekly_scoped" && limit["scope"]["model"]["display_name"] == "Fable"
         })?;
-    let used_percent = limit["percent"].as_f64().filter(|percent| *percent > 0.0)?;
+    let used_percent = limit["percent"].as_f64()?;
     let resets_at = limit["resets_at"]
         .as_str()
         .and_then(|reset| chrono::DateTime::parse_from_rfc3339(reset).ok())
@@ -2152,6 +2154,70 @@ fn fable_usage(config: &ClaudeConfig) -> Option<UsageWindow> {
         resets_at,
         window_minutes: Some(10080),
     })
+}
+
+// A Claude started from a shell has no status line to report its context, so the newest main-thread
+// response in its transcript does. Claude names each running process's conversation in a file per pid,
+// under the config folder that process's own environment chose.
+fn claude_shell_context<R: Runtime>(
+    app: &AppHandle<R>,
+    processes: &[sysinfo::Pid],
+) -> Option<UsageSnapshot> {
+    let mut system = System::new();
+    system.refresh_processes_specifics(
+        ProcessesToUpdate::Some(processes),
+        true,
+        ProcessRefreshKind::nothing()
+            .with_environ(UpdateKind::OnlyIfNotSet)
+            .without_tasks(),
+    );
+    let (home, id) = processes.iter().find_map(|pid| {
+        let home = system
+            .process(*pid)?
+            .environ()
+            .iter()
+            .find_map(|variable| {
+                variable
+                    .to_str()?
+                    .strip_prefix("CLAUDE_CONFIG_DIR=")
+                    .filter(|home| !home.is_empty())
+                    .map(PathBuf::from)
+            })
+            .or_else(|| provider_home(app, "claude", None).ok())?;
+        let bytes = fs::read(home.join("sessions").join(format!("{pid}.json"))).ok()?;
+        let process: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+        let id = uuid::Uuid::parse_str(process.get("sessionId")?.as_str()?).ok()?;
+        Some((home, id))
+    })?;
+    let path = fs::read_dir(home.join("projects"))
+        .ok()?
+        .flatten()
+        .map(|project| project.path().join(format!("{id}.jsonl")))
+        .find(|path| path.is_file())?;
+    file_tail(&path)?
+        .lines()
+        .rev()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .find_map(|record| {
+            if record["type"] != "assistant" || record["isSidechain"] == true {
+                return None;
+            }
+            let message = &record["message"];
+            let tokens = [
+                "input_tokens",
+                "cache_creation_input_tokens",
+                "cache_read_input_tokens",
+                "output_tokens",
+            ]
+            .iter()
+            .filter_map(|key| message["usage"][key].as_u64())
+            .sum();
+            (tokens > 0).then(|| UsageSnapshot {
+                model: message["model"].as_str().map(str::to_owned),
+                context_tokens: Some(tokens),
+                ..UsageSnapshot::default()
+            })
+        })
 }
 
 fn claude_transcript_has_messages(path: &Path) -> bool {
@@ -6188,6 +6254,7 @@ async fn spawn_session<R: Runtime>(
             alive: Arc::clone(&alive),
             backlog: Arc::clone(&backlog),
             agent_watch: Arc::new(AtomicU64::new(0)),
+            agent_processes: Arc::default(),
         },
     );
     drop(running);
@@ -6395,7 +6462,7 @@ fn watch_shell_agent<R: Runtime>(
     ) {
         return Err("Unknown agent".into());
     }
-    let (root, alive, agent_watch) = {
+    let (root, alive, agent_watch, agent_processes) = {
         let sessions = sessions.0.lock().map_err(|error| error.to_string())?;
         let session = sessions.get(&session_id).ok_or("Session is not running")?;
         let root = session
@@ -6406,6 +6473,7 @@ fn watch_shell_agent<R: Runtime>(
             sysinfo::Pid::from_u32(root),
             Arc::clone(&session.alive),
             Arc::clone(&session.agent_watch),
+            Arc::clone(&session.agent_processes),
         )
     };
     thread::spawn(move || {
@@ -6442,6 +6510,9 @@ fn watch_shell_agent<R: Runtime>(
             return;
         }
         let watch = agent_watch.fetch_add(1, Ordering::Relaxed) + 1;
+        if let Ok(mut running) = agent_processes.lock() {
+            running.clone_from(&processes);
+        }
         let _ = app.emit(
             "shell-agent",
             ShellAgent {
@@ -6469,6 +6540,9 @@ fn watch_shell_agent<R: Runtime>(
             );
             processes.retain(|pid| system.process(*pid).is_some());
             if processes.is_empty() {
+                if let Ok(mut running) = agent_processes.lock() {
+                    running.clear();
+                }
                 let _ = app.emit(
                     "shell-agent",
                     ShellAgent {
@@ -8413,6 +8487,17 @@ async fn read_usage<R: Runtime>(
     } else {
         None
     };
+    // A Claude a shell runs without Lite's status line reports through its transcript.
+    let shell_agent = if agent == "claude" {
+        app.state::<Sessions>()
+            .0
+            .lock()
+            .map_err(|error| error.to_string())?
+            .get(&session_id)
+            .map(|session| Arc::clone(&session.agent_processes))
+    } else {
+        None
+    };
     tauri::async_runtime::spawn_blocking(move || {
         match agent.as_str() {
             "claude" | "gemini" => {
@@ -8422,9 +8507,12 @@ async fn read_usage<R: Runtime>(
                     Ok(bytes) => {
                         serde_json::from_slice(&bytes).map_err(|error| error.to_string())?
                     }
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                        UsageSnapshot::default()
-                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => shell_agent
+                        .and_then(|processes| {
+                            let processes = processes.lock().ok()?.clone();
+                            claude_shell_context(&app, &processes)
+                        })
+                        .unwrap_or_default(),
                     Err(error) => return Err(error.to_string()),
                 };
                 // Claude's limits are account-wide, while its context and cost belong to this session.
