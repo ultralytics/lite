@@ -2210,10 +2210,19 @@ function UsagePanel({
               {usage.windows.length || usage.bankedResets != null || usage.lifetimeTokens != null ? (
                 <section className="flex flex-col gap-4">
                   <h3 className="text-xs font-medium text-muted-foreground">Plan limits</h3>
-                  {usage.windows.map((window) => {
-                    const wait = window.resetsAt == null ? undefined : waitUntil(window.resetsAt);
+                  {usage.windows.map((window, index, windows) => {
+                    // Limits that reset together, such as Claude's week and its Fable week, share one reset:
+                    // the first shows the wait and the last the day and time.
+                    const reset = (at?: number | null) => (at == null ? undefined : dayAndTime(at));
+                    const day = reset(window.resetsAt);
+                    const joinsPrevious = day != null && day === reset(windows[index - 1]?.resetsAt);
+                    const joinsNext = day != null && day === reset(windows[index + 1]?.resetsAt);
+                    const wait = window.resetsAt == null || joinsPrevious ? undefined : waitUntil(window.resetsAt);
                     return (
-                      <div key={`${window.label}-${window.windowMinutes ?? ""}`} className="flex flex-col gap-1.5">
+                      <div
+                        key={`${window.label}-${window.windowMinutes ?? ""}`}
+                        className={cn("flex flex-col gap-1.5", joinsPrevious && "-mt-1.5")}
+                      >
                         <p className="flex items-baseline gap-2 text-sm">
                           <span className="truncate">{window.label}</span>
                           <span className="text-muted-foreground tabular-nums">{Math.round(window.usedPercent)}%</span>
@@ -2224,10 +2233,8 @@ function UsagePanel({
                           ) : null}
                         </p>
                         <Meter label={window.label} value={window.usedPercent} />
-                        {window.resetsAt != null ? (
-                          <p className="text-right text-xs text-muted-foreground first-letter:uppercase">
-                            {dayAndTime(window.resetsAt)}
-                          </p>
+                        {day && !joinsNext ? (
+                          <p className="text-right text-xs text-muted-foreground first-letter:uppercase">{day}</p>
                         ) : null}
                       </div>
                     );
