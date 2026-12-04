@@ -2210,24 +2210,43 @@ function UsagePanel({
               {usage.windows.length || usage.bankedResets != null || usage.lifetimeTokens != null ? (
                 <section className="flex flex-col gap-4">
                   <h3 className="text-xs font-medium text-muted-foreground">Plan limits</h3>
-                  {usage.windows.map((window) => {
+                  {usage.windows.map((window, index, windows) => {
+                    // Two limits that reset together, such as Claude's week and its Fable week, pair their meters
+                    // between one wait above and one day and time below, the second label under its meter. Only
+                    // pairs join, since a third label would sit between two meters.
+                    const reset = (at?: number | null) => (at == null ? undefined : dayAndTime(at));
+                    const day = reset(window.resetsAt);
+                    const previous = reset(windows[index - 1]?.resetsAt);
+                    const joinsPrevious =
+                      day != null && day === previous && previous !== reset(windows[index - 2]?.resetsAt);
+                    const joinsNext = day != null && day !== previous && day === reset(windows[index + 1]?.resetsAt);
                     const wait = window.resetsAt == null ? undefined : waitUntil(window.resetsAt);
+                    const label = (
+                      <p className="flex items-baseline gap-2 text-sm">
+                        <span className="truncate">{window.label}</span>
+                        <span className="text-muted-foreground tabular-nums">{Math.round(window.usedPercent)}%</span>
+                        {joinsPrevious ? (
+                          <span className="ml-auto shrink-0 text-xs text-muted-foreground first-letter:uppercase">
+                            {day}
+                          </span>
+                        ) : wait ? (
+                          <span className="ml-auto shrink-0 text-xs text-muted-foreground tabular-nums">
+                            {wait} left
+                          </span>
+                        ) : null}
+                      </p>
+                    );
                     return (
-                      <div key={`${window.label}-${window.windowMinutes ?? ""}`} className="flex flex-col gap-1.5">
-                        <p className="flex items-baseline gap-2 text-sm">
-                          <span className="truncate">{window.label}</span>
-                          <span className="text-muted-foreground tabular-nums">{Math.round(window.usedPercent)}%</span>
-                          {wait ? (
-                            <span className="ml-auto shrink-0 text-xs text-muted-foreground tabular-nums">
-                              {wait} left
-                            </span>
-                          ) : null}
-                        </p>
+                      <div
+                        key={`${window.label}-${window.windowMinutes ?? ""}`}
+                        className={cn("flex flex-col gap-1.5", joinsPrevious && "-mt-3.5")}
+                      >
+                        {joinsPrevious ? null : label}
                         <Meter label={window.label} value={window.usedPercent} />
-                        {window.resetsAt != null ? (
-                          <p className="text-right text-xs text-muted-foreground first-letter:uppercase">
-                            {dayAndTime(window.resetsAt)}
-                          </p>
+                        {joinsPrevious ? (
+                          label
+                        ) : day && !joinsNext ? (
+                          <p className="text-right text-xs text-muted-foreground first-letter:uppercase">{day}</p>
                         ) : null}
                       </div>
                     );
