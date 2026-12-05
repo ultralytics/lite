@@ -2286,8 +2286,6 @@ fn claude_launch_id<R: Runtime>(
     }
 }
 
-// Claude's limits are account-wide and `read_usage` merges them across every snapshot in one folder, so
-// each named account's sessions report into a folder of its own and two accounts never mix.
 // Claude's newest status-line report of each account-wide limit, the five hours and the week, with when it
 // was written, across every session that reported for this account.
 fn claude_reports(directory: &Path) -> [Option<(SystemTime, UsageWindow)>; 2] {
@@ -2326,6 +2324,8 @@ fn claude_reports(directory: &Path) -> [Option<(SystemTime, UsageWindow)>; 2] {
     latest
 }
 
+// Claude's limits are account-wide and `read_usage` merges them across every snapshot in one folder, so
+// each named account's sessions report into a folder of its own and two accounts never mix.
 fn usage_directory<R: Runtime>(
     app: &AppHandle<R>,
     account: Option<&str>,
@@ -4407,6 +4407,12 @@ async fn provider_auth(
             .duration_since(SystemTime::UNIX_EPOCH)
             .map_or(0, |duration| duration.as_secs());
         let entry = |name: &'static str, account: Option<String>| {
+            // Only the key's first characters travel to the interface, and never for a named account,
+            // which does not use the key.
+            let hint = keys
+                .get(name)
+                .filter(|_| account.is_none())
+                .map(|key| key_hint(key));
             let ((cli_auth_method, identity), week) = if name == "claude" {
                 let identity = claude_identity(&app, account.as_deref());
                 (
@@ -4414,46 +4420,55 @@ async fn provider_auth(
                         identity.is_some().then_some(CliAuthMethod::Provider),
                         identity.flatten(),
                     ),
+                    // A key saved in Lite runs the sessions, so the subscription's week is not theirs.
                     // Lite's newest status-line report and Claude's own cache each go stale while the
                     // other is refreshed, so the newer one wins.
                     usage_directory(&app, account.as_deref())
                         .ok()
+                        .filter(|_| hint.is_none())
                         .and_then(|directory| {
                             let [_, week] = claude_reports(&directory);
                             week
                         })
                         .into_iter()
-                        .chain(claude_global_config(&app, account.as_deref()).and_then(
-                            |(_, config)| {
-                                let fetched =
-                                    config.cached_usage_utilization["fetchedAtMs"].as_u64()?;
-                                Some((
-                                    SystemTime::UNIX_EPOCH + Duration::from_millis(fetched),
-                                    claude_week(&config, None)?,
-                                ))
-                            },
-                        ))
+                        .chain(
+                            claude_global_config(&app, account.as_deref())
+                                .filter(|_| hint.is_none())
+                                .and_then(|(_, config)| {
+                                    let fetched =
+                                        config.cached_usage_utilization["fetchedAtMs"].as_u64()?;
+                                    Some((
+                                        SystemTime::UNIX_EPOCH + Duration::from_millis(fetched),
+                                        claude_week(&config, None)?,
+                                    ))
+                                }),
+                        )
                         .max_by_key(|(written, _)| *written)
                         .map(|(_, week)| week),
                 )
             } else if name == "codex" {
                 with_codex_server(&app, account.as_deref(), true, |server| {
-                    codex_requests(
-                        server,
-                        &[
-                            (1, "account/read", serde_json::json!({})),
-                            (2, "account/rateLimits/read", serde_json::json!({})),
-                        ],
-                    )
-                })
-                .ok()
-                .map(|responses| {
-                    (
-                        responses.get(&1).map(codex_identity).unwrap_or_default(),
-                        codex_windows(responses.get(&2))
-                            .into_iter()
-                            .find(|window| window.label == "Week"),
-                    )
+                    let responses =
+                        codex_requests(server, &[(1, "account/read", serde_json::json!({}))])?;
+                    let (method, identity) =
+                        responses.get(&1).map(codex_identity).unwrap_or_default();
+                    // Only a ChatGPT sign-in has rate limits, and failing to read them leaves the
+                    // sign-in standing.
+                    let week = (hint.is_none() && matches!(method, Some(CliAuthMethod::Provider)))
+                        .then(|| {
+                            codex_requests(
+                                server,
+                                &[(1, "account/rateLimits/read", serde_json::json!({}))],
+                            )
+                            .ok()
+                        })
+                        .flatten()
+                        .and_then(|responses| {
+                            codex_windows(responses.get(&1))
+                                .into_iter()
+                                .find(|window| window.label == "Week")
+                        });
+                    Ok(((method, identity), week))
                 })
                 .unwrap_or_default()
             } else {
@@ -4461,12 +4476,7 @@ async fn provider_auth(
             };
             ProviderAuth {
                 name: name.to_owned(),
-                // Only the key's first characters travel to the interface, and never for a named
-                // account, which does not use the key.
-                key_hint: keys
-                    .get(name)
-                    .filter(|_| account.is_none())
-                    .map(|key| key_hint(key)),
+                key_hint: hint,
                 account,
                 cli_auth_method,
                 identity,
