@@ -994,7 +994,7 @@ fn fable_usage_belongs_to_the_active_account() {
         "cachedUsageUtilization": {"accountUuid": "a", "utilization": {"limits": [
             {"kind": "weekly_all", "percent": 64},
             {"kind": "weekly_scoped", "scope": {"model": {"display_name": "Fable"}},
-             "percent": 39, "resets_at": "2026-12-01T00:00:00Z"}
+             "percent": 39, "resets_at": "2026-11-30T23:59:59.815+00:00"}
         ]}}
     }))
     .unwrap();

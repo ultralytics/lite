@@ -2144,10 +2144,12 @@ fn fable_usage(config: &ClaudeConfig) -> Option<UsageWindow> {
             limit["kind"] == "weekly_scoped" && limit["scope"]["model"]["display_name"] == "Fable"
         })?;
     let used_percent = limit["percent"].as_f64()?;
+    // The cache stamps an hour's reset a fraction of a second early ("00:59:59.815"), where the status line
+    // gives the hour itself, so it rounds to the nearest second to land on the same minute.
     let resets_at = limit["resets_at"]
         .as_str()
         .and_then(|reset| chrono::DateTime::parse_from_rfc3339(reset).ok())
-        .and_then(|reset| reset.timestamp().try_into().ok());
+        .and_then(|reset| ((reset.timestamp_millis() + 500) / 1000).try_into().ok());
     Some(UsageWindow {
         label: "Fable · Week".into(),
         used_percent,
