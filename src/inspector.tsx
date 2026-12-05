@@ -2074,13 +2074,14 @@ function UsagePanel({
   // Antigravity's title command rewrite a local snapshot, so theirs is read each second; another harness's
   // read starts an app server or scans a transcript, so theirs is read each minute, and a second after the
   // notification that ends a turn. A snapshot trails the output it reports, so output that arrived during
-  // a wait is read once more after it.
+  // a wait for one is read once more after it.
   useEffect(() => {
     if (!active) return;
     let disposed = false;
     let settle = 0;
     let unread = false;
-    const wait = session.agent === "claude" || session.agent === "gemini" ? 1000 : 60_000;
+    const snapshot = session.agent === "claude" || session.agent === "gemini";
+    const wait = snapshot ? 1000 : 60_000;
     const read = () => {
       settle = unread ? window.setTimeout(read, wait) : 0;
       unread = false;
@@ -2107,7 +2108,7 @@ function UsagePanel({
     };
     read();
     const unsubscribeOutput = subscribeTerminalOutput(session.id, () => {
-      if (settle) unread = true;
+      if (settle) unread = snapshot;
       else settle = window.setTimeout(read, wait);
     });
     const unsubscribeNotifications = subscribeNotifications(session.id, () => {
