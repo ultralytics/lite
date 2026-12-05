@@ -402,7 +402,7 @@ type InspectorTab = (typeof TABS)[number]["value"];
 let inspectorTab: InspectorTab = "git";
 
 // Every optional field arrives from Serde as null, never as a missing key.
-interface UsageWindow {
+export interface UsageWindow {
   label: string;
   usedPercent: number;
   resetsAt: number | null;
@@ -514,7 +514,7 @@ export function SearchInput({
 }
 
 // Capacity gets more urgent as it is spent; all consumers share these tones with status badges.
-function Meter({ label, value, className }: { label: string; value: number; className?: string }) {
+export function Meter({ label, value, className }: { label: string; value: number; className?: string }) {
   const bounded = Math.max(0, Math.min(100, value));
   const tone: SemanticTone = bounded >= 90 ? "error" : bounded >= 75 ? "warning" : "success";
   return <Progress value={bounded} aria-label={label} className={cn(SEMANTIC_PROGRESS_CLASSES[tone], className)} />;
@@ -2213,7 +2213,7 @@ function UsagePanel({
                   {usage.windows.map((window, index, windows) => {
                     // Two limits that reset together, such as Claude's week and its Fable week, pair their meters
                     // between one wait above and one day and time below, the second label under its meter. Only
-                    // pairs join, since a third label would sit between two meters.
+                    // pairs join, since a third label would sit between two meters. The meters sit 3px apart.
                     const reset = (at?: number | null) => (at == null ? undefined : dayAndTime(at));
                     const day = reset(window.resetsAt);
                     const previous = reset(windows[index - 1]?.resetsAt);
@@ -2239,7 +2239,7 @@ function UsagePanel({
                     return (
                       <div
                         key={`${window.label}-${window.windowMinutes ?? ""}`}
-                        className={cn("flex flex-col gap-1.5", joinsPrevious && "-mt-3.5")}
+                        className={cn("flex flex-col gap-1.5", joinsPrevious && "-mt-3.25")}
                       >
                         {joinsPrevious ? null : label}
                         <Meter label={window.label} value={window.usedPercent} />

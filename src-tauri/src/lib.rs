@@ -2130,8 +2130,9 @@ fn claude_global_config<R: Runtime>(
     Some((path, config))
 }
 
-// Claude's status line omits model-specific limits. Its account cache carries the weekly Fable meter.
-fn fable_usage(config: &ClaudeConfig) -> Option<UsageWindow> {
+// Claude's account cache carries its weekly meters: the account's own week, which the new-session dialog
+// shows before any session reports, and a model's week, such as Fable's, which the status line omits.
+fn claude_week(config: &ClaudeConfig, model: Option<&str>) -> Option<UsageWindow> {
     let cache = &config.cached_usage_utilization;
     if cache["accountUuid"].as_str()? != config.oauth_account["accountUuid"].as_str()? {
         return None;
@@ -2141,15 +2142,23 @@ fn fable_usage(config: &ClaudeConfig) -> Option<UsageWindow> {
         .as_array()?
         .iter()
         .find(|limit| {
-            limit["kind"] == "weekly_scoped" && limit["scope"]["model"]["display_name"] == "Fable"
+            limit["kind"]
+                == if model.is_some() {
+                    "weekly_scoped"
+                } else {
+                    "weekly_all"
+                }
+                && limit["scope"]["model"]["display_name"].as_str() == model
         })?;
     let used_percent = limit["percent"].as_f64()?;
+    // The cache stamps an hour's reset a fraction of a second early ("00:59:59.815"), where the status line
+    // gives the hour itself, so it rounds to the nearest second to land on the same minute.
     let resets_at = limit["resets_at"]
         .as_str()
         .and_then(|reset| chrono::DateTime::parse_from_rfc3339(reset).ok())
-        .and_then(|reset| reset.timestamp().try_into().ok());
+        .and_then(|reset| ((reset.timestamp_millis() + 500) / 1000).try_into().ok());
     Some(UsageWindow {
-        label: "Fable · Week".into(),
+        label: model.map_or_else(|| "Week".into(), |model| format!("{model} · Week")),
         used_percent,
         resets_at,
         window_minutes: Some(10080),
@@ -2275,6 +2284,44 @@ fn claude_launch_id<R: Runtime>(
         Some(_) => (uuid::Uuid::new_v4().to_string(), false),
         None => (known.to_owned(), false),
     }
+}
+
+// Claude's newest status-line report of each account-wide limit, the five hours and the week, with when it
+// was written, across every session that reported for this account.
+fn claude_reports(directory: &Path) -> [Option<(SystemTime, UsageWindow)>; 2] {
+    let mut latest = [None, None];
+    let Ok(entries) = fs::read_dir(directory) else {
+        return latest;
+    };
+    for (modified, window) in entries
+        .flatten()
+        .filter(|entry| {
+            entry
+                .file_name()
+                .to_str()
+                .is_some_and(|name| name.starts_with("usage-") && name.ends_with(".json"))
+        })
+        .filter_map(|entry| {
+            let modified = entry.metadata().ok()?.modified().ok()?;
+            let snapshot: UsageSnapshot =
+                serde_json::from_slice(&fs::read(entry.path()).ok()?).ok()?;
+            Some((modified, snapshot.windows))
+        })
+        .flat_map(|(modified, windows)| windows.into_iter().map(move |window| (modified, window)))
+    {
+        let index = match window.window_minutes {
+            Some(300) => 0,
+            Some(10080) => 1,
+            _ => continue,
+        };
+        if latest[index]
+            .as_ref()
+            .is_none_or(|(current, _)| modified > *current)
+        {
+            latest[index] = Some((modified, window));
+        }
+    }
+    latest
 }
 
 // Claude's limits are account-wide and `read_usage` merges them across every snapshot in one folder, so
@@ -3521,33 +3568,8 @@ fn with_codex_server<R: Runtime, T>(
     result
 }
 
-fn codex_usage<R: Runtime>(
-    app: &AppHandle<R>,
-    thread_id: Option<&str>,
-    openai: bool,
-    account: Option<&str>,
-) -> Result<UsageSnapshot, String> {
-    let mut requests = Vec::new();
-    if openai {
-        requests.extend([
-            (1, "account/rateLimits/read", serde_json::json!({})),
-            (2, "account/usage/read", serde_json::json!({})),
-            (4, "account/read", serde_json::json!({})),
-        ]);
-    }
-    if let Some(thread_id) = thread_id {
-        requests.push((
-            3,
-            "thread/read",
-            serde_json::json!({"threadId": thread_id, "includeTurns": false}),
-        ));
-    }
-    let responses = with_codex_server(app, account, openai, |server| {
-        codex_requests(server, &requests)
-    })?;
-    let rates = responses.get(&1);
-    let summary = responses.get(&2);
-
+// Codex's rate limits as meters: the account-wide bucket's, then each model's, named for that model.
+fn codex_windows(rates: Option<&serde_json::Value>) -> Vec<UsageWindow> {
     let mut windows = Vec::new();
     if let Some(buckets) = rates
         .and_then(|value| value.get("rateLimitsByLimitId"))
@@ -3593,6 +3615,37 @@ fn codex_usage<R: Runtime>(
             window_minutes,
         });
     }
+    windows
+}
+
+fn codex_usage<R: Runtime>(
+    app: &AppHandle<R>,
+    thread_id: Option<&str>,
+    openai: bool,
+    account: Option<&str>,
+) -> Result<UsageSnapshot, String> {
+    let mut requests = Vec::new();
+    if openai {
+        requests.extend([
+            (1, "account/rateLimits/read", serde_json::json!({})),
+            (2, "account/usage/read", serde_json::json!({})),
+            (4, "account/read", serde_json::json!({})),
+        ]);
+    }
+    if let Some(thread_id) = thread_id {
+        requests.push((
+            3,
+            "thread/read",
+            serde_json::json!({"threadId": thread_id, "includeTurns": false}),
+        ));
+    }
+    let responses = with_codex_server(app, account, openai, |server| {
+        codex_requests(server, &requests)
+    })?;
+    let rates = responses.get(&1);
+    let summary = responses.get(&2);
+
+    let windows = codex_windows(rates);
     let thread = responses
         .get(&3)
         .and_then(|response| response.get("thread"));
@@ -4339,6 +4392,8 @@ struct ProviderAuth {
     key_hint: Option<String>,
     cli_auth_method: Option<CliAuthMethod>,
     identity: Option<AccountIdentity>,
+    // The account's own week, for the meter on its new-session card and in its account menu.
+    week: Option<UsageWindow>,
 }
 
 #[tauri::command]
@@ -4348,34 +4403,85 @@ async fn provider_auth(
 ) -> Result<Vec<ProviderAuth>, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let keys = load_api_keys(&app);
+        let now = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .map_or(0, |duration| duration.as_secs());
         let entry = |name: &'static str, account: Option<String>| {
-            let (cli_auth_method, identity) = if name == "claude" {
+            // Only the key's first characters travel to the interface, and never for a named account,
+            // which does not use the key.
+            let hint = keys
+                .get(name)
+                .filter(|_| account.is_none())
+                .map(|key| key_hint(key));
+            let ((cli_auth_method, identity), week) = if name == "claude" {
                 let identity = claude_identity(&app, account.as_deref());
                 (
-                    identity.is_some().then_some(CliAuthMethod::Provider),
-                    identity.flatten(),
+                    (
+                        identity.is_some().then_some(CliAuthMethod::Provider),
+                        identity.flatten(),
+                    ),
+                    // A key saved in Lite runs the sessions, so the subscription's week is not theirs.
+                    // Lite's newest status-line report and Claude's own cache each go stale while the
+                    // other is refreshed, so the newer one wins.
+                    usage_directory(&app, account.as_deref())
+                        .ok()
+                        .filter(|_| hint.is_none())
+                        .and_then(|directory| {
+                            let [_, week] = claude_reports(&directory);
+                            week
+                        })
+                        .into_iter()
+                        .chain(
+                            claude_global_config(&app, account.as_deref())
+                                .filter(|_| hint.is_none())
+                                .and_then(|(_, config)| {
+                                    let fetched =
+                                        config.cached_usage_utilization["fetchedAtMs"].as_u64()?;
+                                    Some((
+                                        SystemTime::UNIX_EPOCH + Duration::from_millis(fetched),
+                                        claude_week(&config, None)?,
+                                    ))
+                                }),
+                        )
+                        .max_by_key(|(written, _)| *written)
+                        .map(|(_, week)| week),
                 )
             } else if name == "codex" {
                 with_codex_server(&app, account.as_deref(), true, |server| {
-                    codex_requests(server, &[(1, "account/read", serde_json::json!({}))])
+                    let responses =
+                        codex_requests(server, &[(1, "account/read", serde_json::json!({}))])?;
+                    let (method, identity) =
+                        responses.get(&1).map(codex_identity).unwrap_or_default();
+                    // Only a ChatGPT sign-in has rate limits, and failing to read them leaves the
+                    // sign-in standing.
+                    let week = (hint.is_none() && matches!(method, Some(CliAuthMethod::Provider)))
+                        .then(|| {
+                            codex_requests(
+                                server,
+                                &[(1, "account/rateLimits/read", serde_json::json!({}))],
+                            )
+                            .ok()
+                        })
+                        .flatten()
+                        .and_then(|responses| {
+                            codex_windows(responses.get(&1))
+                                .into_iter()
+                                .find(|window| window.label == "Week")
+                        });
+                    Ok(((method, identity), week))
                 })
-                .ok()
-                .and_then(|responses| responses.get(&1).map(codex_identity))
                 .unwrap_or_default()
             } else {
-                (cli_auth(&app, name), None)
+                ((cli_auth(&app, name), None), None)
             };
             ProviderAuth {
                 name: name.to_owned(),
-                // Only the key's first characters travel to the interface, and never for a named
-                // account, which does not use the key.
-                key_hint: keys
-                    .get(name)
-                    .filter(|_| account.is_none())
-                    .map(|key| key_hint(key)),
+                key_hint: hint,
                 account,
                 cli_auth_method,
                 identity,
+                // A cached week that has reset says nothing of the new one.
+                week: week.filter(|week| week.resets_at.is_none_or(|reset| reset > now)),
             }
         };
         // Several of these ask a CLI, so they run side by side.
@@ -8518,40 +8624,8 @@ async fn read_usage<R: Runtime>(
                 // Claude's limits are account-wide, while its context and cost belong to this session.
                 // Use Claude's newest report for each account-wide limit rather than hiding one when the
                 // selected session has not sent a message yet or another report omitted that window.
-                if agent == "claude"
-                    && let Ok(entries) = fs::read_dir(directory)
-                {
-                    let mut latest = [None, None];
-                    for (modified, window) in entries
-                        .flatten()
-                        .filter(|entry| {
-                            entry.file_name().to_str().is_some_and(|name| {
-                                name.starts_with("usage-") && name.ends_with(".json")
-                            })
-                        })
-                        .filter_map(|entry| {
-                            let modified = entry.metadata().ok()?.modified().ok()?;
-                            let snapshot: UsageSnapshot =
-                                serde_json::from_slice(&fs::read(entry.path()).ok()?).ok()?;
-                            Some((modified, snapshot.windows))
-                        })
-                        .flat_map(|(modified, windows)| {
-                            windows.into_iter().map(move |window| (modified, window))
-                        })
-                    {
-                        let index = match window.window_minutes {
-                            Some(300) => 0,
-                            Some(10080) => 1,
-                            _ => continue,
-                        };
-                        if latest[index]
-                            .as_ref()
-                            .is_none_or(|(current, _)| modified > *current)
-                        {
-                            latest[index] = Some((modified, window));
-                        }
-                    }
-                    let windows: Vec<_> = latest
+                if agent == "claude" {
+                    let windows: Vec<_> = claude_reports(&directory)
                         .into_iter()
                         .flatten()
                         .map(|(_, window)| window)
@@ -8563,7 +8637,7 @@ async fn read_usage<R: Runtime>(
                 if agent == "claude"
                     && let Some((_, config)) = claude_global_config(&app, account.as_deref())
                 {
-                    usage.windows.extend(fable_usage(&config));
+                    usage.windows.extend(claude_week(&config, Some("Fable")));
                 }
                 let now = SystemTime::now()
                     .duration_since(SystemTime::UNIX_EPOCH)

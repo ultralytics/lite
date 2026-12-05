@@ -40,7 +40,7 @@ import { Spinner } from "@/components/ui/spinner";
 import { Switch } from "@/components/ui/switch";
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { toast } from "@/components/ui/toast";
-import { relativeAge, SearchInput } from "@/inspector";
+import { Meter, relativeAge, SearchInput } from "@/inspector";
 import { cn } from "@/lib/utils";
 import {
   type AccountAgent,
@@ -930,6 +930,7 @@ export function NewSessionDialog({
     const authStatus = authProvider
       ? auth?.find((entry) => entry.name === authProvider.id && entry.account === (account ?? null))
       : undefined;
+    const week = remote ? null : authStatus?.week;
     const update = updates[agent];
     const managed = agent !== "shell" && state && !state.installable;
     // A registry that could not answer knows of no update, so only one it reported is offered.
@@ -971,7 +972,7 @@ export function NewSessionDialog({
     return (
       <div
         key={agent}
-        className={`group flex items-center gap-1 rounded-xl border pr-2 transition-colors ${agent === lastAgent ? "border-foreground/20 bg-accent/60" : "bg-card"} ${disabled ? "opacity-60" : "hover:border-foreground/25 hover:bg-accent"}`}
+        className={`group relative flex items-center gap-1 rounded-xl border pr-2 transition-colors ${agent === lastAgent ? "border-foreground/20 bg-accent/60" : "bg-card"} ${disabled ? "opacity-60" : "hover:border-foreground/25 hover:bg-accent"}`}
       >
         <button
           type="button"
@@ -984,8 +985,8 @@ export function NewSessionDialog({
             <ProviderIcon agent={agent} provider={harnessVendor(agent)} className="size-5" />
           </Tile>
           <span className="flex min-w-0 flex-1 flex-col gap-0.5">
-            <span className="flex items-center gap-2 text-sm font-medium">
-              {agentLabel(agent)}
+            <span className="flex items-center gap-2 text-sm font-medium whitespace-nowrap">
+              <span className="truncate">{agentLabel(agent)}</span>
               {account ? (
                 <span className="rounded-full border border-foreground/20 px-1.5 text-[10px] font-medium">
                   {account}
@@ -1006,6 +1007,22 @@ export function NewSessionDialog({
             {index + 1}
           </Kbd>
         </button>
+        {week ? (
+          <>
+            <span
+              className="shrink-0 px-1 text-xs text-muted-foreground tabular-nums"
+              title={`${Math.round(week.usedPercent)}% of this week's limit used`}
+            >
+              {Math.round(week.usedPercent)}%
+            </span>
+            {/* The card's bottom border is the week's track: the meter fills it from the left. */}
+            <Meter
+              label={`${agentLabel(agent)} week used`}
+              value={week.usedPercent}
+              className="pointer-events-none absolute inset-x-3 -bottom-px [&_[data-slot=progress-track]]:h-0.5 [&_[data-slot=progress-track]]:bg-transparent"
+            />
+          </>
+        ) : null}
         {updatable ? (
           <Button
             type="button"
@@ -1135,6 +1152,18 @@ export function NewSessionDialog({
                                   <ProviderAuthDescription provider={AUTH_PROVIDERS[agent]} status={status} />
                                 </span>
                               )}
+                              {status?.week && !remote ? (
+                                <span className="mt-1.5 flex items-center gap-2">
+                                  <Meter
+                                    label={`${label} week used`}
+                                    value={status.week.usedPercent}
+                                    className="flex-1"
+                                  />
+                                  <span className="text-xs text-muted-foreground tabular-nums">
+                                    Week {Math.round(status.week.usedPercent)}%
+                                  </span>
+                                </span>
+                              ) : null}
                             </span>
                           </DropdownMenuRadioItem>
                         );

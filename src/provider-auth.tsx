@@ -18,6 +18,7 @@ import {
 import { Input } from "@/components/ui/input";
 import { InputGroup, InputGroupAddon, InputGroupButton, InputGroupInput } from "@/components/ui/input-group";
 import { Spinner } from "@/components/ui/spinner";
+import type { UsageWindow } from "@/inspector";
 import { type Agent, agentLabel, type ModelProvider, providerLabel } from "@/types";
 
 export const AUTH_PROVIDERS = {
@@ -135,6 +136,8 @@ export interface ProviderAuth {
   keyHint: string | null;
   cliAuthMethod: "provider" | "apiKey" | null;
   identity: AccountIdentity | null;
+  // The account's own week, when its CLI has cached or reported one.
+  week: UsageWindow | null;
 }
 
 export interface AccountIdentity {
@@ -209,10 +212,12 @@ export function ProviderAuthDescription({
       : status.identity
         ? `Signed in · ${identityText(status.identity)}`
         : "Signed in";
+  // The check says signed in and the account menu names the workspace, so a signed-in row shows who.
+  const signedInAs = !hint && status.cliAuthMethod === "provider" ? status.identity?.email : undefined;
   return (
     <span className="flex min-w-0 items-center gap-1.5" title={text}>
       <Check className="size-3.5 shrink-0" />
-      <span className="truncate">{text}</span>
+      <span className="truncate">{signedInAs || text}</span>
     </span>
   );
 }
