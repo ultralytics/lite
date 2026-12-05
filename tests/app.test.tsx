@@ -544,6 +544,11 @@ describe("app", () => {
       agent: "claude",
       sessionId: claudeId,
     });
+    // A working agent never stops printing, and usage is still read while it does
+    const reads = () => calls.filter(([cmd]) => cmd === "read_usage").length;
+    const read = reads();
+    const working = setInterval(() => void print("\rworking", undefined, claude), 100);
+    await waitFor(() => reads() > read, "usage read while the agent works").finally(() => clearInterval(working));
     ipc.read_usage = () => {
       throw new Error("HTTP 401 Unauthorized");
     };
