@@ -2068,16 +2068,23 @@ function UsagePanel({
     };
   }, [active, asksIdentity, session.account]);
 
-  // Usage is read while it is visible, and again a second after each turn ends, when the harness has
-  // written it. Claude can also switch models mid-turn, and its status line rewrites the local snapshot
-  // 300 ms later, so for Claude any output starts that second. Antigravity rewrites it from its title
-  // command and sends no notification, so it is read the same way; the other harnesses are read once per
-  // finished turn, which Codex marks with a notification and whose read starts an app server.
+  // Usage is read while it is visible, and again as the session works. A working agent redraws several
+  // times a second, so a read follows the first output it has not covered by a fixed wait instead of waiting
+  // for output to stop, which would hold every number still until the turn ends. Claude's status line and
+  // Antigravity's title command rewrite a local snapshot, so theirs is read each second; another harness's
+  // read starts an app server or scans a transcript, so theirs is read each minute, and a second after the
+  // notification that ends a turn. A snapshot trails the output it reports, so output that arrived during
+  // a wait for one is read once more after it.
   useEffect(() => {
     if (!active) return;
     let disposed = false;
     let settle = 0;
+    let unread = false;
+    const snapshot = session.agent === "claude" || session.agent === "gemini";
+    const wait = snapshot ? 1000 : 60_000;
     const read = () => {
+      settle = unread ? window.setTimeout(read, wait) : 0;
+      unread = false;
       setError("");
       void invoke<UsageSnapshot | null>("read_usage", {
         agent: session.agent,
@@ -2100,18 +2107,19 @@ function UsagePanel({
         });
     };
     read();
-    const settled = () => {
+    const unsubscribeOutput = subscribeTerminalOutput(session.id, () => {
+      if (settle) unread = snapshot;
+      else settle = window.setTimeout(read, wait);
+    });
+    const unsubscribeNotifications = subscribeNotifications(session.id, () => {
       window.clearTimeout(settle);
       settle = window.setTimeout(read, 1000);
-    };
-    const unsubscribe =
-      session.agent === "claude" || session.agent === "gemini"
-        ? subscribeTerminalOutput(session.id, settled)
-        : subscribeNotifications(session.id, settled);
+    });
     return () => {
       disposed = true;
       window.clearTimeout(settle);
-      unsubscribe();
+      unsubscribeOutput();
+      unsubscribeNotifications();
     };
   }, [active, onLoad, session.agent, session.provider, session.account, session.id, session.host]);
 
