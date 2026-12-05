@@ -402,7 +402,7 @@ type InspectorTab = (typeof TABS)[number]["value"];
 let inspectorTab: InspectorTab = "git";
 
 // Every optional field arrives from Serde as null, never as a missing key.
-interface UsageWindow {
+export interface UsageWindow {
   label: string;
   usedPercent: number;
   resetsAt: number | null;
@@ -514,7 +514,7 @@ export function SearchInput({
 }
 
 // Capacity gets more urgent as it is spent; all consumers share these tones with status badges.
-function Meter({ label, value, className }: { label: string; value: number; className?: string }) {
+export function Meter({ label, value, className }: { label: string; value: number; className?: string }) {
   const bounded = Math.max(0, Math.min(100, value));
   const tone: SemanticTone = bounded >= 90 ? "error" : bounded >= 75 ? "warning" : "success";
   return <Progress value={bounded} aria-label={label} className={cn(SEMANTIC_PROGRESS_CLASSES[tone], className)} />;

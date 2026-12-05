@@ -988,7 +988,7 @@ fn terminal_sessions_run_reattach_watch_agents_and_exit() {
 }
 
 #[test]
-fn fable_usage_belongs_to_the_active_account() {
+fn claude_week_belongs_to_the_active_account() {
     let mut config: ClaudeConfig = serde_json::from_value(serde_json::json!({
         "oauthAccount": {"accountUuid": "a"},
         "cachedUsageUtilization": {"accountUuid": "a", "utilization": {"limits": [
@@ -998,13 +998,15 @@ fn fable_usage_belongs_to_the_active_account() {
         ]}}
     }))
     .unwrap();
-    let window = fable_usage(&config).unwrap();
+    let window = claude_week(&config, Some("Fable")).unwrap();
     assert_eq!(
         (window.used_percent, window.resets_at),
         (39.0, Some(1796083200))
     );
+    let week = claude_week(&config, None).unwrap();
+    assert_eq!((week.label.as_str(), week.used_percent), ("Week", 64.0));
     config.oauth_account["accountUuid"] = "b".into();
-    assert!(fable_usage(&config).is_none());
+    assert!(claude_week(&config, Some("Fable")).is_none());
 }
 
 // Claude reports through files Lite names for the session, which `read_usage` merges across sessions.

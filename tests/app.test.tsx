@@ -402,7 +402,10 @@ describe("app", () => {
         : [repository("ultralytics", "lite"), repository("me", "notes", "/home/lite/repos/notes")],
     });
     const identity = { email: "dev@example.com", organization: "Ultralytics", plan: "team" };
-    ipc.provider_auth = () => [{ name: "codex", account: null, keyHint: null, cliAuthMethod: "provider", identity }];
+    const week = { label: "Week", usedPercent: 93, resetsAt: null, windowMinutes: 10080 };
+    ipc.provider_auth = () => [
+      { name: "codex", account: null, keyHint: null, cliAuthMethod: "provider", identity, week },
+    ];
     ipc.prepare_repository = ({ owner, name }) => ({
       id: `repo:${owner}/${name}`,
       path: `/home/lite/repos/${name}`,
@@ -417,8 +420,8 @@ describe("app", () => {
     await click(button("New session"));
     await click(byText("GitHubGitHub", "[role=tab]"));
     await waitFor(
-      () => dialog()?.textContent?.includes("Signed in · Ultralytics · Team · dev@example.com"),
-      "the sign-in",
+      () => ["dev@example.com", "93%"].every((part) => dialog()?.textContent?.includes(part)),
+      "the sign-in and its week",
     );
     await click(await enabled("Install Claude Code"));
     expect(await recorded("install_agent", from)).toEqual({ agent: "claude" });
