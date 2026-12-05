@@ -2328,7 +2328,7 @@ fn claude_reports(directory: &Path) -> [Option<(SystemTime, UsageWindow)>; 2] {
 // asks a model's week stands still however much of it is used. Lite asks through the CLI's own control
 // request, at most once a minute for an account: Claude answers a sooner ask from the same cache, and an
 // ask that fails leaves the cache as old as it was. No turn runs, so hooks, MCP servers and a transcript
-// stay out of it.
+// stay out of it, and only an account that is signed in has plan usage to ask about.
 fn refresh_claude_usage<R: Runtime>(app: &AppHandle<R>, account: Option<&str>) -> Option<()> {
     static ASKED: Mutex<BTreeMap<Option<String>, Instant>> = Mutex::new(BTreeMap::new());
     {
@@ -2342,6 +2342,8 @@ fn refresh_claude_usage<R: Runtime>(app: &AppHandle<R>, account: Option<&str>) -
         }
         asked.insert(account, Instant::now());
     }
+    let (_, config) = claude_global_config(app, account)?;
+    config.oauth_account["accountUuid"].as_str()?;
     let mut command = Command::new(resolve_executable("claude")?);
     command
         .args(["-p", "--verbose", "--strict-mcp-config"])
@@ -2365,7 +2367,7 @@ fn refresh_claude_usage<R: Runtime>(app: &AppHandle<R>, account: Option<&str>) -
     let _ = writeln!(child.stdin.take()?, "{request}");
     let started = Instant::now();
     while child.try_wait().ok()?.is_none() {
-        if started.elapsed() > Duration::from_secs(10) {
+        if started.elapsed() > Duration::from_secs(5) {
             let _ = child.kill();
             let _ = child.wait();
             return None;
@@ -2377,23 +2379,11 @@ fn refresh_claude_usage<R: Runtime>(app: &AppHandle<R>, account: Option<&str>) -
 
 // Claude's account-wide limits, for the usage panel and the new-session dialog alike: the five hours and
 // the week, then a model's week. Lite's newest status-line report and Claude's own cache each go stale
-// while the other is refreshed, so the newer week wins. A key saved in Lite runs the default account's
-// sessions, so the subscription's limits are not theirs.
+// while the other is refreshed, so the newer week wins.
 fn claude_limits<R: Runtime>(app: &AppHandle<R>, account: Option<&str>) -> Vec<UsageWindow> {
-    if account.is_none() && saved_api_key(app, "claude", None).is_some() {
-        return Vec::new();
-    }
-    // Only an account that is signed in has plan usage to ask about.
-    let config = || {
-        Some(claude_global_config(app, account)?.1)
-            .filter(|config| config.oauth_account["accountUuid"].is_string())
-    };
-    let mut cache = config();
-    if cache.is_some() && refresh_claude_usage(app, account).is_some() {
-        cache = config();
-    }
+    let cache = claude_global_config(app, account);
     let cached = |model| {
-        let config = cache.as_ref()?;
+        let (_, config) = cache.as_ref()?;
         let fetched = config.cached_usage_utilization["fetchedAtMs"].as_u64()?;
         Some((
             SystemTime::UNIX_EPOCH + Duration::from_millis(fetched),
@@ -4511,9 +4501,10 @@ async fn provider_auth(
                         identity.is_some().then_some(CliAuthMethod::Provider),
                         identity.flatten(),
                     ),
+                    // A key saved in Lite runs the sessions, so the subscription's week is not theirs.
                     claude_limits(&app, account.as_deref())
                         .into_iter()
-                        .find(|window| window.label == "Week"),
+                        .find(|window| hint.is_none() && window.label == "Week"),
                 )
             } else if name == "codex" {
                 with_codex_server(&app, account.as_deref(), true, |server| {
@@ -8676,6 +8667,11 @@ async fn read_usage<R: Runtime>(
     tauri::async_runtime::spawn_blocking(move || {
         match agent.as_str() {
             "claude" | "gemini" => {
+                // Asking Claude can take a second, so it comes before this session's snapshot is read:
+                // a read that waited then never returns older numbers than one that answered before it.
+                if agent == "claude" {
+                    refresh_claude_usage(&app, account.as_deref());
+                }
                 let directory = usage_directory(&app, account.as_deref())?;
                 let path = directory.join(format!("usage-{session_id}.json"));
                 let mut usage = match fs::read(path) {
