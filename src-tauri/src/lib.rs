@@ -982,6 +982,8 @@ pub struct UsageSnapshot {
     context_used_percent: Option<f64>,
     context_window: Option<u64>,
     context_tokens: Option<u64>,
+    // Where on the whole window the CLI compacts the conversation, when that comes before its end.
+    context_compact_percent: Option<f64>,
     cost_usd: Option<f64>,
     lifetime_tokens: Option<u64>,
     banked_resets: Option<u64>,
@@ -2507,7 +2509,7 @@ pub fn capture_claude_activity(path: &str) -> Result<(), String> {
 pub fn capture_claude_status(path: &str, activity_path: &str) -> Result<(), String> {
     let input: serde_json::Value =
         serde_json::from_reader(std::io::stdin()).map_err(|error| error.to_string())?;
-    let snapshot = write_usage_snapshot(&input, path)?;
+    let snapshot = write_usage_snapshot(&input, path, true)?;
     let working = fs::read_dir(activity_path).is_ok_and(|mut entries| entries.next().is_some());
     let activity = if working { "working" } else { "idle" };
     if let Some(percent) = snapshot.context_used_percent {
@@ -2520,7 +2522,11 @@ pub fn capture_claude_status(path: &str, activity_path: &str) -> Result<(), Stri
 
 // Claude's status line and Antigravity's title command share the model and context fields, so one
 // writer keeps the snapshot `read_usage` serves for both.
-fn write_usage_snapshot(input: &serde_json::Value, path: &str) -> Result<UsageSnapshot, String> {
+fn write_usage_snapshot(
+    input: &serde_json::Value,
+    path: &str,
+    claude: bool,
+) -> Result<UsageSnapshot, String> {
     let context = input
         .get("context_window")
         .unwrap_or(&serde_json::Value::Null);
@@ -2584,6 +2590,20 @@ fn write_usage_snapshot(input: &serde_json::Value, path: &str) -> Result<UsageSn
             });
         }
     }
+    // Claude measures `used_percentage` against its auto-compact window, which it does not report, so
+    // the share of the whole window comes from the tokens, and its two shares place the compaction.
+    // Antigravity's percentage is already of the whole window.
+    let reported = context
+        .get("used_percentage")
+        .and_then(serde_json::Value::as_f64);
+    let window = context
+        .get("context_window_size")
+        .and_then(serde_json::Value::as_u64);
+    let share = |tokens: u64| {
+        window
+            .filter(|_| claude)
+            .map(|window| tokens as f64 / window as f64 * 100.0)
+    };
     // Claude reports an effort level only for models that take one, and thinking for every model.
     let thinking = input
         .pointer("/thinking/enabled")
@@ -2601,13 +2621,15 @@ fn write_usage_snapshot(input: &serde_json::Value, path: &str) -> Result<UsageSn
                 .map(str::to_owned)
                 .or_else(|| thinking.map(|_| "on".into())),
         },
-        context_used_percent: context
-            .get("used_percentage")
-            .and_then(serde_json::Value::as_f64),
-        context_window: context
-            .get("context_window_size")
-            .and_then(serde_json::Value::as_u64),
+        context_used_percent: reported
+            .map(|reported| share(input_tokens + output_tokens).unwrap_or(reported)),
+        context_window: window,
         context_tokens: Some(input_tokens + output_tokens),
+        context_compact_percent: reported
+            .zip(share(input_tokens))
+            .and_then(|(reported, whole)| {
+                (whole.round() != reported.round()).then(|| whole / reported * 100.0)
+            }),
         cost_usd: input
             .pointer("/cost/total_cost_usd")
             .and_then(serde_json::Value::as_f64),
@@ -2643,8 +2665,9 @@ pub fn antigravity_title() -> Result<(), String> {
             .unwrap_or_default();
         println!("lite-agy:{id} | {title}");
     }
-    std::env::var("LITE_USAGE_PATH")
-        .map_or(Ok(()), |path| write_usage_snapshot(&input, &path).map(drop))
+    std::env::var("LITE_USAGE_PATH").map_or(Ok(()), |path| {
+        write_usage_snapshot(&input, &path, false).map(drop)
+    })
 }
 
 #[tauri::command]

@@ -1050,18 +1050,22 @@ fn usage_reports_reach_the_page_and_are_deleted_with_the_session() {
         .unwrap()
         .as_secs();
     let snapshot = |input: serde_json::Value, path: PathBuf| {
-        write_usage_snapshot(&input, &path_text(&path)).unwrap()
+        write_usage_snapshot(&input, &path_text(&path), true).unwrap()
     };
     let own = snapshot(
         serde_json::json!({
             "model": { "display_name": "Opus" },
             "effort": { "level": "high" },
-            "context_window": { "total_input_tokens": 1200, "total_output_tokens": 300, "used_percentage": 42.0 },
+            "context_window": { "total_input_tokens": 1200, "total_output_tokens": 300, "used_percentage": 25.0, "context_window_size": 9600 },
             "rate_limits": { "five_hour": { "used_percentage": 10.0, "resets_at": 1 } }
         }),
         directory.join(format!("usage-{id}.json")),
     );
-    assert_eq!(own.context_tokens, Some(1500));
+    // Claude's percentage is of its auto-compact window, so the whole window's share comes from the tokens
+    assert_eq!(
+        (own.context_tokens, own.context_compact_percent),
+        (Some(1500), Some(50.0))
+    );
     snapshot(
         serde_json::json!({
             "thinking": { "enabled": false },
@@ -1078,7 +1082,7 @@ fn usage_reports_reach_the_page_and_are_deleted_with_the_session() {
             report["reasoning"].as_str(),
             report["contextUsedPercent"].as_f64()
         ),
-        (Some("high"), Some(42.0))
+        (Some("high"), Some(15.625))
     );
     let limits: Vec<_> = report["windows"]
         .as_array()

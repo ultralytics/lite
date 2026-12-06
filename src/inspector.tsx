@@ -416,6 +416,7 @@ interface UsageSnapshot {
   contextUsedPercent: number | null;
   contextWindow: number | null;
   contextTokens: number | null;
+  contextCompactPercent: number | null;
   costUsd: number | null;
   lifetimeTokens: number | null;
   bankedResets: number | null;
@@ -2216,11 +2217,24 @@ function UsagePanel({
                     ) : null}
                   </p>
                   {usage.contextUsedPercent != null ? (
-                    <Meter
-                      label="Context used"
-                      value={usage.contextUsedPercent}
-                      className="mt-3 [&_[data-slot=progress-track]]:h-2"
-                    />
+                    <div
+                      className="relative mt-3"
+                      title={
+                        usage.contextCompactPercent != null ? "Claude compacts the conversation at the mark" : undefined
+                      }
+                    >
+                      <Meter
+                        label="Context used"
+                        value={usage.contextUsedPercent}
+                        className="[&_[data-slot=progress-track]]:h-2"
+                      />
+                      {usage.contextCompactPercent != null ? (
+                        <span
+                          className="absolute -inset-y-0.5 w-0.5 -translate-x-1/2 rounded-full bg-foreground"
+                          style={{ left: `${usage.contextCompactPercent}%` }}
+                        />
+                      ) : null}
+                    </div>
                   ) : null}
                   <p className="mt-2 flex text-xs text-muted-foreground tabular-nums">
                     {usage.contextWindow && usage.contextTokens != null ? (
