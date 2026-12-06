@@ -1243,8 +1243,8 @@ export function NewSessionDialog({
           card ? "p-5 sm:max-w-xs" : "p-0 sm:h-[min(45rem,calc(100dvh-2rem))] sm:max-w-4xl",
         )}
       >
-        {/* While a session starts, the dialog becomes its progress card. The choices stay mounted, so a
-            failed step brings them back as they were, with the error. */}
+        {/* Once a start has been under way for a moment, the dialog becomes its progress card. The choices
+            stay mounted, so a failed step brings them back as they were, with the error. */}
         <form
           onSubmit={submit}
           onKeyDown={numberKey}
