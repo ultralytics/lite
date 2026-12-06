@@ -2592,13 +2592,18 @@ fn write_usage_snapshot(
     }
     // Claude measures `used_percentage` against its auto-compact window, which it does not report, so
     // the share of the whole window comes from the tokens, and its two shares place the compaction.
+    // Antigravity's percentage is already of the whole window.
     let reported = context
         .get("used_percentage")
         .and_then(serde_json::Value::as_f64);
     let window = context
         .get("context_window_size")
         .and_then(serde_json::Value::as_u64);
-    let share = |tokens: u64| window.map(|window| tokens as f64 / window as f64 * 100.0);
+    let share = |tokens: u64| {
+        window
+            .filter(|_| claude)
+            .map(|window| tokens as f64 / window as f64 * 100.0)
+    };
     // Claude reports an effort level only for models that take one, and thinking for every model.
     let thinking = input
         .pointer("/thinking/enabled")
@@ -2621,7 +2626,6 @@ fn write_usage_snapshot(
         context_window: window,
         context_tokens: Some(input_tokens + output_tokens),
         context_compact_percent: reported
-            .filter(|_| claude)
             .zip(share(input_tokens))
             .and_then(|(reported, whole)| {
                 (whole.round() != reported.round()).then(|| whole / reported * 100.0)
