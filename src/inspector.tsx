@@ -2217,7 +2217,12 @@ function UsagePanel({
                     ) : null}
                   </p>
                   {usage.contextUsedPercent != null ? (
-                    <div className="relative mt-3">
+                    <div
+                      className="relative mt-3"
+                      title={
+                        usage.contextCompactPercent != null ? "Claude compacts the conversation at the mark" : undefined
+                      }
+                    >
                       <Meter
                         label="Context used"
                         value={usage.contextUsedPercent}
@@ -2225,7 +2230,6 @@ function UsagePanel({
                       />
                       {usage.contextCompactPercent != null ? (
                         <span
-                          title="Auto-compact"
                           className="absolute -inset-y-0.5 w-0.5 -translate-x-1/2 rounded-full bg-foreground"
                           style={{ left: `${usage.contextCompactPercent}%` }}
                         />

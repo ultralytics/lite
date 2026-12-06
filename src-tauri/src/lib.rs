@@ -2509,7 +2509,7 @@ pub fn capture_claude_activity(path: &str) -> Result<(), String> {
 pub fn capture_claude_status(path: &str, activity_path: &str) -> Result<(), String> {
     let input: serde_json::Value =
         serde_json::from_reader(std::io::stdin()).map_err(|error| error.to_string())?;
-    let snapshot = write_usage_snapshot(&input, path)?;
+    let snapshot = write_usage_snapshot(&input, path, true)?;
     let working = fs::read_dir(activity_path).is_ok_and(|mut entries| entries.next().is_some());
     let activity = if working { "working" } else { "idle" };
     if let Some(percent) = snapshot.context_used_percent {
@@ -2522,7 +2522,11 @@ pub fn capture_claude_status(path: &str, activity_path: &str) -> Result<(), Stri
 
 // Claude's status line and Antigravity's title command share the model and context fields, so one
 // writer keeps the snapshot `read_usage` serves for both.
-fn write_usage_snapshot(input: &serde_json::Value, path: &str) -> Result<UsageSnapshot, String> {
+fn write_usage_snapshot(
+    input: &serde_json::Value,
+    path: &str,
+    claude: bool,
+) -> Result<UsageSnapshot, String> {
     let context = input
         .get("context_window")
         .unwrap_or(&serde_json::Value::Null);
@@ -2587,7 +2591,7 @@ fn write_usage_snapshot(input: &serde_json::Value, path: &str) -> Result<UsageSn
         }
     }
     // Claude measures `used_percentage` against its auto-compact window, which it does not report, so
-    // the share of the whole window comes from the tokens, and the two shares place the compaction.
+    // the share of the whole window comes from the tokens, and its two shares place the compaction.
     let reported = context
         .get("used_percentage")
         .and_then(serde_json::Value::as_f64);
@@ -2617,6 +2621,7 @@ fn write_usage_snapshot(input: &serde_json::Value, path: &str) -> Result<UsageSn
         context_window: window,
         context_tokens: Some(input_tokens + output_tokens),
         context_compact_percent: reported
+            .filter(|_| claude)
             .zip(share(input_tokens))
             .and_then(|(reported, whole)| {
                 (whole.round() != reported.round()).then(|| whole / reported * 100.0)
@@ -2656,8 +2661,9 @@ pub fn antigravity_title() -> Result<(), String> {
             .unwrap_or_default();
         println!("lite-agy:{id} | {title}");
     }
-    std::env::var("LITE_USAGE_PATH")
-        .map_or(Ok(()), |path| write_usage_snapshot(&input, &path).map(drop))
+    std::env::var("LITE_USAGE_PATH").map_or(Ok(()), |path| {
+        write_usage_snapshot(&input, &path, false).map(drop)
+    })
 }
 
 #[tauri::command]

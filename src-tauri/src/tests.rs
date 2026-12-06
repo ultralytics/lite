@@ -1050,7 +1050,7 @@ fn usage_reports_reach_the_page_and_are_deleted_with_the_session() {
         .unwrap()
         .as_secs();
     let snapshot = |input: serde_json::Value, path: PathBuf| {
-        write_usage_snapshot(&input, &path_text(&path)).unwrap()
+        write_usage_snapshot(&input, &path_text(&path), true).unwrap()
     };
     let own = snapshot(
         serde_json::json!({
