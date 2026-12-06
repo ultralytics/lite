@@ -1783,8 +1783,9 @@ function App() {
   const layout = useRef<HTMLDivElement>(null);
   const sidebarPanel = useRef<PanelImperativeHandle>(null);
   const inspectorPanel = useRef<PanelImperativeHandle>(null);
-  // The browse URL of the selected folder's origin, empty when it has none or Lite cannot open it.
-  const [remote, setRemote] = useState("");
+  // The browse URL of each folder's origin by root, empty when it has none or Lite cannot open it. A
+  // folder's last answer stays up while it is asked again.
+  const [remotes, setRemotes] = useState<Record<string, string>>({});
   const [theme, setTheme] = useState<Theme>(initialTheme);
   const [version, setVersion] = useState("");
   // Undefined until asked: an empty string is a release, anything else is the commit it was built from.
@@ -2590,18 +2591,12 @@ function App() {
   // Which repository a folder was cloned from is a fact about the folder, so it is asked for once when
   // the selection changes and never watched.
   const rootId = selected?.rootId ?? "";
+  const remote = remotes[rootId] ?? "";
   useEffect(() => {
-    setRemote("");
     if (!rootId) return;
-    let cancelled = false;
     void invoke<string | null>("git_remote", { rootId })
-      .then((url) => {
-        if (!cancelled) setRemote(url ?? "");
-      })
+      .then((url) => setRemotes((current) => ({ ...current, [rootId]: url ?? "" })))
       .catch(() => {});
-    return () => {
-      cancelled = true;
-    };
   }, [rootId]);
 
   async function signIn({ agent, account }: SignInTarget) {

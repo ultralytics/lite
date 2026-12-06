@@ -465,9 +465,10 @@ function timeUntil(seconds: number) {
   return `${wait ? `in ${wait}` : "now"} · ${dayAndTime(seconds)}`;
 }
 
+// A wait that is over at once is never announced: the label fades in only for one still under way.
 function Loading({ label }: { label: string }) {
   return (
-    <div className="flex items-center gap-2 p-3 text-sm text-muted-foreground">
+    <div className="flex animate-in items-center gap-2 p-3 text-sm text-muted-foreground delay-200 fill-mode-both fade-in">
       <Spinner />
       {label}
     </div>
@@ -982,6 +983,7 @@ function FileViewer({
   source,
   draft,
   baseline,
+  revision,
   error,
   loading,
   saving,
@@ -997,6 +999,7 @@ function FileViewer({
   source: string;
   draft: string;
   baseline: string | null;
+  revision: number;
   error: string;
   loading: boolean;
   saving: boolean;
@@ -1118,6 +1121,7 @@ function FileViewer({
           <TabsContent value="source" keepMounted className="min-h-0 overflow-hidden">
             <Suspense fallback={<Loading label="Highlighting source…" />}>
               <SourceEditor
+                key={revision}
                 find={find}
                 path={entry.path}
                 source={draft}
@@ -1215,35 +1219,39 @@ function FilesPanel({
   const [draft, setDraft] = useState(cached?.draft ?? "");
   const [baseline, setBaseline] = useState<string | null>(cached?.baseline ?? null);
   const [error, setError] = useState("");
-  const [loading, setLoading] = useState(Boolean(cached && !cached.saving && cached.draft === cached.source));
+  const [loading, setLoading] = useState(false);
+  const [revision, setRevision] = useState(0);
   const [saving, setSaving] = useState(Boolean(cached?.saving));
   const [saveError, setSaveError] = useState(cached?.saveError ?? "");
   const [query, setQuery] = useState("");
   const request = useRef(0);
 
   const openFile = useCallback(
-    async (entry: FileEntry) => {
+    // A file a returning panel already shows is read again in place: its contents stay up meanwhile, and
+    // an edit made since supersedes the read.
+    async (entry: FileEntry, shown?: string) => {
       const id = ++request.current;
       setSelected(entry);
-      setSource("");
-      setDraft("");
-      setBaseline(null);
+      if (shown === undefined) {
+        setSource("");
+        setDraft("");
+        setBaseline(null);
+      }
       setError("");
       setSaveError("");
-      setLoading(true);
+      setLoading(shown === undefined);
       try {
         const { contents, baseline } = await invoke<TextFile>("read_text_file", { rootId, path: entry.path });
         if (request.current === id) {
           setSource(contents);
           setDraft(contents);
           setBaseline(baseline);
+          // The editor reads its file once, so contents that changed on disk open it again.
+          if (contents !== shown) setRevision((revision) => revision + 1);
           fileEditorsBySession.set(sessionId, { rootId, selected: entry, source: contents, draft: contents, baseline });
         }
       } catch (reason) {
-        if (request.current === id) {
-          setSource("");
-          setError(String(reason));
-        }
+        if (request.current === id) setError(String(reason));
       } finally {
         if (request.current === id) setLoading(false);
       }
@@ -1263,7 +1271,7 @@ function FilesPanel({
     if (cached?.saving) void cached.saving.then(sync);
     else {
       sync();
-      if (cached && cached.draft === cached.source) void openFile(cached.selected);
+      if (cached && cached.draft === cached.source) void openFile(cached.selected, cached.source);
     }
     return () => {
       request.current++;
@@ -1314,6 +1322,7 @@ function FilesPanel({
   }
 
   function changeDraft(contents: string) {
+    request.current++;
     setDraft(contents);
     const editor = fileEditorsBySession.get(sessionId);
     if (editor) editor.draft = contents;
@@ -1337,6 +1346,7 @@ function FilesPanel({
           source={source}
           draft={draft}
           baseline={baseline}
+          revision={revision}
           error={error}
           loading={loading}
           saving={saving}
@@ -1714,10 +1724,15 @@ function RepositorySection({
   );
 }
 
+// What each session's panels last read, so a panel opens on it while it is read again.
 const usageCache = new Map<string, UsageSnapshot | null>();
+const gitStatusCache = new Map<string, { rootId: string; status: GitStatus | null }>();
+// Who each Claude account last said it is signed in as.
+const claudeIdentities = new Map<string | undefined, AccountIdentity | null>();
 
 export function clearInspectorCache(sessionId: string) {
   usageCache.delete(sessionId);
+  gitStatusCache.delete(sessionId);
   fileEditorsBySession.delete(sessionId);
   const sessions = JSON.parse(localStorage.getItem(GITHUB_ITEMS_KEY) ?? "{}") as Record<string, GitHubItem[]>;
   delete sessions[sessionId];
@@ -1752,7 +1767,10 @@ function GitPanel({
   onLoad: (tab: InspectorTab) => void;
 }) {
   const [references, setReferences] = useState(() => namedInSession(sessionId, remote));
-  const [status, setStatus] = useState<GitStatus | null>();
+  const [status, setStatus] = useState(() => {
+    const cached = gitStatusCache.get(sessionId);
+    return cached?.rootId === rootId ? cached.status : undefined;
+  });
   const [items, setItems] = useState<GitHubItem[]>(() => sessionGitHubItems(sessionId));
   const [loadingUrls, setLoadingUrls] = useState(() =>
     mergeGitHubItems(
@@ -1921,20 +1939,22 @@ function GitPanel({
     setError("");
     void invoke<GitStatus | null>("git_status", { rootId })
       .then((status) => {
-        if (!disposed) setStatus(status);
+        if (!disposed) {
+          gitStatusCache.set(sessionId, { rootId, status });
+          setStatus(status);
+        }
       })
       .catch((reason) => {
         if (!disposed) setError(String(reason));
+      })
+      .finally(() => {
+        if (!disposed) onLoad("git");
       });
     refreshDiff();
     return () => {
       disposed = true;
     };
-  }, [active, rootId]);
-
-  useEffect(() => {
-    if (status !== undefined || error) onLoad("git");
-  }, [error, onLoad, status]);
+  }, [active, onLoad, rootId, sessionId]);
 
   const removedRepositories = new Set(
     [...removedGitHubItems(sessionId)].map((item) => item.slice(0, item.lastIndexOf("#"))),
@@ -2049,18 +2069,19 @@ function UsagePanel({
   const [usage, setUsage] = useState<UsageSnapshot | null | undefined>(() => usageCache.get(session.id));
   const [error, setError] = useState("");
   // Who the account a Claude session's limits belong to is signed in as, asked each time the panel shows.
-  // The last answer stays up while the next is asked, unless it was about another account. A shell's own
-  // Claude may run on any account, so only a Claude session is asked.
-  const [known, setKnown] = useState<{ account?: string; identity: AccountIdentity | null }>();
+  // The account's last answer stays up while the next is asked. A shell's own Claude may run on any
+  // account, so only a Claude session is asked.
+  const [known, setKnown] = useState(() => claudeIdentities.get(session.account));
   const asksIdentity = session.agent === "claude" && !fromShell && !session.host;
-  const identity = asksIdentity && known && known.account === session.account ? known.identity : usage?.identity;
+  const identity = asksIdentity && known !== undefined ? known : usage?.identity;
   useEffect(() => {
     if (!active || !asksIdentity) return;
     let disposed = false;
     const account = session.account;
     void invoke<AccountIdentity | null>("claude_account", { account })
       .then((next) => {
-        if (!disposed) setKnown({ account, identity: next });
+        claudeIdentities.set(account, next);
+        if (!disposed) setKnown(next);
       })
       .catch(() => {});
     return () => {
