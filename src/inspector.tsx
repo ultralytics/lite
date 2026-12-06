@@ -1228,7 +1228,7 @@ function FilesPanel({
 
   const openFile = useCallback(
     // A file a returning panel already shows is read again in place: its contents stay up meanwhile, and
-    // give way to the read only if no edit was made since.
+    // give way to the read only if no edit or save was made since.
     async (entry: FileEntry, shown?: string) => {
       const id = ++request.current;
       setSelected(entry);
@@ -1242,7 +1242,8 @@ function FilesPanel({
       setLoading(shown === undefined);
       try {
         const { contents, baseline } = await invoke<TextFile>("read_text_file", { rootId, path: entry.path });
-        if (request.current === id && (shown === undefined || fileEditorsBySession.get(sessionId)?.draft === shown)) {
+        const editor = fileEditorsBySession.get(sessionId);
+        if (request.current === id && (shown === undefined || (editor?.draft === shown && !editor.saving))) {
           setSource(contents);
           setDraft(contents);
           setBaseline(baseline);
@@ -1945,16 +1946,15 @@ function GitPanel({
       })
       .catch((reason) => {
         if (!disposed) setError(String(reason));
+      })
+      .finally(() => {
+        if (!disposed) onLoad("git");
       });
     refreshDiff();
     return () => {
       disposed = true;
     };
-  }, [active, rootId, sessionId]);
-
-  useEffect(() => {
-    if (status !== undefined || error) onLoad("git");
-  }, [error, onLoad, status]);
+  }, [active, onLoad, rootId, sessionId]);
 
   const removedRepositories = new Set(
     [...removedGitHubItems(sessionId)].map((item) => item.slice(0, item.lastIndexOf("#"))),
