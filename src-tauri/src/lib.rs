@@ -4344,13 +4344,15 @@ struct AccountIdentity {
     plan: Option<String>,
 }
 
-// Claude Code reports its own sign-in, per config folder, so a named account is asked the same way as
-// the default one and Lite never looks where either keeps its credentials. Signed in through a key, Claude
-// names no one, so the identity inside is only there for an account sign-in.
-fn claude_identity(app: &AppHandle, account: Option<&str>) -> Option<Option<AccountIdentity>> {
+// What one of Claude's commands for scripts prints, asked as the account's sessions run.
+fn claude_json<R: Runtime>(
+    app: &AppHandle<R>,
+    account: Option<&str>,
+    arguments: &[&str],
+) -> Option<serde_json::Value> {
     let mut command = Command::new(resolve_executable("claude")?);
     command
-        .args(["auth", "status", "--json"])
+        .args(arguments)
         .env("PATH", user_path()?)
         .stdin(Stdio::null())
         .stderr(Stdio::null());
@@ -4360,8 +4362,15 @@ fn claude_identity(app: &AppHandle, account: Option<&str>) -> Option<Option<Acco
             provider_home(app, "claude", Some(account)).ok()?,
         );
     }
+    serde_json::from_slice(&command.output().ok()?.stdout).ok()
+}
+
+// Claude Code reports its own sign-in, per config folder, so a named account is asked the same way as
+// the default one and Lite never looks where either keeps its credentials. Signed in through a key, Claude
+// names no one, so the identity inside is only there for an account sign-in.
+fn claude_identity(app: &AppHandle, account: Option<&str>) -> Option<Option<AccountIdentity>> {
     // Signed out exits with an error, still printing the same summary.
-    let status: serde_json::Value = serde_json::from_slice(&command.output().ok()?.stdout).ok()?;
+    let status = claude_json(app, account, &["auth", "status", "--json"])?;
     let text = |key: &str| status[key].as_str().map(str::to_owned);
     (status["loggedIn"] == true).then(|| {
         let plan = text("subscriptionType");
@@ -5130,13 +5139,6 @@ fn agent_command<R: Runtime>(
     if let Some(home) = account_home {
         let (variable, _) = provider_home_parts(agent).ok_or("Unknown session type")?;
         command.env(variable, home);
-        // Lite's `--settings` always follows, ending this option's list of files.
-        if agent == "claude"
-            && let Some((config, contents)) = claude_global_config(app, None)
-            && contents.mcp_servers.is_object()
-        {
-            command.args(["--mcp-config", &path_text(&config)]);
-        }
     }
     let key = api_key_env(agent, provider)
         .filter(|_| launch.account.is_none())
@@ -6258,6 +6260,25 @@ async fn spawn_session<R: Runtime>(
     if let Some(mut session) = stale {
         stop_pty(&mut session)?;
     }
+    // Claude opens a conversation it is still running in the background on a bare `--resume` and
+    // refuses one that configures the session, as Lite's settings, prompt and flags all do. That
+    // session keeps what its first launch gave it, and was never interrupted to be told to continue.
+    let background = resume && !signing_in && agent == "claude" && ssh.is_none() && {
+        let (app, account) = (app.clone(), account.clone());
+        let id = provider_session_id.clone().unwrap_or(session_id.clone());
+        tauri::async_runtime::spawn_blocking(move || {
+            claude_json(&app, account.as_deref(), &["agents", "--json"])
+                .as_ref()
+                .and_then(serde_json::Value::as_array)
+                .is_some_and(|sessions| {
+                    sessions.iter().any(|session| {
+                        session["kind"] == "background" && session["sessionId"] == id
+                    })
+                })
+        })
+        .await
+        .unwrap_or(false)
+    };
 
     let remote_sessions = if (agent == "codex"
         || (agent == "kimi" && provider_session_id.is_some()))
@@ -6354,7 +6375,15 @@ async fn spawn_session<R: Runtime>(
     } else {
         agent_command(&app, &launch)?
     };
-    if ssh.is_none() && !signing_in && agent == "claude" {
+    if ssh.is_none() && !signing_in && agent == "claude" && !background {
+        // A named account brings the default account's MCP servers. Lite's `--settings` always
+        // follows, ending this option's list of files.
+        if account.is_some()
+            && let Some((config, contents)) = claude_global_config(&app, None)
+            && contents.mcp_servers.is_object()
+        {
+            command.args(["--mcp-config", &path_text(&config)]);
+        }
         let settings = claude_settings(&app, account.as_deref(), &session_id, &run_id)?;
         command.args(["--settings", &path_text(&settings)]);
         if let Some(prompt) = initial_prompt {
@@ -6363,7 +6392,7 @@ async fn spawn_session<R: Runtime>(
     }
     // The user's flags come last, so a `--` or a flag taking several values cannot swallow the resume
     // id, settings, or prompt that Lite passes before them.
-    if ssh.is_none() {
+    if ssh.is_none() && !background {
         command.args(&flags);
     }
     configure_session_command(
