@@ -1485,6 +1485,7 @@ export function NewSessionDialog({
                           size="icon"
                           tooltip="Browse"
                           aria-label="Browse for a folder"
+                          disabled={busy}
                           onClick={() => void chooseFolder()}
                         >
                           <FolderOpen />

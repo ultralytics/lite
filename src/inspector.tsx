@@ -1228,7 +1228,7 @@ function FilesPanel({
 
   const openFile = useCallback(
     // A file a returning panel already shows is read again in place: its contents stay up meanwhile, and
-    // give way to the read only if no edit or save was made since.
+    // an edit made since supersedes the read.
     async (entry: FileEntry, shown?: string) => {
       const id = ++request.current;
       setSelected(entry);
@@ -1242,8 +1242,7 @@ function FilesPanel({
       setLoading(shown === undefined);
       try {
         const { contents, baseline } = await invoke<TextFile>("read_text_file", { rootId, path: entry.path });
-        const editor = fileEditorsBySession.get(sessionId);
-        if (request.current === id && (shown === undefined || (editor?.draft === shown && !editor.saving))) {
+        if (request.current === id) {
           setSource(contents);
           setDraft(contents);
           setBaseline(baseline);
@@ -1323,6 +1322,7 @@ function FilesPanel({
   }
 
   function changeDraft(contents: string) {
+    request.current++;
     setDraft(contents);
     const editor = fileEditorsBySession.get(sessionId);
     if (editor) editor.draft = contents;
