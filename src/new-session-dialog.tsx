@@ -298,9 +298,13 @@ export function NewSessionDialog({
     place: string;
     steps: [running: string, done: string][];
     done: number;
+    // A start with nothing to clone or create is over before its card could be read, so the card takes
+    // the dialog's place only once a start has been under way for a moment.
+    shown?: boolean;
     // Why the step after the done ones failed; the card stays up with it until the user goes back.
     error?: string;
   }>();
+  const card = Boolean(launching?.shown || launching?.error);
   const advance = () => setLaunching((current) => current && { ...current, done: current.done + 1 });
   const [error, setError] = useState("");
   // Undefined while checking, null outside a repository, otherwise the repository's main checkout.
@@ -365,6 +369,8 @@ export function NewSessionDialog({
     if (!isOpen) return;
     let disposed = false;
     setError("");
+    // The last launch keeps its place while the dialog closes, so it is cleared for the next opening.
+    setLaunching(undefined);
     setAvailability({});
     setAuth(undefined);
     setFound(undefined);
@@ -620,7 +626,6 @@ export function NewSessionDialog({
 
   function changeOpen(open: boolean) {
     if (!open && (installing || (launching && !launching.error))) return;
-    if (!open) setLaunching(undefined);
     if (!open && directory) {
       void invoke("revoke_directory", { rootId: directory.id });
       setDirectory(undefined);
@@ -647,6 +652,7 @@ export function NewSessionDialog({
       await invoke("check_session_flags", { agent: choice.agent, flags: sessionFlags });
       advance();
     };
+    const reveal = window.setTimeout(() => setLaunching((current) => current && { ...current, shown: true }), 400);
     try {
       let place: DirectoryGrant;
       let worktree = false;
@@ -755,9 +761,10 @@ export function NewSessionDialog({
       setBranch("");
       setFlags("");
       onOpenChange(false);
-      setLaunching(undefined);
     } catch (reason) {
       setLaunching((current) => (current ? { ...current, error: String(reason) } : current));
+    } finally {
+      window.clearTimeout(reveal);
     }
   }
 
@@ -1229,15 +1236,19 @@ export function NewSessionDialog({
     <Dialog open={isOpen} onOpenChange={changeOpen}>
       <DialogContent
         initialFocus={() => searchRef.current ?? folderRef.current ?? true}
-        showCloseButton={!launching || Boolean(launching.error)}
-        className={launching ? "gap-0 p-5 sm:max-w-xs" : "gap-0 p-0 sm:h-[min(45rem,calc(100dvh-2rem))] sm:max-w-4xl"}
+        showCloseButton={!card || Boolean(launching?.error)}
+        // The dialog's two sizes swap at once rather than easing between them through a cropped form.
+        className={cn(
+          "gap-0 transition-none",
+          card ? "p-5 sm:max-w-xs" : "p-0 sm:h-[min(45rem,calc(100dvh-2rem))] sm:max-w-4xl",
+        )}
       >
         {/* While a session starts, the dialog becomes its progress card. The choices stay mounted, so a
             failed step brings them back as they were, with the error. */}
         <form
           onSubmit={submit}
           onKeyDown={numberKey}
-          className={cn("flex min-h-0 min-w-0 flex-1 flex-col", launching && "hidden")}
+          className={cn("flex min-h-0 min-w-0 flex-1 flex-col", card && "hidden")}
         >
           <button type="submit" className="sr-only" tabIndex={-1} aria-hidden="true" />
           <DialogHeader className="px-5 pt-4 pb-3">
@@ -1701,7 +1712,7 @@ export function NewSessionDialog({
             </span>
           </div>
         </form>
-        {launching ? (
+        {launching && card ? (
           <div role="status" aria-live="polite" className="space-y-4">
             <div className="flex items-center gap-3">
               <Tile className="size-10">
