@@ -6250,7 +6250,8 @@ async fn spawn_session<R: Runtime>(
         stop_pty(&mut session)?;
     }
     // Claude opens a conversation it is still running in the background on a bare `--resume` and
-    // refuses one that configures the session, as Lite's settings, prompt and flags all do.
+    // refuses one that configures the session, as Lite's settings, prompt and flags all do. One it
+    // lists without a process has stopped running, and resumes as any other does.
     let id = provider_session_id.as_deref().unwrap_or(&session_id);
     let background = resume
         && agent == "claude"
@@ -6262,7 +6263,11 @@ async fn spawn_session<R: Runtime>(
             })
             .into_iter()
             .flatten()
-            .any(|session| session["kind"] == "background" && session["sessionId"] == id);
+            .any(|session| {
+                session["kind"] == "background"
+                    && session["pid"].is_number()
+                    && session["sessionId"] == id
+            });
 
     let remote_sessions = if (agent == "codex"
         || (agent == "kimi" && provider_session_id.is_some()))
