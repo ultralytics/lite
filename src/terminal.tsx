@@ -27,6 +27,13 @@ import { IS_MAC, matchesShortcut } from "@/shortcuts";
 import type { Theme } from "@/theme";
 import type { Agent, FileEntry } from "@/types";
 
+// The pinned addon uses this option for its own automatic refresh, but omits it from its declarations.
+declare module "@xterm/addon-search" {
+  interface SearchAddon {
+    findNext(term: string, searchOptions: ISearchOptions, internalOptions: { noScroll: boolean }): boolean;
+  }
+}
+
 const ACKNOWLEDGE_BYTES = 64 * 1024;
 const SEARCH_HIGHLIGHT_LIMIT = 5000;
 const countFormat = new Intl.NumberFormat();
@@ -45,6 +52,12 @@ function searchOptions(theme: Theme): ISearchOptions {
       activeMatchColorOverviewRuler: "#9a6700",
     },
   };
+}
+
+function refreshSearch(searchAddon: SearchAddon, query: string, theme: Theme) {
+  // Rebuild highlights and keep the selected match without moving the viewport.
+  searchAddon.clearDecorations();
+  searchAddon.findNext(query, { ...searchOptions(theme), incremental: true }, { noScroll: true });
 }
 
 // Surface colors follow the app tokens; ANSI colors follow GitHub light and dark, matching the code preview.
@@ -549,14 +562,6 @@ export function TerminalView({
     // never do. Refresh at a bounded rate while it writes; the addon's own timer handles the final pass.
     let searchRefresh = 0;
     let outputRefresh = 0;
-    const refreshSearch = () => {
-      const query = searchQueryRef.current;
-      if (!query) return;
-      // Clearing decorations leaves xterm's selection in place, so the addon rebuilds highlights and
-      // reselects that same match directly instead of replaying every earlier match.
-      searchAddon.clearDecorations();
-      searchAddon.findNext(query, { ...searchOptions(themeRef.current), incremental: true });
-    };
     const rememberOutput = () => outputRef.current(renderedOutput(terminal), readTerminalStream(sessionId));
     const parsed = terminal.onWriteParsed(() => {
       notifyTerminalOutput(sessionId);
@@ -571,7 +576,8 @@ export function TerminalView({
       if (!searchRefresh)
         searchRefresh = window.setTimeout(() => {
           searchRefresh = 0;
-          refreshSearch();
+          const query = searchQueryRef.current;
+          if (query) refreshSearch(searchAddon, query, themeRef.current);
         }, 200);
     });
     // Lite stops reading the session once the page falls behind, so drawn output is reported back,
@@ -763,10 +769,7 @@ export function TerminalView({
       ? { ...themes[theme], selectionBackground: searchHighlights[theme].active }
       : themes[theme];
     const searchAddon = searchAddonRef.current;
-    if (query && searchAddon) {
-      searchAddon.clearDecorations();
-      searchAddon.findNext(query, { ...searchOptions(theme), incremental: true });
-    }
+    if (query && searchAddon) refreshSearch(searchAddon, query, theme);
   }, [theme]);
 
   useEffect(() => {

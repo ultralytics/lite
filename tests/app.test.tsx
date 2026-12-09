@@ -3,7 +3,8 @@
 // High-level tests of the app tests/setup.ts mounts: real React and components, native commands answered at the
 // Tauri IPC boundary. Each test is one flow a person walks; later flows continue from the state earlier ones left.
 
-import { describe, expect, test } from "bun:test";
+import { describe, expect, spyOn, test } from "bun:test";
+import { Terminal } from "@xterm/xterm";
 import { IS_MAC } from "../src/shortcuts";
 import { calls, ipc } from "./setup";
 
@@ -299,10 +300,19 @@ describe("app", () => {
   });
 
   test("the terminal finds output, zooms, and pastes images and dropped files", async () => {
-    await print("alpha beta\r\nalpha gamma\r\n", "alpha gamma");
+    await print(`alpha beta\r\nalpha gamma\r\n${"padding\r\n".repeat(100)}end of history\r\n`, "end of history");
     const find = await terminalFind();
     await type(find, "alpha");
     await waitFor(() => matches().includes(" / 2"), "two matches");
+    pane().querySelector<HTMLButtonElement>("[data-terminal-scroll-bottom]")?.click();
+    const scroll = spyOn(Terminal.prototype, "scrollLines");
+    try {
+      await print("alpha live\r\n", "alpha live");
+      await waitFor(() => matches().includes(" / 3"), "the live match to be counted");
+      expect(scroll).not.toHaveBeenCalled();
+    } finally {
+      scroll.mockRestore();
+    }
     keydown(find, "Enter");
     keydown(find, "ArrowUp");
     await click(button("Previous match"));
