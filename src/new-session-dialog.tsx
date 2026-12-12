@@ -1236,6 +1236,8 @@ export function NewSessionDialog({
     <Dialog open={isOpen} onOpenChange={changeOpen}>
       <DialogContent
         initialFocus={() => searchRef.current ?? folderRef.current ?? true}
+        // A successful launch hands focus to the terminal. Only cancellation returns it to the opener.
+        finalFocus={!launching || Boolean(launching.error)}
         showCloseButton={!card || Boolean(launching?.error)}
         // The dialog's two sizes swap at once rather than easing between them through a cropped form.
         className={cn(

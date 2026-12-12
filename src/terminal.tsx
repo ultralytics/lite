@@ -7,7 +7,7 @@ import { type ISearchOptions, SearchAddon } from "@xterm/addon-search";
 import { Unicode11Addon } from "@xterm/addon-unicode11";
 import { type IBufferLine, type ILink, type ITheme, Terminal } from "@xterm/xterm";
 import { ArrowDownToLine, ChevronDown, ChevronUp, Search, X } from "lucide-react";
-import { useEffect, useRef, useState } from "react";
+import { type RefObject, useEffect, useRef, useState } from "react";
 import "@xterm/xterm/css/xterm.css";
 
 import { Button } from "@/components/ui/button";
@@ -23,7 +23,7 @@ import {
   subscribeOutput,
   writeSession,
 } from "@/output-store";
-import { IS_MAC, matchesShortcut } from "@/shortcuts";
+import { eventCombo, IS_MAC, matchesShortcut } from "@/shortcuts";
 import type { Theme } from "@/theme";
 import type { Agent, FileEntry } from "@/types";
 
@@ -287,7 +287,7 @@ function inlineMarkdown({ text, styles, table }: Line) {
 
 // The CLIs draw Markdown as styled cells and break a paragraph wherever its next word stops fitting, so a
 // row rejoins the one above it when that row had no room left for the row's first word.
-function selectedLines(terminal: Terminal) {
+function selectedLines(terminal: Terminal, selection: string) {
   const range = terminal.getSelectionPosition();
   const rows: Line[] = [];
   let read = "";
@@ -346,7 +346,7 @@ function selectedLines(terminal: Terminal) {
   }
   // A column selection reads differently, and xterm's own copy keeps its shape. xterm keeps the spaces a
   // CLI drew at the end of a row, so trailing space is not compared.
-  if (read.replace(/\u00a0/g, " ") !== terminal.getSelection().replace(/[^\S\n]+$/gm, "")) return [];
+  if (read.replace(/\u00a0/g, " ") !== selection.replace(/[^\S\n]+$/gm, "")) return [];
   // A table is every row of its run indented at least as far as its borders, including Codex's rows that
   // draw none, while a list item that introduces a nested table sits to its left.
   const indentOf = (row: Line) => row.text.length - row.text.trimStart().length;
@@ -384,9 +384,11 @@ function selectedLines(terminal: Terminal) {
 }
 
 // Paragraphs, nested lists, tables and links in the HTML that Slack and other rich editors paste.
-function richSelection(terminal: Terminal) {
-  const lines = selectedLines(terminal);
-  if (!lines.length) return;
+function terminalSelection(terminal: Terminal, agent: Agent): { text: string; html?: string } {
+  const text = terminal.getSelection();
+  if (!text || (agent !== "claude" && agent !== "codex")) return { text };
+  const lines = selectedLines(terminal, text);
+  if (!lines.length) return { text };
   let html = "";
   let paragraph: string[] = [];
   let grid: string[] = [];
@@ -440,7 +442,11 @@ function richSelection(terminal: Terminal) {
 
 const FONT_FAMILY = "ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace";
 
+export type TerminalMenu = () => { terminal: Terminal; selection: ReturnType<typeof terminalSelection> };
+
 export function TerminalView({
+  menu,
+  onCopy,
   sessionId,
   rootId,
   agent,
@@ -456,6 +462,8 @@ export function TerminalView({
   onOpenFile,
   onRecover,
 }: {
+  menu: RefObject<TerminalMenu | null>;
+  onCopy: (text: string, html?: string) => void;
   sessionId: string;
   rootId: string;
   agent: Agent;
@@ -663,9 +671,18 @@ export function TerminalView({
       if (Array.from(data.items).some((item) => item.type.startsWith("image/"))) terminal.input("\x16");
     };
     terminal.element?.addEventListener("paste", paste, true);
-    // Command and the zoom keys resize the type, as they do in a terminal app.
     terminal.attachCustomKeyEventHandler((event) => {
       if (event.type !== "keydown") return true;
+      const shortcut = (event.metaKey || event.ctrlKey) && eventCombo(event);
+      // Let the webview deliver a paste event instead of sending Ctrl+V to the process.
+      if (shortcut === "Mod+V") return false;
+      // The selection lives in xterm. Without one, Ctrl+C still interrupts the foreground process.
+      if (shortcut === "Mod+C" && terminal.hasSelection()) {
+        event.preventDefault();
+        const { text, html } = terminalSelection(terminal, agentRef.current);
+        onCopy(text, html);
+        return false;
+      }
       // Without the kitty keyboard protocol, Escape+Return is the newline the agent CLIs read.
       if (
         agentRef.current !== "shell" &&
@@ -727,12 +744,14 @@ export function TerminalView({
       searchAddonRef.current = null;
       resizeRef.current = () => undefined;
     };
-  }, [sessionId]);
+  }, [sessionId, onCopy]);
 
   useEffect(() => {
     const terminal = terminalRef.current;
     if (!active || !terminal) return;
     terminal.focus();
+    // Snapshot the selection when the menu opens, before a live program can redraw it.
+    menu.current = () => ({ terminal, selection: terminalSelection(terminal, agentRef.current) });
 
     // Panel and app shortcuts run first. Moving focus on keydown lets the webview deliver the
     // original text input to xterm, including the first character and keyboard composition.
@@ -753,8 +772,11 @@ export function TerminalView({
       terminal.focus();
     };
     window.addEventListener("keydown", focusForTyping);
-    return () => window.removeEventListener("keydown", focusForTyping);
-  }, [active]);
+    return () => {
+      menu.current = null;
+      window.removeEventListener("keydown", focusForTyping);
+    };
+  }, [active, menu]);
 
   useEffect(() => {
     onFitRef.current = onFit;
@@ -839,13 +861,6 @@ export function TerminalView({
     terminalRef.current?.focus();
   }
 
-  // Agent tabs copy the selection rejoined and styled, as text and as HTML.
-  const richCopy = () => {
-    const terminal = terminalRef.current;
-    const agent = agentRef.current;
-    return terminal && (agent === "claude" || agent === "codex") ? richSelection(terminal) : undefined;
-  };
-
   // The padding belongs on the wrapper, never on the element the terminal is opened in. The fit addon
   // sizes the terminal from getComputedStyle(parent).height, which WebKit reports as the border box,
   // and it only subtracts padding declared on the terminal's own element. Padding here would be
@@ -857,20 +872,21 @@ export function TerminalView({
       data-context-session={sessionId}
       data-context-zoom
       className="relative h-full w-full bg-background p-3 pr-1.5"
-      onCopy={(event) => {
-        const copy = terminalRef.current?.element?.contains(event.target as Node) ? richCopy() : undefined;
-        if (!copy) return;
+      onContextMenuCapture={() => {
+        // Keep macOS word selection on right click without replacing a selection the user already made.
+        const terminal = terminalRef.current;
+        if (IS_MAC && terminal) terminal.options.rightClickSelectsWord = !terminal.hasSelection();
+      }}
+      onCopyCapture={(event) => {
+        const terminal = terminalRef.current;
+        if (!terminal?.element?.contains(event.target as Node) || !terminal.hasSelection()) return;
         event.preventDefault();
-        // WebKit rewrites HTML that a page copies, inlining styles and making the spaces beside bold
-        // non-breaking, which Slack misreads. It leaves the clipboard alone when the event carries no data,
-        // so macOS drops xterm's text and writes both formats natively, as the context menu's Copy does.
-        if (IS_MAC) {
-          event.clipboardData.clearData();
-          void invoke("write_clipboard", copy).catch((reason) => console.error("Lite could not copy:", reason));
-          return;
-        }
-        event.clipboardData.setData("text/plain", copy.text);
-        event.clipboardData.setData("text/html", copy.html);
+        event.stopPropagation();
+        const { text, html } = terminalSelection(terminal, agentRef.current);
+        // WebKit rewrites HTML on copy, so Edit > Copy uses the same native write as the shortcut.
+        if (IS_MAC) return onCopy(text, html);
+        event.clipboardData.setData("text/plain", text);
+        if (html) event.clipboardData.setData("text/html", html);
       }}
       onKeyDownCapture={(event) => {
         if (searchOpen && event.key === "Escape") {
@@ -898,36 +914,6 @@ export function TerminalView({
       <button type="button" hidden data-context-zoom-in onClick={() => zoomRef.current(1)} />
       <button type="button" hidden data-context-zoom-out onClick={() => zoomRef.current(-1)} />
       <button type="button" hidden data-context-zoom-reset onClick={() => zoomRef.current(0)} />
-      <button
-        type="button"
-        hidden
-        data-context-paste
-        onClick={() => {
-          const terminal = terminalRef.current;
-          terminal?.focus();
-          void invoke<boolean>("paste_clipboard")
-            .then((image) => {
-              if (image) terminal?.input("\x16");
-            })
-            .catch((reason) => console.error("Lite could not paste:", reason));
-        }}
-      />
-      <button
-        type="button"
-        hidden
-        data-context-copy
-        onClick={() => {
-          const copy = richCopy();
-          if (!copy) return;
-          const item = {
-            "text/plain": new Blob([copy.text], { type: "text/plain" }),
-            "text/html": new Blob([copy.html], { type: "text/html" }),
-          };
-          void (IS_MAC ? invoke("write_clipboard", copy) : navigator.clipboard.write([new ClipboardItem(item)])).catch(
-            (reason) => console.error("Lite could not copy:", reason),
-          );
-        }}
-      />
       <button type="button" hidden data-terminal-search onClick={openSearch} />
       <button type="button" hidden data-terminal-scroll-bottom onClick={scrollToBottom} />
       {/* An open find bar takes the corner over the session actions, as an editor's find widget does. */}
