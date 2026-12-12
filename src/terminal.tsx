@@ -241,7 +241,16 @@ const STYLES = [
 
 // A selected row as the CLI drew it: each character's style, the column the row ends at, the column its wrapped
 // continuation starts at, its indentation, the columns its first word spans, and whether it belongs to a table.
-type Line = { text: string; styles: number[]; end: number; lead: number; indent: number; word: number; table: boolean };
+type Line = {
+  y: number;
+  text: string;
+  styles: number[];
+  end: number;
+  lead: number;
+  indent: number;
+  word: number;
+  table: boolean;
+};
 
 function escapeHtml(text: string) {
   return text.replace(/[&<>"]/g, (character) => `&#${character.charCodeAt(0)};`);
@@ -273,12 +282,11 @@ function inlineHtml(text: string, styles: number[]) {
 }
 
 // Slack pastes plain text that looks like Markdown, such as a list, as Markdown and ignores the HTML, so the
-// text carries the same emphasis. A table stays as drawn so its columns line up, and so does Codex's styled
-// heading, which its # markers already mark.
-function inlineMarkdown({ text, styles, table }: Line) {
+// text carries the same emphasis. Codex already marks its styled headings with #.
+function inlineMarkdown(text: string, styles: number[]) {
   const head = text.trimStart();
   const marker = HEADING.exec(head)?.[0].length;
-  if (table || (marker && styles[text.length - head.length + marker])) return text;
+  if (marker && styles[text.length - head.length + marker]) return text;
   return styledRuns(text, styles, (body, style) => {
     for (const [bit, [, mark]] of STYLES.entries()) if (body && style & (1 << bit)) body = mark + body + mark;
     return body;
@@ -296,6 +304,7 @@ function selectedLines(terminal: Terminal, selection: string) {
     const from = y === range.start.y ? range.start.x : 0;
     const drawn = row?.translateToString(true) ?? "";
     const line: Line = {
+      y,
       text: "",
       styles: [],
       end: from,
@@ -385,19 +394,77 @@ function selectedLines(terminal: Terminal, selection: string) {
   return lines;
 }
 
+// Codex draws a heavy rule under the header and matching light rules between logical rows.
+// Read their spans in terminal columns so wide characters and empty cells keep their places.
+function codexTable(terminal: Terminal, grid: Line[]) {
+  const header = grid.findIndex(({ text }) => /^ *━{3,}(?: +━{3,})+$/.test(text));
+  const range = terminal.getSelectionPosition();
+  if (!range || header < 1 || header === grid.length - 1) return;
+  const { text, end } = grid[header];
+  const divider = text.replace(/━/g, "─");
+  const columns = Array.from(text.matchAll(/━+/g), ({ index, 0: rule }) => ({
+    start: end - text.length + index,
+    width: rule.length,
+  }));
+  const newRow = () => columns.map(() => ({ text: "", styles: [] as number[] }));
+  const rows = [newRow()];
+  for (const line of grid) {
+    if (line === grid[header] || line.text === divider) {
+      rows.push(newRow());
+      continue;
+    }
+    const source = terminal.buffer.active.getLine(line.y);
+    if (!source) return;
+    const from = line.y === range.start.y ? range.start.x : 0;
+    const to = line.y === range.end.y ? range.end.x : terminal.cols;
+    const row = rows[rows.length - 1];
+    let offset = 0;
+    for (const [i, { start, width }] of columns.entries()) {
+      const part = source.translateToString(false, Math.max(start, from), Math.min(start + width, to)).trim();
+      if (!part) continue;
+      // A clipped grid or adjoining prose may not fit the rules. Never discard selected text.
+      const at = line.text.indexOf(part, offset);
+      if (at < 0 || line.text.slice(offset, at).trim()) return;
+      offset = at + part.length;
+      const cell = row[i];
+      const space = cell.text ? (continuation(cell.text, part, width)?.space ?? " ") : "";
+      cell.text += space + part;
+      if (space) cell.styles.push(0);
+      cell.styles.push(...line.styles.slice(at, offset));
+    }
+    if (line.text.slice(offset).trim()) return;
+  }
+  const markdown = rows.map((row, i) => {
+    const cells = row.map(({ text, styles }) => (i ? inlineMarkdown(text, styles) : text).replace(/\|/g, "\\|"));
+    return `| ${cells.join(" | ")} |`;
+  });
+  markdown.splice(1, 0, `|${" --- |".repeat(columns.length)}`);
+  const html = rows.map((row, i) => {
+    const tag = i ? "td" : "th";
+    return `<tr>${row.map(({ text, styles }) => `<${tag}>${inlineHtml(text, styles)}</${tag}>`).join("")}</tr>`;
+  });
+  return { text: markdown.join("\n"), html: `<table>${html.join("")}</table>\n` };
+}
+
 // Paragraphs, nested lists, tables and links in the HTML that Slack and other rich editors paste.
-function terminalSelection(terminal: Terminal, agent: Agent): { text: string; html?: string } {
+export function terminalSelection(terminal: Terminal, agent: Agent): { text: string; html?: string } {
   const text = terminal.getSelection();
   if (!text || (agent !== "claude" && agent !== "codex")) return { text };
   const lines = selectedLines(terminal, text);
   if (!lines.length) return { text };
   let html = "";
   let paragraph: string[] = [];
-  let grid: string[] = [];
+  const markdown: string[] = [];
+  let grid: Line[] = [];
   const lists: { indent: number; tag: string }[] = [];
   const flush = () => {
     if (paragraph.length) html += `<p>${paragraph.join("<br>")}</p>\n`;
-    if (grid.length) html += `<pre>${escapeHtml(grid.join("\n"))}</pre>\n`;
+    if (grid.length) {
+      const table = agent === "codex" ? codexTable(terminal, grid) : undefined;
+      const text = table?.text ?? grid.map((line) => line.text).join("\n");
+      markdown.push(text);
+      html += table?.html ?? `<pre>${escapeHtml(text)}</pre>\n`;
+    }
     paragraph = [];
     grid = [];
   };
@@ -405,9 +472,18 @@ function terminalSelection(terminal: Terminal, agent: Agent): { text: string; ht
     for (let list = lists[lists.length - 1]; list && list.indent > indent; list = lists[lists.length - 1])
       html += `</li></${lists.pop()?.tag}>`;
   };
-  for (const { text, styles, table } of lines) {
+  for (const line of lines) {
+    const { text, styles, table } = line;
     const indent = text.length - text.trimStart().length;
-    const item = !table && LIST_ITEM.exec(text);
+    if (table) {
+      close(indent - 1);
+      if (paragraph.length) flush();
+      grid.push(line);
+      continue;
+    }
+    if (grid.length) flush();
+    markdown.push(inlineMarkdown(text, styles));
+    const item = LIST_ITEM.exec(text);
     if (item) {
       flush();
       close(item[1].length);
@@ -424,9 +500,7 @@ function terminalSelection(terminal: Terminal, agent: Agent): { text: string; ht
     } else if (!text) flush();
     else {
       close(indent - 1);
-      if (table ? paragraph.length : grid.length) flush();
-      if (table) grid.push(text);
-      else if (lists.length) html += `<br>${inlineHtml(text.slice(indent), styles.slice(indent))}`;
+      if (lists.length) html += `<br>${inlineHtml(text.slice(indent), styles.slice(indent))}`;
       else {
         // Codex draws a heading bold behind its # markers; a comment in code is not bold.
         const marker = HEADING.exec(text.slice(indent))?.[0].length ?? 0;
@@ -439,7 +513,7 @@ function terminalSelection(terminal: Terminal, agent: Agent): { text: string; ht
   }
   flush();
   close(-1);
-  return { text: lines.map(inlineMarkdown).join("\n"), html: `<meta charset="utf-8">${html}` };
+  return { text: markdown.join("\n"), html: `<meta charset="utf-8">${html}` };
 }
 
 const FONT_FAMILY = "ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace";

@@ -2,6 +2,7 @@
 
 import { expect, test } from "bun:test";
 import { Terminal } from "@xterm/xterm";
+import { terminalSelection } from "../src/terminal";
 
 const history = Array.from({ length: 100 }, (_, index) => `history ${index}\r\n`).join("");
 const write = (terminal: Terminal, data: string) => new Promise<void>((resolve) => terminal.write(data, resolve));
@@ -64,6 +65,30 @@ test("growing after reflow with no scrollback scans only existing lines", async 
     await write(terminal, "ok");
     const buffer = terminal.buffer.active;
     expect(buffer.getLine(buffer.baseY + buffer.cursorY)?.translateToString(true)).toStartWith("ok");
+  } finally {
+    terminal.dispose();
+  }
+});
+
+test("a narrow Codex table copies wide and wrapped cells into the correct Markdown columns", async () => {
+  const terminal = new Terminal({ cols: 22 });
+  try {
+    terminal.open(document.createElement("div"));
+    await write(
+      terminal,
+      [
+        "   City     Notes",
+        "  ━━━━━━━  ━━━━━━━━━",
+        "   東京     one |",
+        "            two",
+        "  ───────  ─────────",
+        "            <three>",
+      ].join("\r\n"),
+    );
+    terminal.selectLines(0, 5);
+    const copy = terminalSelection(terminal, "codex");
+    expect(copy.text).toBe("| City | Notes |\n| --- | --- |\n| 東京 | one \\| two |\n|  | <three> |");
+    expect(copy.html).toContain("<tr><td></td><td>&#60;three&#62;</td></tr>");
   } finally {
     terminal.dispose();
   }
