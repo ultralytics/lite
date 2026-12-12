@@ -57,7 +57,7 @@ Use the Bun version in `package.json`, stable Rust, and Tauri's platform prerequ
 - Session launch and resume → `src/App.tsx` and `spawn_session`/`session_arguments` in `src-tauri/src/lib.rs`.
 - Harness and provider registration → `src/types.ts`, `src/provider-auth.tsx`, `src/brand-icons.tsx`, and the native launch/auth/SSH matches in `src-tauri/src/lib.rs`.
 - Terminal rendering → `src/terminal.tsx`; output/status → `src/output-store.ts`; files/Git → `src/inspector.tsx`.
-- Releases → bump `version` in `src-tauri/Cargo.toml` (and `Cargo.lock`); `publish.yml` publishes when it changes on `main`.
+- Releases → New features should generally ship with a patch bump in the same PR. Update `version` in `src-tauri/Cargo.toml` and `src-tauri/Cargo.lock`. `publish.yml` publishes when the version changes on `main`.
 
 ## Pitfalls
 
