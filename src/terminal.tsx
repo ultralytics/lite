@@ -410,7 +410,7 @@ function codexTable(terminal: Terminal, grid: Line[]) {
   const rows = [newRow()];
   for (const line of grid) {
     if (line === grid[header] || line.text === divider) {
-      rows.push(newRow());
+      if (line !== grid[grid.length - 1]) rows.push(newRow());
       continue;
     }
     const source = terminal.buffer.active.getLine(line.y);
@@ -435,7 +435,7 @@ function codexTable(terminal: Terminal, grid: Line[]) {
     if (line.text.slice(offset).trim()) return;
   }
   const markdown = rows.map((row, i) => {
-    const cells = row.map(({ text, styles }) => (i ? inlineMarkdown(text, styles) : text).replace(/\|/g, "\\|"));
+    const cells = row.map(({ text, styles }) => (i ? inlineMarkdown(text, styles) : text).replace(/[\\|]/g, "\\$&"));
     return `| ${cells.join(" | ")} |`;
   });
   markdown.splice(1, 0, `|${" --- |".repeat(columns.length)}`);

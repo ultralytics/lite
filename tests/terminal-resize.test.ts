@@ -79,7 +79,7 @@ test("a narrow Codex table copies wide and wrapped cells into the correct Markdo
       [
         "   City     Notes",
         "  ━━━━━━━  ━━━━━━━━━",
-        "   東京     one |",
+        "   東京     a\\b |",
         "            two",
         "  ───────  ─────────",
         "            <three>",
@@ -87,7 +87,7 @@ test("a narrow Codex table copies wide and wrapped cells into the correct Markdo
     );
     terminal.selectLines(0, 5);
     const copy = terminalSelection(terminal, "codex");
-    expect(copy.text).toBe("| City | Notes |\n| --- | --- |\n| 東京 | one \\| two |\n|  | <three> |");
+    expect(copy.text).toBe("| City | Notes |\n| --- | --- |\n| 東京 | a\\\\b \\| two |\n|  | <three> |");
     expect(copy.html).toContain("<tr><td></td><td>&#60;three&#62;</td></tr>");
   } finally {
     terminal.dispose();
