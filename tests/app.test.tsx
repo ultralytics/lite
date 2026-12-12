@@ -329,7 +329,8 @@ describe("app", () => {
     expect(size()).toBe(zoomed - 1);
     const from = calls.length;
     ipc.paste_clipboard = () => true;
-    pane().querySelector<HTMLButtonElement>("[data-context-paste]")?.click();
+    await contextMenu(pane());
+    await click(menuItem("Paste"));
     await waitFor(() => written(from) === "\x16", "the image paste keystroke");
     ipc.quote_dropped_paths = ({ paths }) => (paths as string[]).map((path) => `'${path}'`).join(" ");
     const { emit } = await import("@tauri-apps/api/event");

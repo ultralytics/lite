@@ -6,6 +6,7 @@ import { Channel, invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import type { ITerminalDimensions } from "@xterm/addon-fit";
+import type { Terminal } from "@xterm/xterm";
 import {
   Archive,
   ArchiveRestore,
@@ -125,6 +126,7 @@ import {
   shortcutKeys,
   shortcutText,
 } from "@/shortcuts";
+import type { TerminalMenu } from "@/terminal";
 import { applyTheme, contentZoomStyle, initialTheme, storedFontSize, type Theme, zoomedFontSize } from "@/theme";
 import {
   type Agent,
@@ -360,7 +362,6 @@ type AppMenuContext = {
   collapseFiles: HTMLButtonElement | null;
   collapsePanel: HTMLButtonElement | null;
   collapseSessions: HTMLButtonElement | null;
-  copy: HTMLButtonElement | null;
   directory: HTMLButtonElement | null;
   deleteEntry: HTMLButtonElement | null;
   revealEntry: HTMLButtonElement | null;
@@ -369,10 +370,11 @@ type AppMenuContext = {
   expandPanel: HTMLButtonElement | null;
   expandSessions: HTMLButtonElement | null;
   newSession: HTMLButtonElement | null;
-  paste: HTMLButtonElement | null;
   refresh: HTMLButtonElement | null;
   revert: HTMLButtonElement | null;
+  selectedHtml?: string;
   selectedText: string;
+  terminal: Terminal | null;
   sessionId: string;
   url: string;
   value: string;
@@ -386,7 +388,6 @@ const EMPTY_MENU_CONTEXT: AppMenuContext = {
   collapseFiles: null,
   collapsePanel: null,
   collapseSessions: null,
-  copy: null,
   directory: null,
   deleteEntry: null,
   revealEntry: null,
@@ -395,7 +396,7 @@ const EMPTY_MENU_CONTEXT: AppMenuContext = {
   expandPanel: null,
   expandSessions: null,
   newSession: null,
-  paste: null,
+  terminal: null,
   refresh: null,
   revert: null,
   selectedText: "",
@@ -421,9 +422,9 @@ function inputSelection(element: HTMLInputElement | HTMLTextAreaElement): string
   return element.value.slice(start, end);
 }
 
-function menuContext(target: EventTarget | null): AppMenuContext {
+function menuContext(target: EventTarget | null, terminalMenu: TerminalMenu | null): AppMenuContext {
   if (!(target instanceof Element)) return EMPTY_MENU_CONTEXT;
-  const editable = target.closest<HTMLElement>("input, textarea, [contenteditable=true]");
+  const editable = target.closest<HTMLElement>("input, textarea:not(.xterm-helper-textarea), [contenteditable=true]");
   const link = target.closest<HTMLElement>("a[href], [data-context-url]");
   const value = target.closest<HTMLElement>("[data-context-value]");
   const directory = target.closest<HTMLButtonElement>("[data-context-directory]");
@@ -438,26 +439,28 @@ function menuContext(target: EventTarget | null): AppMenuContext {
   if (revert) return { ...EMPTY_MENU_CONTEXT, revert };
   // The terminal and the file viewer each zoom their own type, so the menu offers whichever owns the click.
   const zoom = target.closest<HTMLElement>("[data-context-zoom], [data-zoom-panel]");
-  const selectedText =
-    editable instanceof HTMLInputElement || editable instanceof HTMLTextAreaElement
+  const pane = !editable && zoom?.hasAttribute("data-context-zoom") ? terminalMenu?.() : undefined;
+  const selectedText = pane
+    ? pane.selection.text
+    : editable instanceof HTMLInputElement || editable instanceof HTMLTextAreaElement
       ? inputSelection(editable)
       : (window.getSelection()?.toString() ?? "");
   return {
     collapseFiles: files?.querySelector<HTMLButtonElement>("[data-context-collapse-files]") ?? null,
     collapsePanel: surface?.querySelector<HTMLButtonElement>("[data-context-collapse-panel]") ?? null,
     collapseSessions: surface?.querySelector<HTMLButtonElement>("[data-context-collapse-sessions]") ?? null,
-    copy: zoom?.querySelector<HTMLButtonElement>("[data-context-copy]") ?? null,
     directory,
     deleteEntry: fileRow?.querySelector<HTMLButtonElement>("[data-context-delete-entry]") ?? null,
     revealEntry: fileRow?.querySelector<HTMLButtonElement>("[data-context-reveal-entry]") ?? null,
-    editable: editable?.classList.contains("xterm-helper-textarea") ? null : editable,
+    editable,
     expandFiles: files?.querySelector<HTMLButtonElement>("[data-context-expand-files]") ?? null,
     expandPanel: surface?.querySelector<HTMLButtonElement>("[data-context-expand-panel]") ?? null,
     expandSessions: surface?.querySelector<HTMLButtonElement>("[data-context-expand-sessions]") ?? null,
     newSession: surface?.querySelector<HTMLButtonElement>("[data-context-new-session]") ?? null,
-    paste: zoom?.querySelector<HTMLButtonElement>("[data-context-paste]") ?? null,
+    terminal: pane?.terminal ?? null,
     refresh: surface?.querySelector<HTMLButtonElement>("[data-context-refresh]") ?? null,
     revert: null,
+    selectedHtml: pane?.selection.html,
     selectedText,
     sessionId: session?.dataset.contextSession ?? "",
     url: link instanceof HTMLAnchorElement ? link.href : (link?.dataset.contextUrl ?? ""),
@@ -483,26 +486,36 @@ function hasMenuItems(context: AppMenuContext): boolean {
   ].some(Boolean);
 }
 
-function writeClipboard(text: string) {
-  const write = navigator.platform.includes("Mac")
-    ? invoke("write_clipboard", { text })
-    : navigator.clipboard.writeText(text);
+function writeClipboard(text: string, html?: string) {
+  const write = IS_MAC
+    ? invoke("write_clipboard", { text, html })
+    : html && typeof ClipboardItem !== "undefined"
+      ? navigator.clipboard.write([
+          new ClipboardItem({
+            "text/plain": new Blob([text], { type: "text/plain" }),
+            "text/html": new Blob([html], { type: "text/html" }),
+          }),
+        ])
+      : navigator.clipboard.writeText(text);
   void write.catch((error) => toast.add({ title: "Could not copy", description: String(error), type: "error" }));
 }
 
 function edit(context: AppMenuContext, command: "cut" | "paste" | "selectAll") {
-  const element = context.editable;
+  const element = context.editable ?? context.terminal?.textarea;
   if (!element) return;
-  element.focus();
+  element.focus({ preventScroll: true });
   if (command !== "paste") document.execCommand(command);
   else
-    void invoke("paste_clipboard").catch((error) =>
-      toast.add({ title: "Could not paste", description: String(error), type: "error" }),
-    );
+    void invoke<boolean>("paste_clipboard")
+      .then((image) => {
+        if (image) context.terminal?.input("\x16");
+      })
+      .catch((error) => toast.add({ title: "Could not paste", description: String(error), type: "error" }));
 }
 
 function AppContextMenu({
   children,
+  terminalMenu,
   sessions,
   selectedId,
   startingIds,
@@ -516,6 +529,7 @@ function AppContextMenu({
   onCloseAll,
 }: {
   children: ReactElement;
+  terminalMenu: React.RefObject<TerminalMenu | null>;
   sessions: Session[];
   selectedId: string;
   startingIds: Set<string>;
@@ -543,7 +557,7 @@ function AppContextMenu({
     context.expandFiles || context.expandPanel || context.expandSessions,
     context.newSession || context.refresh,
   ].some(Boolean);
-  const editGroup = Boolean(context.editable || context.selectedText || context.paste);
+  const editGroup = Boolean(context.editable || context.selectedText || context.terminal);
   const sessionsGroup = Boolean(session || context.newSession);
   return (
     <ContextMenu
@@ -551,13 +565,13 @@ function AppContextMenu({
       open={open}
       onOpenChange={(next, details) => {
         if (!next) return setOpen(false);
-        const nextContext = menuContext(details.event.target);
+        const nextContext = menuContext(details.event.target, terminalMenu.current);
         setContext(nextContext);
         setOpen(hasMenuItems(nextContext));
       }}
     >
       <ContextMenuTrigger render={children} />
-      <ContextMenuContent className="w-44" finalFocus={() => context.editable ?? true}>
+      <ContextMenuContent className="w-44" finalFocus={() => context.editable ?? context.terminal?.textarea ?? true}>
         {context.revert ? (
           <ContextMenuItem onClick={() => context.revert?.click()}>
             <RotateCcw />
@@ -745,17 +759,14 @@ function AppContextMenu({
         {context.editable || context.selectedText ? (
           <ContextMenuItem
             disabled={!context.selectedText}
-            onClick={() => {
-              writeClipboard(context.selectedText);
-              if (!context.editable) context.copy?.click();
-            }}
+            onClick={() => writeClipboard(context.selectedText, context.selectedHtml)}
           >
             <Copy />
             Copy
             <ContextMenuShortcut>{shortcut}C</ContextMenuShortcut>
           </ContextMenuItem>
         ) : null}
-        {context.editable || context.paste ? (
+        {context.editable || context.terminal ? (
           <ContextMenuItem
             disabled={readonly}
             onClick={(event) => {
@@ -765,8 +776,7 @@ function AppContextMenu({
                 setOpen(false);
                 menuActions.current?.unmount();
               });
-              if (context.editable) edit(context, "paste");
-              else context.paste?.click();
+              edit(context, "paste");
             }}
           >
             <ClipboardPaste />
@@ -1723,6 +1733,7 @@ function App() {
   const [selectedId, setSelectedId] = useState(() => sessions.find((session) => !session.archivedAt)?.id ?? "");
   const [sessionVisit, setSessionVisit] = useState(0);
   const [attention, setAttention] = useState<string[]>([]);
+  const terminalMenu = useRef<TerminalMenu>(null);
   const [newSessionOpen, setNewSessionOpen] = useState(false);
   const [newSessionChoice, setNewSessionChoice] = useState<string>();
   const [newSessionPath, setNewSessionPath] = useState<string>();
@@ -3191,6 +3202,7 @@ function App() {
   return (
     <TooltipProvider>
       <AppContextMenu
+        terminalMenu={terminalMenu}
         sessions={sessions}
         selectedId={selectedId}
         startingIds={startingIds}
@@ -3593,6 +3605,8 @@ function App() {
                             className={`absolute inset-0 ${selected.running && session.id === selectedId ? "" : "invisible translate-x-[-200vw]"}`}
                           >
                             <TerminalView
+                              menu={terminalMenu}
+                              onCopy={writeClipboard}
                               sessionId={session.id}
                               rootId={session.rootId}
                               agent={shellAgents.get(session.id) ?? session.agent}
