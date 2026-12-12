@@ -2356,7 +2356,10 @@ function App() {
         const session = sessionsRef.current.find((item) => item.id === sessionId);
         const [identity, ...name] = title.split(" | ");
         if (session?.agent === "codex") {
-          // Codex can report status and speed before it has a thread. Keep the session name then.
+          // Codex can report status and speed before it has a thread. Some models omit the speed.
+          const tier = name.pop()?.match(/^(Standard|Fast(?: on| off)?|Priority|Ultrafast|Flex)$/i)?.[0];
+          if (tier) name.pop(); // The status precedes the speed.
+          recordCodexTier(sessionId, tier);
           if (/^[\da-f-]{20,36}(?:\.\.\.)?$/i.test(identity)) {
             void invoke("record_codex_session", {
               sessionId,
@@ -2365,10 +2368,6 @@ function App() {
               account: session.account,
               title,
             }).catch((reason) => setError(String(reason)));
-            // Some models omit fast-mode. Always remove the status, keeping any separators in the name.
-            const tier = name.pop()?.match(/^(Standard|Fast(?: on| off)?|Priority|Ultrafast|Flex)$/i)?.[0];
-            if (tier) name.pop();
-            recordCodexTier(sessionId, tier);
             if (name.length && !name[0].startsWith(identity.replace("...", ""))) markTitle(sessionId, name.join(" | "));
           }
         } else if (session?.agent === "gemini" && title.startsWith("lite-agy:")) {
