@@ -84,9 +84,11 @@ export const FIXED_SHORTCUTS: { title: string; rows: { label: string; keys: stri
   },
 ];
 
+export const SESSION_NUMBER = /^Mod\+[1-9]$/;
+
 export function fixedShortcut(combo: string) {
   return FIXED_SHORTCUTS.flatMap(({ rows }) => rows).find(({ keys }) =>
-    keys.some((chord) => chord === combo || (chord === "Mod+1…9" && /^Mod\+[1-9]$/.test(combo))),
+    keys.some((chord) => chord === combo || (chord === "Mod+1…9" && SESSION_NUMBER.test(combo))),
   );
 }
 
@@ -134,12 +136,6 @@ interface Combo {
   key: string;
 }
 
-function parse(keys: string): Combo {
-  const parts = keys.split("+");
-  const key = parts.pop() ?? "";
-  return { mod: parts.includes("Mod"), alt: parts.includes("Alt"), shift: parts.includes("Shift"), key };
-}
-
 function format(combo: Combo): string {
   const key = combo.key.length === 1 ? combo.key.toUpperCase() : combo.key;
   return [combo.mod && "Mod", combo.alt && "Alt", combo.shift && "Shift", key].filter(Boolean).join("+");
@@ -181,13 +177,13 @@ export function eventCombo(event: KeyboardEvent): string | undefined {
 }
 
 export function matchesShortcut(event: KeyboardEvent, id: ShortcutId): boolean {
-  if (IS_MAC ? event.ctrlKey : event.metaKey) return false;
-  const combo = parse(shortcutKeys(id));
-  const mod = IS_MAC ? event.metaKey && !event.ctrlKey : event.ctrlKey && !event.metaKey;
-  if (combo.mod !== mod || combo.alt !== event.altKey) return false;
-  const key = eventKey(event);
-  if (key.toLowerCase() !== combo.key.toLowerCase()) return false;
-  return combo.shift === (event.shiftKey && key !== "=");
+  return eventCombo(event) === shortcutKeys(id);
+}
+
+export function zoomStep(combo: string) {
+  if (combo === shortcutKeys("zoomIn")) return 1;
+  if (combo === shortcutKeys("zoomOut")) return -1;
+  if (combo === shortcutKeys("zoomReset")) return 0;
 }
 
 const KEY_LABELS: Record<string, string> = {

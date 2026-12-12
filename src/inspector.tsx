@@ -29,7 +29,7 @@ import {
   memo,
   type KeyboardEvent as ReactKeyboardEvent,
   type ReactNode,
-  type Ref,
+  type RefObject,
   Suspense,
   useCallback,
   useEffect,
@@ -52,7 +52,7 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { Empty, EmptyDescription, EmptyHeader } from "@/components/ui/empty";
-import { InputGroup, InputGroupAddon, InputGroupInput } from "@/components/ui/input-group";
+import { InputGroup, InputGroupAddon, InputGroupButton, InputGroupInput } from "@/components/ui/input-group";
 import { Item, ItemContent, ItemDescription, ItemGroup, ItemMedia, ItemTitle } from "@/components/ui/item";
 import { Progress } from "@/components/ui/progress";
 import { ScrollArea } from "@/components/ui/scroll-area";
@@ -370,14 +370,10 @@ function GitHubItemList({ items }: { items: RepositoryGroup["items"] }) {
                   {occurredAt ? ` ${relativeAge(occurredAt)}` : ""}
                 </ItemDescription>
                 {additions ? (
-                  <span className="ml-auto shrink-0 font-mono text-xs text-green-600 dark:text-green-400">
-                    +{additions}
-                  </span>
+                  <span className="ml-auto shrink-0 font-mono text-xs text-success">+{additions}</span>
                 ) : null}
                 {deletions ? (
-                  <span
-                    className={cn("shrink-0 font-mono text-xs text-red-600 dark:text-red-400", !additions && "ml-auto")}
-                  >
+                  <span className={cn("shrink-0 font-mono text-xs text-destructive", !additions && "ml-auto")}>
                     -{deletions}
                   </span>
                 ) : null}
@@ -389,6 +385,8 @@ function GitHubItemList({ items }: { items: RepositoryGroup["items"] }) {
     </ItemGroup>
   );
 }
+
+const CARD = "rounded-lg border bg-card p-3 @max-[12rem]/inspector:p-2";
 
 // One list so a tab, its icon and the name every surface calls it by cannot drift apart, including the
 // rail the panel collapses to.
@@ -489,18 +487,21 @@ export function SearchInput({
   value: string;
   placeholder: string;
   onChange: (value: string) => void;
-  inputRef?: Ref<HTMLInputElement>;
+  inputRef: RefObject<HTMLInputElement | null>;
   onKeyDown?: (event: ReactKeyboardEvent<HTMLInputElement>) => void;
   className?: string;
 }) {
   return (
     <div className={className}>
       <InputGroup>
-        <InputGroupAddon>
+        <InputGroupAddon className="@max-[10rem]/sessions:hidden">
           <Search />
         </InputGroupAddon>
         <InputGroupInput
           ref={inputRef}
+          autoComplete="off"
+          spellCheck={false}
+          className="md:text-[13px]"
           value={value}
           placeholder={placeholder}
           aria-label={placeholder}
@@ -510,6 +511,21 @@ export function SearchInput({
             onKeyDown?.(event);
           }}
         />
+        {value ? (
+          <InputGroupAddon align="inline-end">
+            <InputGroupButton
+              size="icon-xs"
+              aria-label="Clear search"
+              tooltip="Clear search · Esc"
+              onClick={() => {
+                onChange("");
+                inputRef.current?.focus();
+              }}
+            >
+              <X />
+            </InputGroupButton>
+          </InputGroupAddon>
+        ) : null}
       </InputGroup>
     </div>
   );
@@ -1207,7 +1223,7 @@ function FilesPanel({
   fileBrowserVersion: number;
   openRequest?: Pick<FileEntry, "path" | "line">;
   onOpened: () => void;
-  searchRef: Ref<HTMLInputElement>;
+  searchRef: RefObject<HTMLInputElement | null>;
   onLoad: (tab: InspectorTab) => void;
 }) {
   const [cached] = useState(() => {
@@ -1477,7 +1493,7 @@ function GitHubItemsCard({
     .filter(([, count]) => count);
   const summary = counts.map(([state, count]) => `${count} ${state}`).join(" · ");
   return (
-    <section className="rounded-lg bg-muted/60 p-3">
+    <section className={CARD}>
       <h3 className="flex items-center gap-2 text-xs font-medium text-muted-foreground">
         {label}
         {loading ? <Spinner className="size-3" aria-label={`Loading ${label.toLowerCase()}`} /> : null}
@@ -1564,11 +1580,11 @@ function RepositorySection({
 
   return (
     <div className="flex flex-col gap-5 not-first:border-t not-first:pt-5">
-      <div className="group/repository flex items-center gap-2">
+      <div className="group/repository flex flex-wrap items-center gap-2">
         {repository.url ? (
           <button
             type="button"
-            className="-m-1.5 flex min-w-0 flex-1 items-center gap-2.5 rounded-md p-1.5 text-left hover:bg-muted focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
+            className="-m-1.5 flex min-w-0 flex-1 items-center gap-2.5 @max-[18rem]/inspector:basis-3/4 rounded-md p-1.5 text-left hover:bg-muted focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
             title={`Open ${repository.url}`}
             data-context-url={repository.url}
             onClick={() => void invoke("open_url", { url: repository.url })}
@@ -1576,10 +1592,14 @@ function RepositorySection({
             {identity}
           </button>
         ) : (
-          <div className="flex min-w-0 flex-1 items-center gap-2.5">{identity}</div>
+          <div className="flex min-w-0 flex-1 items-center gap-2.5 @max-[18rem]/inspector:basis-3/4">{identity}</div>
         )}
         {repository.branch ? (
-          <Badge variant="secondary" className="max-w-1/2" title={repository.branch}>
+          <Badge
+            variant="secondary"
+            className="max-w-full @max-[18rem]/inspector:order-last @min-[18rem]/inspector:max-w-1/2"
+            title={repository.branch}
+          >
             <GitBranch />
             <span className="truncate">{repository.branch}</span>
           </Badge>
@@ -1601,11 +1621,11 @@ function RepositorySection({
       {/* The working tree is what the session is changing right now, so it leads, as context leads Usage:
           what is uncommitted, whether it is pushed, and the pull request it is up for review in. */}
       {repository.path && !searching ? (
-        <section className="rounded-lg bg-muted/60 p-3">
+        <section className={CARD}>
           <p className="text-xs text-muted-foreground">Uncommitted changes</p>
           {repository.changes.length ? (
             <>
-              <p className="mt-1 flex items-baseline gap-1.5">
+              <p className="mt-1 flex flex-wrap items-baseline gap-x-1.5">
                 <span className="text-3xl font-semibold tracking-tight tabular-nums">
                   {formatNumber.format(repository.changes.length)}
                   {repository.changesTruncated ? "+" : ""}
@@ -1613,9 +1633,9 @@ function RepositorySection({
                 <span className="text-sm text-muted-foreground">
                   {repository.changes.length === 1 ? "file" : "files"}
                 </span>
-                <span className="ml-auto flex gap-1.5 font-mono text-sm font-medium" title={lineScope}>
-                  <span className="text-green-600 dark:text-green-400">+{formatNumber.format(additions)}</span>
-                  <span className="text-red-600 dark:text-red-400">-{formatNumber.format(deletions)}</span>
+                <span className="ml-auto flex flex-wrap gap-x-1.5 font-mono text-sm font-medium" title={lineScope}>
+                  <span className="text-success">+{formatNumber.format(additions)}</span>
+                  <span className="text-destructive">-{formatNumber.format(deletions)}</span>
                 </span>
               </p>
               {additions + deletions ? (
@@ -1633,7 +1653,7 @@ function RepositorySection({
             </p>
           )}
           {sync || lastCommit ? (
-            <p className="mt-2 flex gap-3 text-xs text-muted-foreground tabular-nums">
+            <p className="mt-2 flex flex-wrap justify-between gap-x-3 gap-y-1 text-xs text-muted-foreground tabular-nums">
               {sync ? (
                 <span className="truncate" title={sync.upstream ?? undefined}>
                   {sync.upstream
@@ -1644,7 +1664,7 @@ function RepositorySection({
                 </span>
               ) : null}
               {lastCommit ? (
-                <span className="ml-auto shrink-0" title={lastCommit.subject}>
+                <span className="min-w-0 truncate" title={lastCommit.subject}>
                   committed {relativeAge(lastCommit.committedAt)}
                 </span>
               ) : null}
@@ -1691,12 +1711,10 @@ function RepositorySection({
                     ) : null}
                   </span>
                   {diff?.additions ? (
-                    <span className="shrink-0 font-mono text-xs text-green-600 dark:text-green-400">
-                      +{diff.additions}
-                    </span>
+                    <span className="shrink-0 font-mono text-xs text-success">+{diff.additions}</span>
                   ) : null}
                   {diff?.deletions ? (
-                    <span className="shrink-0 font-mono text-xs text-red-600 dark:text-red-400">-{diff.deletions}</span>
+                    <span className="shrink-0 font-mono text-xs text-destructive">-{diff.deletions}</span>
                   ) : null}
                 </button>
               );
@@ -1764,7 +1782,7 @@ function GitPanel({
   remote: string;
   active: boolean;
   fontSize: number;
-  searchRef: Ref<HTMLInputElement>;
+  searchRef: RefObject<HTMLInputElement | null>;
   onLoad: (tab: InspectorTab) => void;
 }) {
   const [references, setReferences] = useState(() => namedInSession(sessionId, remote));
@@ -2197,9 +2215,9 @@ function UsagePanel({
             <div className="flex flex-col gap-5">
               {/* This conversation's context is the number a session acts on, so it leads. */}
               {usage.contextUsedPercent != null || usage.contextTokens != null ? (
-                <section className="rounded-lg bg-muted/60 p-3">
+                <section className={CARD}>
                   <p className="text-xs text-muted-foreground">Context used</p>
-                  <p className="mt-1 flex items-baseline gap-1.5">
+                  <p className="mt-1 flex flex-wrap items-baseline gap-x-1.5">
                     {usage.contextTokens != null ? (
                       <span className="text-3xl font-semibold tracking-tight tabular-nums">
                         {formatNumber.format(usage.contextTokens)}
@@ -2445,7 +2463,7 @@ export const Inspector = memo(function Inspector({
         }}
       >
         <Tabs value={tab} onValueChange={selectTab} className="h-full min-h-0 gap-0">
-          <div className="flex h-11 shrink-0 items-center gap-0.5 border-b pr-3 pl-1.5">
+          <div className="flex h-11 shrink-0 items-center gap-0.5 border-b px-1.5 @max-[12rem]/inspector:gap-0 @max-[12rem]/inspector:px-1 @max-[12rem]/inspector:*:data-[slot=tooltip-trigger]:size-6">
             <ActionIconButton
               size="icon-sm"
               tooltip="Collapse panel"
@@ -2455,19 +2473,21 @@ export const Inspector = memo(function Inspector({
             >
               <ChevronRight />
             </ActionIconButton>
-            <TabsList variant="line">
+            <TabsList variant="line" aria-label="Inspector" className="gap-0 p-0">
               {TABS.map(({ value, label, icon: Icon }) => (
                 <Tooltip key={value}>
                   <TooltipTrigger
                     render={
                       <TabsTrigger
                         value={value}
+                        className="h-7 flex-none text-xs @max-[12rem]/inspector:w-6 @min-[19rem]/inspector:px-2"
                         aria-label={label}
                         onClick={tab === value ? () => refreshTab(value) : undefined}
                       />
                     }
                   >
                     <Icon />
+                    <span className="hidden @min-[19rem]/inspector:inline">{label}</span>
                   </TooltipTrigger>
                   <TooltipContent>{label}</TooltipContent>
                 </Tooltip>

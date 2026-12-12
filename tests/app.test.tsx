@@ -327,6 +327,8 @@ describe("app", () => {
     await contextMenu(pane());
     await click(menuItem("Zoom out"));
     expect(size()).toBe(zoomed - 1);
+    keydown(terminalInput(), "=", { ...mod, code: "Equal", keyCode: 187 });
+    await waitFor(() => size() === zoomed, "a single keyboard zoom step");
     const from = calls.length;
     ipc.paste_clipboard = () => true;
     await contextMenu(pane());
@@ -339,7 +341,7 @@ describe("app", () => {
   });
 
   test("a session is renamed, copied, restarted, archived, restored, closed and brought back", async () => {
-    const name = row(shellId)?.querySelector("span.truncate")?.textContent;
+    const name = row(shellId)?.querySelector("[data-session-title]")?.textContent;
     await click(button(`Rename ${name}`));
     const input = await waitFor(() => field("Session name"), "the name field");
     await type(input, "  Release prep  ");
@@ -675,7 +677,7 @@ describe("app", () => {
     expect(field("OpenAI API key")).toBeNull();
 
     await click(byText("Shortcuts"));
-    await click(button("Change the New session shortcut"));
+    await click(await enabled("Change the New session shortcut"));
     const recorder = button("Press the new keys for New session") as HTMLButtonElement;
     keydown(recorder, "k", { code: "KeyK" });
     await waitFor(() => settings().includes("Hold Ctrl or Alt with the key."), "the modifier rule");
