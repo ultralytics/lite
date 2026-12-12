@@ -370,7 +370,9 @@ function GitHubItemList({ items }: { items: RepositoryGroup["items"] }) {
                   {occurredAt ? ` ${relativeAge(occurredAt)}` : ""}
                 </ItemDescription>
                 {additions ? (
-                  <span className="ml-auto shrink-0 font-mono text-xs text-success">+{additions}</span>
+                  <span className="ml-auto shrink-0 font-mono text-xs text-green-600 dark:text-green-400">
+                    +{additions}
+                  </span>
                 ) : null}
                 {deletions ? (
                   <span className={cn("shrink-0 font-mono text-xs text-destructive", !additions && "ml-auto")}>
@@ -386,7 +388,7 @@ function GitHubItemList({ items }: { items: RepositoryGroup["items"] }) {
   );
 }
 
-const CARD = "rounded-lg border bg-card p-3 @max-[12rem]/inspector:p-2";
+const CARD = "rounded-lg bg-muted/60 p-3 @max-[12rem]/inspector:p-2";
 
 // One list so a tab, its icon and the name every surface calls it by cannot drift apart, including the
 // rail the panel collapses to.
@@ -1634,7 +1636,7 @@ function RepositorySection({
                   {repository.changes.length === 1 ? "file" : "files"}
                 </span>
                 <span className="ml-auto flex flex-wrap gap-x-1.5 font-mono text-sm font-medium" title={lineScope}>
-                  <span className="text-success">+{formatNumber.format(additions)}</span>
+                  <span className="text-green-600 dark:text-green-400">+{formatNumber.format(additions)}</span>
                   <span className="text-destructive">-{formatNumber.format(deletions)}</span>
                 </span>
               </p>
@@ -1711,7 +1713,9 @@ function RepositorySection({
                     ) : null}
                   </span>
                   {diff?.additions ? (
-                    <span className="shrink-0 font-mono text-xs text-success">+{diff.additions}</span>
+                    <span className="shrink-0 font-mono text-xs text-green-600 dark:text-green-400">
+                      +{diff.additions}
+                    </span>
                   ) : null}
                   {diff?.deletions ? (
                     <span className="shrink-0 font-mono text-xs text-destructive">-{diff.deletions}</span>
@@ -2480,7 +2484,7 @@ export const Inspector = memo(function Inspector({
                     render={
                       <TabsTrigger
                         value={value}
-                        className="h-7 flex-none text-xs @max-[12rem]/inspector:w-6 @min-[19rem]/inspector:px-2"
+                        className="h-7 flex-none text-xs text-foreground/60 dark:text-neutral-400 @max-[12rem]/inspector:w-6 @min-[19rem]/inspector:px-2"
                         aria-label={label}
                         onClick={tab === value ? () => refreshTab(value) : undefined}
                       />

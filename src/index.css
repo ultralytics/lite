@@ -83,9 +83,9 @@
   --muted-foreground: oklch(0.515 0 0);
   --accent: oklch(0.97 0 0);
   --accent-foreground: oklch(0.205 0 0);
-  --destructive: oklch(0.53 0.21 27);
-  --success: oklch(0.47 0.135 150);
-  --warning: oklch(0.485 0.122 58);
+  --destructive: oklch(0.577 0.245 27.325);
+  --success: oklch(0.723 0.219 142.136);
+  --warning: oklch(0.666 0.179 58.318);
   --ultralytics-logo-mark: #0b23a9;
   --ultralytics-logo-gradient-start: #09dbf0;
   --ultralytics-logo-gradient-end: #0b23a9;

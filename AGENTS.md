@@ -23,6 +23,7 @@ Repo-specific rules that sharpen these principles here:
 - **Launch through the user's PATH**: a launched app inherits a bare PATH and the PATH given to a child does not locate the program, so resolve provider CLIs against the login shell's PATH and run them by full path.
 - **Platform behavior lives in Rust** and the interface stays platform-neutral, so macOS, Windows, and Linux share one codebase.
 - **Use the generated components in `src/components/ui/`** rather than local lookalikes, and verify their Tailwind variants against the attributes Base UI actually emits — `data-orientation` is not `data-vertical`, and a wrong variant fails silently and reads as a styling mistake.
+- **Preserve Lite’s visual defaults** unless explicitly asked to change them. Keep the 0.1.14 green, orange and red palette, the compact translucent toolbar floating inside the terminal, the Git and Usage selector colors and subtle borderless panels, and matching one-pixel sidebar dividers.
 - **Lazy-load terminal and file-rendering dependencies**, and measure startup bundle changes before accepting new UI libraries.
 - **Keep the React contract camel-cased through Serde**, and remember every `Option` field arrives as `null` rather than as a missing key.
 
