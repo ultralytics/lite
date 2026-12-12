@@ -569,6 +569,9 @@ function AppContextMenu({
         setContext(nextContext);
         setOpen(hasMenuItems(nextContext));
       }}
+      onOpenChangeComplete={(open) => {
+        if (!open) setContext(EMPTY_MENU_CONTEXT);
+      }}
     >
       <ContextMenuTrigger render={children} />
       <ContextMenuContent className="w-44" finalFocus={() => context.editable ?? context.terminal?.textarea ?? true}>
