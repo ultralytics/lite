@@ -579,6 +579,52 @@ function AppContextMenu({
     >
       <ContextMenuTrigger render={children} />
       <ContextMenuContent className="w-44" finalFocus={() => context.editable ?? context.terminal?.textarea ?? true}>
+        {context.editable ? (
+          <ContextMenuItem disabled={!context.selectedText || readonly} onClick={() => edit(context, "cut")}>
+            <Scissors />
+            Cut
+            <ContextMenuShortcut>{shortcut}X</ContextMenuShortcut>
+          </ContextMenuItem>
+        ) : null}
+        {editGroup ? (
+          <ContextMenuItem
+            disabled={!context.selectedText}
+            onClick={() => writeClipboard(context.selectedText, context.selectedHtml)}
+          >
+            <Copy />
+            Copy
+            <ContextMenuShortcut>{shortcut}C</ContextMenuShortcut>
+          </ContextMenuItem>
+        ) : null}
+        {context.editable || context.terminal ? (
+          <ContextMenuItem
+            disabled={readonly}
+            onClick={(event) => {
+              event.preventBaseUIHandler();
+              // Release the menu's focus trap before the native paste targets an editor.
+              flushSync(() => {
+                setOpen(false);
+                menuActions.current?.unmount();
+              });
+              edit(context, "paste");
+            }}
+          >
+            <ClipboardPaste />
+            Paste
+            <ContextMenuShortcut>{shortcut}V</ContextMenuShortcut>
+          </ContextMenuItem>
+        ) : null}
+        {context.editable ? (
+          <>
+            <ContextMenuSeparator />
+            <ContextMenuItem onClick={() => edit(context, "selectAll")}>
+              <TextSelect />
+              Select all
+              <ContextMenuShortcut>{shortcut}A</ContextMenuShortcut>
+            </ContextMenuItem>
+          </>
+        ) : null}
+        {(linkGroup || surfaceGroup || sessionsGroup || context.zoomIn) && editGroup ? <ContextMenuSeparator /> : null}
         {context.revert ? (
           <ContextMenuItem onClick={() => context.revert?.click()}>
             <RotateCcw />
@@ -752,52 +798,6 @@ function AppContextMenu({
             <ContextMenuItem variant="destructive" disabled={startingIds.size > 0} onClick={onCloseAll}>
               <Trash2 />
               Close all sessions
-            </ContextMenuItem>
-          </>
-        ) : null}
-        {(linkGroup || surfaceGroup || sessionsGroup || context.zoomIn) && editGroup ? <ContextMenuSeparator /> : null}
-        {context.editable ? (
-          <ContextMenuItem disabled={!context.selectedText || readonly} onClick={() => edit(context, "cut")}>
-            <Scissors />
-            Cut
-            <ContextMenuShortcut>{shortcut}X</ContextMenuShortcut>
-          </ContextMenuItem>
-        ) : null}
-        {context.editable || context.selectedText ? (
-          <ContextMenuItem
-            disabled={!context.selectedText}
-            onClick={() => writeClipboard(context.selectedText, context.selectedHtml)}
-          >
-            <Copy />
-            Copy
-            <ContextMenuShortcut>{shortcut}C</ContextMenuShortcut>
-          </ContextMenuItem>
-        ) : null}
-        {context.editable || context.terminal ? (
-          <ContextMenuItem
-            disabled={readonly}
-            onClick={(event) => {
-              event.preventBaseUIHandler();
-              // Release the menu's focus trap before the native paste targets an editor.
-              flushSync(() => {
-                setOpen(false);
-                menuActions.current?.unmount();
-              });
-              edit(context, "paste");
-            }}
-          >
-            <ClipboardPaste />
-            Paste
-            <ContextMenuShortcut>{shortcut}V</ContextMenuShortcut>
-          </ContextMenuItem>
-        ) : null}
-        {context.editable ? (
-          <>
-            <ContextMenuSeparator />
-            <ContextMenuItem onClick={() => edit(context, "selectAll")}>
-              <TextSelect />
-              Select all
-              <ContextMenuShortcut>{shortcut}A</ContextMenuShortcut>
             </ContextMenuItem>
           </>
         ) : null}
