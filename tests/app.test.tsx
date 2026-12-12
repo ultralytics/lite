@@ -491,6 +491,12 @@ describe("app", () => {
     expect(launch).toMatchObject({ agent: "codex", cwd: "/home/lite/repos/lite-fix-login", resume: false });
     worktreeId = launch.sessionId;
     await waitFor(() => !dialog(), "the dialog to close");
+    const title = "01a26bc4-c993-7793-a8d0-d8a1c... | Fix | login | Ready | Ultrafast";
+    await print(`\x1b]0;${title}\x07`);
+    await click(button("Git"));
+    await waitFor(() => panel().includes("Ultrafast"), "the Codex service tier");
+    expect(await recorded("record_codex_session", from)).toMatchObject({ sessionId: worktreeId, title });
+    expect(row(worktreeId)?.querySelector("[data-session-title]")?.textContent).toBe("Fix | login");
 
     ipc.prepare_repository = () => {
       throw new Error("clone failed: network unreachable");

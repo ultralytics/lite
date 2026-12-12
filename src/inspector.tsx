@@ -71,6 +71,7 @@ import {
 import { SEMANTIC_PROGRESS_CLASSES, type SemanticTone } from "@/lib/semantic-styles";
 import { cn, including, without } from "@/lib/utils";
 import {
+  readCodexTier,
   readTerminalInput,
   readTerminalOutput,
   readTerminalStream,
@@ -413,6 +414,7 @@ interface UsageSnapshot {
   identity: AccountIdentity | null;
   model: string | null;
   reasoning: string | null;
+  serviceTier: string | null;
   contextUsedPercent: number | null;
   contextWindow: number | null;
   contextTokens: number | null;
@@ -1773,22 +1775,22 @@ export function clearInspectorCache(sessionId: string) {
 }
 
 function GitPanel({
-  rootId,
-  sessionId,
+  session,
   remote,
   active,
   fontSize,
   searchRef,
   onLoad,
 }: {
-  rootId: string;
-  sessionId: string;
+  session: Session;
   remote: string;
   active: boolean;
   fontSize: number;
   searchRef: RefObject<HTMLInputElement | null>;
   onLoad: (tab: InspectorTab) => void;
 }) {
+  const { id: sessionId, rootId, agent, account, host, running } = session;
+  const [tier, setTier] = useState<string | null>();
   const [references, setReferences] = useState(() => namedInSession(sessionId, remote));
   const [status, setStatus] = useState(() => {
     const cached = gitStatusCache.get(sessionId);
@@ -1817,6 +1819,12 @@ function GitPanel({
     let settle = 0;
     const scan = () => {
       settle = 0;
+      if (agent === "codex") setTier(readCodexTier(sessionId));
+      else if (!host && running && (agent === "claude" || agent === "gemini")) {
+        void invoke<UsageSnapshot | null>("read_usage_snapshot", { sessionId, account })
+          .then((report) => setTier(report?.serviceTier))
+          .catch(() => setTier(null));
+      }
       const next = namedInSession(sessionId, remote);
       setReferences((current) => {
         // Alternate-screen redraws can hide earlier conversation text, so an observed reference stays
@@ -1840,7 +1848,7 @@ function GitPanel({
       window.clearTimeout(settle);
       unsubscribe();
     };
-  }, [active, remote, sessionId]);
+  }, [active, remote, sessionId, agent, account, host, running]);
 
   // GitHub's answers since the panel was last opened or refreshed, by item, with the reference set each
   // answered: what GitHub said, or null for an item it says does not exist. A listed item is asked again
@@ -2021,7 +2029,25 @@ function GitPanel({
         />
       ) : null}
       <div className={`min-h-0 flex-1 flex-col ${diffPath ? "hidden" : "flex"}`}>
-        <SearchInput inputRef={searchRef} value={query} placeholder="Search items" onChange={setQuery} />
+        <div className="flex shrink-0 flex-wrap items-center gap-2 p-2">
+          <SearchInput
+            inputRef={searchRef}
+            value={query}
+            placeholder="Search items"
+            onChange={setQuery}
+            className="min-w-0 flex-[1_1_7rem]"
+          />
+          {running && tier && !/^(standard|default|auto|fast off)$/i.test(tier) ? (
+            <Badge
+              variant="secondary"
+              title={`${sessionLabel(session)} service tier`}
+              className="max-w-full capitalize"
+            >
+              <ProviderIcon agent={agent} provider={session.provider} />
+              <span className="truncate">{tier === "Fast on" ? "Fast" : tier}</span>
+            </Badge>
+          ) : null}
+        </div>
         <ScrollArea className="min-h-0 flex-1">
           <div className="flex flex-col gap-5 p-3" style={contentZoomStyle(fontSize)}>
             {error ? <p className="text-sm text-destructive">{error}</p> : null}
@@ -2532,8 +2558,7 @@ export const Inspector = memo(function Inspector({
             <TabsContent value="git" keepMounted className="min-h-0 overflow-hidden">
               <GitPanel
                 key={`${session.rootId}:${reload.git}`}
-                rootId={session.rootId}
-                sessionId={session.id}
+                session={session}
                 remote={remote}
                 active={tab === "git" && !collapsed}
                 fontSize={fontSize}

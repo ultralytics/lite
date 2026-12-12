@@ -1055,6 +1055,7 @@ fn usage_reports_reach_the_page_and_are_deleted_with_the_session() {
     let own = snapshot(
         serde_json::json!({
             "model": { "display_name": "Opus" },
+            "fast_mode": true,
             "effort": { "level": "high" },
             "context_window": { "total_input_tokens": 1200, "total_output_tokens": 300, "used_percentage": 25.0, "context_window_size": 9600 },
             "rate_limits": { "five_hour": { "used_percentage": 10.0, "resets_at": 1 } }
@@ -1077,6 +1078,7 @@ fn usage_reports_reach_the_page_and_are_deleted_with_the_session() {
         directory.join(format!("usage-{other}.json")),
     );
     let report = serde_json::to_value(usage("claude", &id).unwrap().unwrap()).unwrap();
+    assert_eq!(report["serviceTier"], "Fast");
     assert_eq!(
         (
             report["reasoning"].as_str(),

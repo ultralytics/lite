@@ -56,7 +56,7 @@ const CODEX_NOTIFICATION_ARGS: [&str; 9] = [
     "-c",
     r#"tui.notification_condition="always""#,
     "-c",
-    r#"tui.terminal_title=["session-id","thread","status"]"#,
+    r#"tui.terminal_title=["session-id","thread","status","fast-mode"]"#,
 ];
 const SUPPORTED_KEYS: [&str; 8] = [
     "claude",
@@ -979,6 +979,7 @@ pub struct UsageSnapshot {
     identity: Option<AccountIdentity>,
     model: Option<String>,
     reasoning: Option<String>,
+    service_tier: Option<String>,
     context_used_percent: Option<f64>,
     context_window: Option<u64>,
     context_tokens: Option<u64>,
@@ -2255,10 +2256,9 @@ fn claude_launch_id<R: Runtime>(
     known: Option<&str>,
     free: impl Fn(&str) -> bool,
 ) -> (String, bool) {
-    let reported = usage_directory(app, account)
+    let reported = read_usage_snapshot(app.clone(), account, session_id)
         .ok()
-        .and_then(|directory| fs::read(directory.join(format!("usage-{session_id}.json"))).ok())
-        .and_then(|usage| serde_json::from_slice::<UsageSnapshot>(&usage).ok())
+        .flatten()
         .and_then(|usage| usage.conversation)
         .filter(|id| uuid::Uuid::parse_str(id).is_ok() && free(id));
     let projects: Vec<PathBuf> = provider_home(app, "claude", account)
@@ -2414,6 +2414,23 @@ fn usage_directory<R: Runtime>(
             .join("accounts")
             .join(account_folder("claude", account)?)),
         None => Ok(directory),
+    }
+}
+
+// Git needs only this session's local report. Asking the provider for account limits belongs to Usage.
+#[tauri::command(async)]
+fn read_usage_snapshot<R: Runtime>(
+    app: AppHandle<R>,
+    account: Option<&str>,
+    session_id: &str,
+) -> Result<Option<UsageSnapshot>, String> {
+    let path = usage_directory(&app, account)?.join(format!("usage-{session_id}.json"));
+    match fs::read(path) {
+        Ok(bytes) => serde_json::from_slice(&bytes)
+            .map(Some)
+            .map_err(|error| error.to_string()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.to_string()),
     }
 }
 
@@ -2620,6 +2637,14 @@ fn write_usage_snapshot(
                 .and_then(serde_json::Value::as_str)
                 .map(str::to_owned)
                 .or_else(|| thinking.map(|_| "on".into())),
+        },
+        service_tier: if input["fast_mode"] == true {
+            Some("Fast".into())
+        } else {
+            input["service_tier"]
+                .as_str()
+                .or_else(|| context["current_usage"]["service_tier"].as_str())
+                .map(str::to_owned)
         },
         context_used_percent: reported
             .map(|reported| share(input_tokens + output_tokens).unwrap_or(reported)),
@@ -3345,17 +3370,21 @@ fn codex_exchange<S: Read + Write, F: FnOnce(&S) -> Result<(), String>>(
                 .into(),
         ))
         .map_err(|error| error.to_string())?;
-    for (id, method, params) in requests {
+    let request = |(id, method, params): &(u64, &str, serde_json::Value)| {
+        Message::Text(
+            serde_json::json!({"method":method,"id":id,"params":params})
+                .to_string()
+                .into(),
+        )
+    };
+    for call in requests {
         socket
-            .send(Message::Text(
-                serde_json::json!({"method":method,"id":id,"params":params})
-                    .to_string()
-                    .into(),
-            ))
+            .send(request(call))
             .map_err(|error| error.to_string())?;
     }
 
     let mut responses = HashMap::new();
+    let mut retried_usage = false;
     while responses.len() < requests.len() {
         let message = socket.read().map_err(|error| error.to_string())?;
         let Ok(message) = message.to_text() else {
@@ -3366,29 +3395,32 @@ fn codex_exchange<S: Read + Write, F: FnOnce(&S) -> Result<(), String>>(
         let Some(id) = message.get("id").and_then(serde_json::Value::as_u64) else {
             continue;
         };
-        if requests.iter().any(|request| request.0 == id) {
-            if let Some(error) = message.get("error") {
-                let missing_thread = requests.iter().find(|request| request.0 == id).is_some_and(
-                    |(_, method, params)| {
-                        let Some(thread_id) =
-                            params.get("threadId").and_then(serde_json::Value::as_str)
-                        else {
-                            return false;
-                        };
-                        method == &"thread/read"
-                            && error.get("code").and_then(serde_json::Value::as_i64) == Some(-32600)
-                            && error.get("message").and_then(serde_json::Value::as_str)
-                                == Some(&format!("thread not loaded: {thread_id}"))
-                    },
-                );
-                if missing_thread {
-                    responses.insert(id, serde_json::Value::Null);
-                    continue;
-                }
+        let Some(call @ (_, method, params)) = requests.iter().find(|call| call.0 == id) else {
+            continue;
+        };
+        if let Some(error) = message.get("error") {
+            let missing_thread = *method == "thread/read"
+                && error["code"] == -32600
+                && params["threadId"].as_str().is_some_and(|thread| {
+                    error["message"] == format!("thread not loaded: {thread}")
+                });
+            // Only the lifetime token total needs this profile. Retry it once on the same connection,
+            // then leave the total absent so the session context and plan limits still reach the panel.
+            let usage_timeout = *method == "account/usage/read"
+                && error["code"] == -32603
+                && error["message"] == "token usage profile fetch timed out";
+            if usage_timeout && !retried_usage {
+                retried_usage = true;
+                socket
+                    .send(request(call))
+                    .map_err(|error| error.to_string())?;
+                continue;
+            }
+            if !missing_thread && !usage_timeout {
                 return Err(format!("Codex app server request failed: {error}"));
             }
-            responses.insert(id, message.get("result").cloned().unwrap_or_default());
         }
+        responses.insert(id, message.get("result").cloned().unwrap_or_default());
     }
     Ok(responses)
 }
@@ -8712,20 +8744,14 @@ async fn read_usage<R: Runtime>(
                 if agent == "claude" {
                     refresh_claude_usage(&app, account.as_deref());
                 }
-                let directory = usage_directory(&app, account.as_deref())?;
-                let path = directory.join(format!("usage-{session_id}.json"));
-                let mut usage = match fs::read(path) {
-                    Ok(bytes) => {
-                        serde_json::from_slice(&bytes).map_err(|error| error.to_string())?
-                    }
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => shell_agent
-                        .and_then(|processes| {
+                let mut usage = read_usage_snapshot(app.clone(), account.as_deref(), &session_id)?
+                    .or_else(|| {
+                        shell_agent.and_then(|processes| {
                             let processes = processes.lock().ok()?.clone();
                             claude_shell_context(&app, &processes)
                         })
-                        .unwrap_or_default(),
-                    Err(error) => return Err(error.to_string()),
-                };
+                    })
+                    .unwrap_or_default();
                 // Claude's limits are account-wide, while its context and cost belong to this session.
                 if agent == "claude" {
                     usage.windows = claude_limits(&app, account.as_deref());
@@ -9178,6 +9204,7 @@ pub fn run() {
             worktree_state,
             remove_worktree,
             forget_worktree,
+            read_usage_snapshot,
             read_usage,
             agent_availability,
             agent_update_available,
