@@ -327,6 +327,8 @@ describe("app", () => {
     await contextMenu(pane());
     await click(menuItem("Zoom out"));
     expect(size()).toBe(zoomed - 1);
+    keydown(terminalInput(), "=", { ...mod, code: "Equal", keyCode: 187 });
+    await waitFor(() => size() === zoomed, "a single keyboard zoom step");
     const from = calls.length;
     ipc.paste_clipboard = () => true;
     await contextMenu(pane());

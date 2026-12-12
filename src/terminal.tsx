@@ -23,7 +23,7 @@ import {
   subscribeOutput,
   writeSession,
 } from "@/output-store";
-import { eventCombo, IS_MAC, matchesShortcut } from "@/shortcuts";
+import { eventCombo, IS_MAC, matchesShortcut, SESSION_NUMBER, zoomStep } from "@/shortcuts";
 import type { Theme } from "@/theme";
 import type { Agent, FileEntry } from "@/types";
 
@@ -567,8 +567,6 @@ export function TerminalView({
   openFileRef.current = onOpenFile;
   const recoverRef = useRef(onRecover);
   recoverRef.current = onRecover;
-  const zoomRef = useRef(onZoom);
-  zoomRef.current = onZoom;
   const terminalRef = useRef<Terminal | null>(null);
   const searchAddonRef = useRef<SearchAddon | null>(null);
   const searchInputRef = useRef<HTMLInputElement>(null);
@@ -749,7 +747,7 @@ export function TerminalView({
     terminal.element?.addEventListener("paste", paste, true);
     terminal.attachCustomKeyEventHandler((event) => {
       if (event.type !== "keydown") return true;
-      const shortcut = (event.metaKey || event.ctrlKey) && eventCombo(event);
+      const shortcut = (event.metaKey || event.ctrlKey || event.altKey) && eventCombo(event);
       // Let the webview deliver a paste event instead of sending Ctrl+V to the process.
       if (shortcut === "Mod+V") return false;
       // The selection lives in xterm. Without one, Ctrl+C still interrupts the foreground process.
@@ -790,16 +788,8 @@ export function TerminalView({
         terminal.input(event.key);
         return false;
       }
-      const step = matchesShortcut(event, "zoomIn")
-        ? 1
-        : matchesShortcut(event, "zoomOut")
-          ? -1
-          : matchesShortcut(event, "zoomReset")
-            ? 0
-            : undefined;
-      if (step === undefined) return true;
-      zoomRef.current(step);
-      return false;
+      // Let the workspace switch sessions and zoom once. xterm otherwise sends Ctrl+3…7 to the shell.
+      return !shortcut || (!SESSION_NUMBER.test(shortcut) && zoomStep(shortcut) === undefined);
     });
 
     return () => {
@@ -987,9 +977,9 @@ export function TerminalView({
         }
       }}
     >
-      <button type="button" hidden data-context-zoom-in onClick={() => zoomRef.current(1)} />
-      <button type="button" hidden data-context-zoom-out onClick={() => zoomRef.current(-1)} />
-      <button type="button" hidden data-context-zoom-reset onClick={() => zoomRef.current(0)} />
+      <button type="button" hidden data-context-zoom-in onClick={() => onZoom(1)} />
+      <button type="button" hidden data-context-zoom-out onClick={() => onZoom(-1)} />
+      <button type="button" hidden data-context-zoom-reset onClick={() => onZoom(0)} />
       <button type="button" hidden data-terminal-search onClick={openSearch} />
       <button type="button" hidden data-terminal-scroll-bottom onClick={scrollToBottom} />
       {searchOpen ? (

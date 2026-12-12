@@ -119,13 +119,16 @@ import {
 import { providerName } from "@/provider-auth";
 import { SettingsDialog } from "@/settings-dialog";
 import {
+  eventCombo,
   IS_MAC,
   matchesShortcut,
+  SESSION_NUMBER,
   ShortcutCaps,
   type ShortcutId,
   shortcutAria,
   shortcutKeys,
   shortcutText,
+  zoomStep,
 } from "@/shortcuts";
 import type { TerminalMenu } from "@/terminal";
 import { applyTheme, contentZoomStyle, initialTheme, storedFontSize, type Theme, zoomedFontSize } from "@/theme";
@@ -2101,13 +2104,9 @@ function App() {
     function onKeyDown(event: KeyboardEvent) {
       if (event.defaultPrevented || (!event.metaKey && !event.ctrlKey && !event.altKey)) return;
       if (event.target instanceof Element && event.target.closest('[role="dialog"]')) return;
-      const step = matchesShortcut(event, "zoomIn")
-        ? 1
-        : matchesShortcut(event, "zoomOut")
-          ? -1
-          : matchesShortcut(event, "zoomReset")
-            ? 0
-            : undefined;
+      const combo = eventCombo(event);
+      if (!combo) return;
+      const step = zoomStep(combo);
       const preview = event.target instanceof Element ? event.target.closest<HTMLElement>("[data-context-zoom]") : null;
       if (preview && step !== undefined) {
         const action = step === 1 ? "zoom-in" : step === -1 ? "zoom-out" : "zoom-reset";
@@ -2124,27 +2123,27 @@ function App() {
         event.preventDefault();
         return;
       }
-      if (matchesShortcut(event, "switchSession")) setSessionSwitcherOpen(true);
-      else if (matchesShortcut(event, "newSession")) openNewSession();
-      else if (matchesShortcut(event, "settings")) setSettingsOpen(true);
-      else if (matchesShortcut(event, "closeSession") && selectedRef.current) closeRef.current(selectedRef.current);
-      else if (matchesShortcut(event, "nextAttention")) {
+      if (combo === shortcutKeys("switchSession")) setSessionSwitcherOpen(true);
+      else if (combo === shortcutKeys("newSession")) openNewSession();
+      else if (combo === shortcutKeys("settings")) setSettingsOpen(true);
+      else if (combo === shortcutKeys("closeSession") && selectedRef.current) closeRef.current(selectedRef.current);
+      else if (combo === shortcutKeys("nextAttention")) {
         const target = [...attentionRef.current]
           .reverse()
           .map((id) => sessionsRef.current.find((session) => session.id === id))
           .find((session) => session !== undefined);
         if (!target) return;
         openRef.current(target);
-      } else if (matchesShortcut(event, "nextSession") || matchesShortcut(event, "previousSession")) {
+      } else if (combo === shortcutKeys("nextSession") || combo === shortcutKeys("previousSession")) {
         // Cycling walks the same list the numbers count, wrapping at either end.
         const list = visibleRef.current;
         if (!list.length) return;
         const at = list.findIndex((session) => session.id === selectedRef.current?.id);
-        const step = matchesShortcut(event, "nextSession") ? 1 : -1;
+        const step = combo === shortcutKeys("nextSession") ? 1 : -1;
         openRef.current(list[(at + step + list.length) % list.length]);
-      } else if ((IS_MAC ? event.metaKey : event.ctrlKey) && !event.altKey && event.key >= "1" && event.key <= "9") {
+      } else if (SESSION_NUMBER.test(combo)) {
         // The numbers count the sessions the sidebar is showing, so a search narrows them with the list.
-        const target = visibleRef.current[Number(event.key) - 1];
+        const target = visibleRef.current[Number(combo.slice(-1)) - 1];
         if (!target) return;
         // Reaching a session by number is the same act as clicking it, including bringing it back.
         openRef.current(target);
