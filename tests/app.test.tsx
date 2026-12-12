@@ -675,7 +675,7 @@ describe("app", () => {
     expect(field("OpenAI API key")).toBeNull();
 
     await click(byText("Shortcuts"));
-    await click(button("Change the New session shortcut"));
+    await click(await enabled("Change the New session shortcut"));
     const recorder = button("Press the new keys for New session") as HTMLButtonElement;
     keydown(recorder, "k", { code: "KeyK" });
     await waitFor(() => settings().includes("Hold Ctrl or Alt with the key."), "the modifier rule");

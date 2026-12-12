@@ -929,6 +929,7 @@ export function NewSessionDialog({
     const panel = pickers.find((picker) => picker.id === choice.id);
     const authProvider = "signIn" in choice ? choice : undefined;
     const account = selectedAccount(choice);
+    const target = sessionLabel({ ...choice, account }) + (placeLabel ? ` in ${placeLabel}` : "");
     const authStatus = authProvider
       ? auth?.find((entry) => entry.name === authProvider.id && entry.account === (account ?? null))
       : undefined;
@@ -980,7 +981,7 @@ export function NewSessionDialog({
           type="button"
           disabled={disabled}
           onClick={() => launch(agent)}
-          aria-label={`Start ${sessionLabel({ agent, account })}${placeLabel ? ` in ${placeLabel}` : ""}`}
+          aria-label={`Start ${target}`}
           className="flex h-14 min-w-0 flex-1 items-center gap-3 rounded-xl pl-3 text-left outline-none focus-visible:ring-2 focus-visible:ring-ring/50 disabled:cursor-not-allowed"
         >
           <Tile>
@@ -1049,7 +1050,7 @@ export function NewSessionDialog({
             variant="outline"
             size="icon-sm"
             tooltip="Resume a conversation saved in this folder"
-            aria-label={`Resume with ${sessionLabel({ agent, account })}${placeLabel ? ` in ${placeLabel}` : ""}`}
+            aria-label={`Resume with ${target}`}
             disabled={disabled || (!remote && !state?.available)}
             onClick={() => launch(agent, true)}
           >

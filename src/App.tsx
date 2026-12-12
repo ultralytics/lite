@@ -45,6 +45,7 @@ import {
 } from "lucide-react";
 import {
   Component,
+  type CSSProperties,
   lazy,
   type ReactElement,
   type ReactNode,
@@ -1385,6 +1386,7 @@ function SessionRow({
   starting,
   working,
   renaming,
+  textZoom,
   groupBounded,
   onSelect,
   onRename,
@@ -1402,6 +1404,7 @@ function SessionRow({
   starting: boolean;
   working: boolean;
   renaming: boolean;
+  textZoom: CSSProperties;
   groupBounded: boolean;
   onSelect: () => void;
   onRename: (name: string) => void;
@@ -1612,6 +1615,7 @@ function SessionRow({
           autoFocus
           defaultValue={session.name}
           className="min-w-0 flex-1"
+          style={textZoom}
           aria-label="Session name"
           onFocus={(event) => event.currentTarget.select()}
           onBlur={(event) => saveName(event.currentTarget.value)}
@@ -1629,6 +1633,7 @@ function SessionRow({
             <button
               type="button"
               data-session-title
+              style={textZoom}
               aria-current={active || undefined}
               className="truncate rounded-sm text-left focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
               title={session.name}
@@ -1656,6 +1661,7 @@ function SessionRow({
           </div>
           <div
             className="mt-0.5 block w-fit max-w-full truncate font-mono text-[11px] text-muted-foreground @max-[15rem]/sessions:group-hover/item:invisible @max-[15rem]/sessions:group-focus-within/item:invisible"
+            style={textZoom}
             title={hostPath(session, session.cwd)}
           >
             {sessionPath(session)}
@@ -1815,6 +1821,8 @@ function App() {
   const [terminalFont, setTerminalFont] = useState(() => localStorage.getItem(TERMINAL_FONT_FAMILY_KEY) ?? "");
   const [terminalFontSize, setTerminalFontSize] = useState(() => storedFontSize(TERMINAL_FONT_KEY));
   const [sidebarFontSize, setSidebarFontSize] = useState(() => storedFontSize(SIDEBAR_FONT_KEY));
+  // Zoom the text, keeping room for the badge and actions even in the narrowest open sidebar.
+  const sidebarZoom = contentZoomStyle(sidebarFontSize);
   const [inspectorFontSize, setInspectorFontSize] = useState(() => storedFontSize(INSPECTOR_FONT_KEY));
   const layout = useRef<HTMLDivElement>(null);
   const sidebarPanel = useRef<PanelImperativeHandle>(null);
@@ -3548,13 +3556,9 @@ function App() {
                     />
                     <ScrollArea className="min-h-0 flex-1">
                       {/* Clipped so a dragged row's transform never lengthens what edge scrolling can reach. */}
-                      <div
-                        className="flex min-h-full flex-col space-y-0.5 overflow-clip px-2 pb-2"
-                        data-session-list
-                        style={contentZoomStyle(sidebarFontSize)}
-                      >
+                      <div className="flex min-h-full flex-col space-y-0.5 overflow-clip px-2 pb-2" data-session-list>
                         {query && !visible.length ? (
-                          <p className="px-2 py-1.5 text-xs wrap-anywhere text-muted-foreground">
+                          <p style={sidebarZoom} className="px-2 py-1.5 text-xs wrap-anywhere text-muted-foreground">
                             No session matches “{query}”.
                           </p>
                         ) : null}
@@ -3572,7 +3576,7 @@ function App() {
                               {sessionView.grouping === "none" && !archive ? null : (
                                 <button
                                   type="button"
-                                  className="flex h-7 w-full items-center gap-1.5 rounded-md px-1.5 text-left text-[11px] font-medium text-muted-foreground hover:bg-sidebar-accent/60 hover:text-sidebar-accent-foreground outline-none focus-visible:ring-[3px] focus-visible:ring-ring/50"
+                                  className="flex min-h-7 w-full items-center gap-1.5 rounded-md px-1.5 text-left text-[11px] font-medium text-muted-foreground hover:bg-sidebar-accent/60 hover:text-sidebar-accent-foreground outline-none focus-visible:ring-[3px] focus-visible:ring-ring/50"
                                   title={group.title}
                                   aria-label={`${group.name}, ${group.sessions.length} session${group.sessions.length === 1 ? "" : "s"}`}
                                   aria-expanded={open}
@@ -3605,14 +3609,16 @@ function App() {
                                   ) : (
                                     <Folder aria-hidden="true" className="size-3" />
                                   )}
-                                  <span className="min-w-0 flex-1 truncate">{group.name}</span>
+                                  <span className="min-w-0 flex-1 truncate" style={sidebarZoom}>
+                                    {group.name}
+                                  </span>
                                   <span className="tabular-nums">{group.sessions.length}</span>
                                 </button>
                               )}
                               {open ? (
                                 <div className="space-y-0.5">
                                   {archive && !group.sessions.length && !query.trim() ? (
-                                    <p className="px-2 py-1.5 text-xs text-muted-foreground">
+                                    <p style={sidebarZoom} className="px-2 py-1.5 text-xs text-muted-foreground">
                                       Drag a session here to archive it.
                                     </p>
                                   ) : null}
@@ -3626,6 +3632,7 @@ function App() {
                                       starting={startingIds.has(session.id)}
                                       working={working.has(session.id)}
                                       renaming={renamingId === session.id}
+                                      textZoom={sidebarZoom}
                                       groupBounded={sessionView.grouping === "state"}
                                       onSelect={() => openRef.current(session)}
                                       onRename={(name) =>

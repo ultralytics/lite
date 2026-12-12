@@ -68,6 +68,7 @@ import {
   type ShortcutId,
   setShortcutKeys,
   shortcutKeys,
+  shortcutText,
   useShortcutKeys,
 } from "@/shortcuts";
 import type { Theme } from "@/theme";
@@ -120,7 +121,7 @@ function ShortcutRow({
       ) : null}
       <button
         type="button"
-        aria-label={recording ? `Press the new keys for ${label}` : `Change the ${label} shortcut`}
+        aria-label={recording ? `Press the new keys for ${label}` : `Change the ${label} shortcut, ${shortcutText(id)}`}
         className={`flex h-7 min-w-24 items-center justify-end rounded-md px-1.5 outline-none focus-visible:ring-2 focus-visible:ring-ring ${recording ? "bg-muted text-xs text-muted-foreground" : "hover:bg-muted"}`}
         onClick={() => {
           setError("");
