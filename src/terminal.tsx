@@ -366,6 +366,8 @@ function selectedLines(terminal: Terminal, selection: string) {
       !head ||
       line.table ||
       previous.table ||
+      // Two Markdown rows can meet at the right margin even when neither wraps.
+      (previous.text.endsWith("|") && head.startsWith("|")) ||
       LIST_ITEM.test(line.text) ||
       line.indent !== previous.lead ||
       // Codex and Claude's prompt wrap a column short of the edge, so a word that would only just fit
