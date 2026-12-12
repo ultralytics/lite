@@ -349,6 +349,8 @@ function EditorSearch({
           ref={input}
           main-field="true"
           value={query.search}
+          autoComplete="off"
+          spellCheck={false}
           placeholder="Find in file"
           aria-label="Find in file"
           aria-invalid={query.search !== "" && !query.valid ? true : undefined}
@@ -411,6 +413,8 @@ function EditorSearch({
             ref={replaceInput}
             autoFocus
             value={query.replace}
+            autoComplete="off"
+            spellCheck={false}
             placeholder="Replace with"
             aria-label="Replace with"
             onChange={(event) => commit({ replace: event.target.value })}

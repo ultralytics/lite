@@ -76,6 +76,8 @@ import { agentLabel, type SignInTarget, sessionLabel, tilde } from "@/types";
 // A row inside a section's list: the list draws the frame, each row only the line above it.
 const ROW = "rounded-none border-x-0 border-b-0 first:border-t-0";
 
+const PANEL = "min-w-0 space-y-6 overflow-y-auto overscroll-contain px-1";
+
 const SIGN_INS = Object.values(AUTH_PROVIDERS).filter((option) => option.signIn);
 
 // One shortcut row: the caps it answers to, which turn into a recorder on a click and take the next
@@ -98,7 +100,11 @@ function ShortcutRow({
       <ItemContent>
         <ItemTitle className="font-normal">{label}</ItemTitle>
       </ItemContent>
-      {error ? <span className="text-xs text-destructive">{error}</span> : null}
+      {error ? (
+        <span role="alert" className="text-xs text-destructive">
+          {error}
+        </span>
+      ) : null}
       {keys !== SHORTCUTS[id].keys ? (
         <ActionIconButton
           size="icon-xs"
@@ -347,9 +353,12 @@ export function SettingsDialog({
             {error}
           </p>
         ) : null}
-        <DialogBody className="flex">
-          <Tabs defaultValue={tab} orientation="vertical" className="min-h-full w-full gap-6">
-            <TabsList variant="line" className="w-36 shrink-0 items-stretch justify-start border-r pr-4">
+        <DialogBody className="overflow-y-hidden">
+          <Tabs defaultValue={tab} orientation="vertical" className="h-full gap-5">
+            <TabsList
+              aria-label="Settings"
+              className="w-36 shrink-0 items-stretch gap-1 bg-transparent p-0 *:h-8 *:flex-none *:px-2.5 *:hover:bg-muted/60 *:data-active:bg-muted *:data-active:shadow-none"
+            >
               <TabsTrigger value="general">
                 <SlidersHorizontal />
                 General
@@ -367,7 +376,7 @@ export function SettingsDialog({
                 About
               </TabsTrigger>
             </TabsList>
-            <TabsContent value="general" className="min-w-0 space-y-6">
+            <TabsContent value="general" className={PANEL}>
               <Section title="Appearance">
                 <Setting title="Theme" description="How Lite and its terminals look.">
                   <fieldset aria-label="Theme" className="flex rounded-lg border-0 bg-muted p-0.5">
@@ -471,7 +480,7 @@ export function SettingsDialog({
                 </Setting>
               </Section>
             </TabsContent>
-            <TabsContent value="accounts" className="min-w-0 space-y-6">
+            <TabsContent value="accounts" className={PANEL}>
               <Section
                 title="API keys"
                 description="One key per vendor, kept on this computer. A saved key comes before the vendor’s sign-in."
@@ -621,7 +630,7 @@ export function SettingsDialog({
                 onSaved={read}
               />
             </TabsContent>
-            <TabsContent value="shortcuts" className="min-w-0 space-y-6">
+            <TabsContent value="shortcuts" className={PANEL}>
               <Section title="Customizable" description="Click a shortcut, then press the keys you would rather use.">
                 {SHORTCUT_IDS.map((id) => (
                   <ShortcutRow
@@ -652,7 +661,7 @@ export function SettingsDialog({
                 </Section>
               ))}
             </TabsContent>
-            <TabsContent value="about" className="min-w-0 space-y-6">
+            <TabsContent value="about" className={PANEL}>
               <div className="flex flex-col items-center pt-2 text-center">
                 <UltralyticsLogomark className="size-14" />
                 <div className="mt-3 flex items-center gap-2">

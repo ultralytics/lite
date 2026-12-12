@@ -992,7 +992,6 @@ export function TerminalView({
       <button type="button" hidden data-context-zoom-reset onClick={() => zoomRef.current(0)} />
       <button type="button" hidden data-terminal-search onClick={openSearch} />
       <button type="button" hidden data-terminal-scroll-bottom onClick={scrollToBottom} />
-      {/* An open find bar takes the corner over the session actions, as an editor's find widget does. */}
       {searchOpen ? (
         <div className="absolute top-2 right-2 z-30 w-72 max-w-[calc(100%-1rem)] rounded-lg bg-background shadow-lg">
           <InputGroup>
@@ -1002,6 +1001,8 @@ export function TerminalView({
             <InputGroupInput
               ref={searchInputRef}
               value={searchQuery}
+              autoComplete="off"
+              spellCheck={false}
               placeholder="Find in terminal"
               aria-label="Find in terminal"
               onChange={(event) => {

@@ -105,7 +105,7 @@ import { Toaster, toast } from "@/components/ui/toast";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
 import { clearInspectorCache, Inspector, rememberGitHubReferences, SearchInput, unsavedFile } from "@/inspector";
 import { including, without } from "@/lib/utils";
-import { NewSessionDialog, SESSION_CHOICES } from "@/new-session-dialog";
+import { CODEX_CHOICES, DEFAULT_CHOICES, NewSessionDialog } from "@/new-session-dialog";
 import {
   appendOutput,
   clearOutput,
@@ -938,7 +938,7 @@ function VersionBadge({
 }) {
   if (!commit && !version) return null;
   return (
-    <Tooltip>
+    <Tooltip disableHoverablePopup={false}>
       <TooltipTrigger
         render={
           <Badge
@@ -1263,27 +1263,27 @@ function SessionSwitcher({
 
 // The first thing a new install shows: every agent Lite can run, each one click from a session, so
 // the way in is the choice itself rather than a button that leads to it.
-function Welcome({ onChoose, onSettings }: { onChoose: (choice: string) => void; onSettings: () => void }) {
+function Welcome({ onChoose, onAccounts }: { onChoose: (choice: string) => void; onAccounts: () => void }) {
   return (
-    <div className="flex h-full flex-col items-center justify-center gap-8 overflow-auto p-8 text-center">
-      <div className="flex flex-col items-center gap-3">
-        <UltralyticsLogomark className="size-12" />
+    <div className="@container/welcome flex h-full flex-col items-center justify-center-safe gap-6 overflow-auto p-6 text-center">
+      <div className="flex flex-col items-center gap-2">
+        <UltralyticsLogomark className="mb-1 size-11" />
         <h1 className="text-2xl font-semibold tracking-tight">Welcome to Lite</h1>
-        <p className="max-w-md text-sm text-balance text-muted-foreground">
-          Run coding agents side by side in your own folders, with files and Git alongside. Nothing is indexed and
-          nothing leaves this computer.
-        </p>
+        <p className="text-sm text-muted-foreground">Choose a coding agent or open a shell to get started.</p>
       </div>
-      <div className="grid w-full max-w-2xl grid-cols-2 gap-2 sm:grid-cols-3">
-        {SESSION_CHOICES.map((option) => (
+      <div className="grid w-full max-w-2xl grid-cols-2 gap-2 @min-[36rem]/welcome:grid-cols-3">
+        {DEFAULT_CHOICES.map((option) => (
           <Item
             key={option.id}
             variant="outline"
-            className="flex-nowrap bg-card text-left hover:bg-muted"
+            className="flex-nowrap bg-card text-left hover:border-foreground/25 hover:bg-muted"
             render={<button type="button" />}
             onClick={() => onChoose(option.id)}
           >
-            <ItemMedia variant="icon">
+            <ItemMedia
+              variant="icon"
+              className="size-9 rounded-lg bg-muted group-has-data-[slot=item-description]/item:self-center group-has-data-[slot=item-description]/item:translate-y-0"
+            >
               <ProviderIcon agent={option.agent} provider={option.provider} className="size-5" />
             </ItemMedia>
             <ItemContent className="gap-0.5">
@@ -1293,13 +1293,25 @@ function Welcome({ onChoose, onSettings }: { onChoose: (choice: string) => void;
           </Item>
         ))}
       </div>
-      <p className="text-xs text-muted-foreground">
-        Sign in through each agent the first time, or paste API keys in{" "}
-        <button type="button" className="underline underline-offset-4 hover:text-foreground" onClick={onSettings}>
-          Settings
+      <div className="space-y-2">
+        <h2 className="text-xs font-medium text-muted-foreground">More Codex providers</h2>
+        <div className="flex flex-wrap justify-center gap-1">
+          {CODEX_CHOICES.filter((option) => option.provider !== "openai").map((option) => (
+            <Button key={option.id} size="sm" variant="ghost" onClick={() => onChoose(option.id)}>
+              <ProviderIcon agent={option.agent} provider={option.provider} />
+              {providerName(option)}
+            </Button>
+          ))}
+        </div>
+      </div>
+      <div className="flex items-center gap-3 text-xs text-muted-foreground">
+        <span className="inline-flex items-center gap-1.5">
+          <ShortcutCaps keys={shortcutKeys("newSession")} /> New session
+        </span>
+        <button type="button" className="border-l pl-3 hover:text-foreground hover:underline" onClick={onAccounts}>
+          Manage accounts and API keys
         </button>
-        . <ShortcutCaps keys={shortcutKeys("newSession")} /> starts a session from anywhere.
-      </p>
+      </div>
     </div>
   );
 }
@@ -1528,7 +1540,7 @@ function SessionRow({
           event.pointerType === "touch" ||
           event.button !== 0 ||
           renaming ||
-          (event.target as Element).closest("button,input,[data-slot=item-actions]")
+          (event.target as Element).closest("button:not([data-session-title]),input,[data-slot=item-actions]")
         )
           return;
         event.currentTarget.setPointerCapture(event.pointerId);
@@ -1614,7 +1626,15 @@ function SessionRow({
       ) : (
         <div className="min-w-0 flex-1 text-left">
           <div className="group/title flex w-fit max-w-full items-center gap-1 text-xs font-medium">
-            <span className="truncate">{session.name}</span>
+            <button
+              type="button"
+              data-session-title
+              aria-current={active || undefined}
+              className="truncate rounded-sm text-left focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
+              title={session.name}
+            >
+              {session.name}
+            </button>
             <ActionIconButton
               size="icon-xs"
               className="size-4 rounded-sm opacity-0 transition-opacity group-hover/title:opacity-100 focus-visible:opacity-100"
@@ -1635,26 +1655,28 @@ function SessionRow({
             </ActionIconButton>
           </div>
           <div
-            className="mt-0.5 block w-fit max-w-full truncate font-mono text-[10px] text-muted-foreground"
+            className="mt-0.5 block w-fit max-w-full truncate font-mono text-[11px] text-muted-foreground @max-[15rem]/sessions:group-hover/item:invisible @max-[15rem]/sessions:group-focus-within/item:invisible"
             title={hostPath(session, session.cwd)}
           >
             {sessionPath(session)}
           </div>
         </div>
       )}
-      {/* Hidden rather than transparent, so the text gets the whole row until the actions appear. */}
-      <ItemActions
-        className="hidden shrink-0 gap-0.5 group-hover/item:flex group-focus-within/item:flex"
-        onClick={(event) => event.stopPropagation()}
-      >
-        <SessionActionButtons
-          name={session.name}
-          starting={starting}
-          onRestart={onRestart}
-          onArchive={onArchive}
-          onClose={onClose}
-        />
-      </ItemActions>
+      {/* Narrow rows trade the path for actions so the title never moves out from under the pointer. */}
+      {!renaming && (
+        <ItemActions
+          className="hidden shrink-0 gap-0.5 group-hover/item:flex group-focus-within/item:flex @max-[15rem]/sessions:absolute @max-[15rem]/sessions:right-1 @max-[15rem]/sessions:bottom-0.5 @max-[15rem]/sessions:*:size-6"
+          onClick={(event) => event.stopPropagation()}
+        >
+          <SessionActionButtons
+            name={session.name}
+            starting={starting}
+            onRestart={onRestart}
+            onArchive={onArchive}
+            onClose={onClose}
+          />
+        </ItemActions>
+      )}
     </Item>
   );
 }
@@ -1944,6 +1966,11 @@ function App() {
       void recoverRef.current(session).catch(() => {});
     } else if (!startingIds.has(session.id)) void resumeSession(session);
   };
+  function openAccounts() {
+    setSettingsTab("accounts");
+    setSettingsOpen(true);
+  }
+
   const openNewSession = useCallback((choice?: string) => {
     const session = selectedRef.current;
     setNewSessionPath(
@@ -1956,7 +1983,7 @@ function App() {
   // A drag reports every frame, so a side changes state only when the answer changes: handing back the
   // same object leaves React with nothing to redraw while the divider moves.
   const rail = useCallback((side: keyof typeof SIDES, size: { inPixels: number }) => {
-    layout.current?.style.setProperty(`--${side}-width`, `${size.inPixels}px`);
+    if (side === "sidebar") layout.current?.style.setProperty("--sidebar-width", `${size.inPixels}px`);
     const next = size.inPixels < SHUT;
     // A shut sidebar has nowhere to show a search field, so the filter closes with it rather than
     // leaving the rail and the number shortcuts counting two different lists.
@@ -3229,7 +3256,7 @@ function App() {
             className="relative flex h-9 shrink-0 items-center border-b bg-sidebar text-sidebar-foreground"
           >
             <div
-              className={`flex h-full shrink-0 items-center gap-[3px] overflow-hidden ${shut.sidebar ? "p-0" : "px-[13px] in-data-[titlebar=overlay]:pl-[86px]"}`}
+              className={`flex h-full min-w-fit shrink-0 items-center gap-[3px] overflow-hidden ${shut.sidebar ? "p-0" : "px-[13px] in-data-[titlebar=overlay]:pl-[86px]"}`}
               style={{ width: shut.sidebar ? 0 : "var(--sidebar-width, 20%)" }}
             >
               {shut.sidebar ? null : (
@@ -3270,7 +3297,7 @@ function App() {
                         <button
                           type="button"
                           className="min-w-0 truncate rounded-sm text-xs font-medium hover:text-muted-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
-                          aria-label="Switch session"
+                          aria-label={`Switch session, ${selected.name}`}
                           aria-keyshortcuts={shortcutAria("switchSession")}
                           onClick={() => setSessionSwitcherOpen(true)}
                         />
@@ -3285,7 +3312,7 @@ function App() {
                       render={
                         <button
                           type="button"
-                          className="min-w-0 max-w-full overflow-hidden text-left font-mono text-[11px] text-muted-foreground enabled:hover:text-foreground"
+                          className="min-w-0 max-w-full overflow-hidden rounded-sm text-left font-mono text-[11px] text-muted-foreground enabled:hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
                           aria-label={selected.host ? undefined : `Open ${selected.cwd} in file browser`}
                           disabled={Boolean(selected.host)}
                           title={selected.host ? hostPath(selected, selected.cwd) : undefined}
@@ -3302,29 +3329,70 @@ function App() {
                 <span className="text-sm font-semibold">Lite</span>
               )}
             </div>
-            {selected ? (
-              <div className="relative h-full shrink-0" style={{ width: "var(--inspector-width, 25%)" }}>
-                {remote ? (
-                  <Button
-                    variant="ghost"
-                    size="sm"
-                    className={`absolute top-0.5 right-20 min-w-0 gap-1.5 text-muted-foreground ${shut.inspector ? "max-w-56" : "max-w-[calc(100%-5.75rem)]"}`}
-                    data-context-url={remote}
-                    aria-label={`Open ${remote}`}
-                    onClick={() => void invoke("open_url", { url: remote })}
-                  >
-                    <GitBranch className="size-3.5 shrink-0" />
-                    <Tooltip>
-                      <TooltipTrigger render={<span className="min-w-0 truncate font-mono text-[11px]" />}>
-                        {repoName(remote)}
-                      </TooltipTrigger>
-                      <TooltipContent>Open {remote}</TooltipContent>
-                    </Tooltip>
-                  </Button>
-                ) : null}
-              </div>
+            {selected && (selected.running || selectedStarting) ? (
+              <fieldset
+                aria-label="Session actions"
+                className="flex shrink-0 items-center gap-0.5 text-muted-foreground"
+                onMouseDown={(event) => event.preventDefault()}
+              >
+                <ActionIconButton
+                  size="icon-sm"
+                  tooltip="Find in terminal"
+                  aria-label="Find in terminal"
+                  disabled={selectedStarting}
+                  onClick={() =>
+                    document
+                      .querySelector<HTMLElement>(
+                        `[data-context-session="${CSS.escape(selected.id)}"] [data-terminal-search]`,
+                      )
+                      ?.click()
+                  }
+                >
+                  <Search />
+                </ActionIconButton>
+                <ActionIconButton
+                  size="icon-sm"
+                  tooltip="Scroll to bottom"
+                  aria-label="Scroll to bottom"
+                  disabled={selectedStarting}
+                  onClick={() =>
+                    document
+                      .querySelector<HTMLElement>(
+                        `[data-context-session="${CSS.escape(selected.id)}"] [data-terminal-scroll-bottom]`,
+                      )
+                      ?.click()
+                  }
+                >
+                  <ArrowDownToLine />
+                </ActionIconButton>
+                <SessionActionButtons
+                  name={selected.name}
+                  starting={selectedStarting}
+                  onRestart={() => void restartSession(selected)}
+                  onArchive={selected.mode ? undefined : () => archiveSession(selected)}
+                  onClose={() => closeSession(selected)}
+                />
+              </fieldset>
             ) : null}
-            <div className="absolute right-3 flex shrink-0 items-center gap-0.5">
+            {selected && remote ? (
+              <Button
+                variant="ghost"
+                size="sm"
+                className="ml-2 min-w-0 max-w-[22%] shrink gap-1.5 text-muted-foreground"
+                data-context-url={remote}
+                aria-label={`Open ${remote}`}
+                onClick={() => void invoke("open_url", { url: remote })}
+              >
+                <GitBranch className="size-3.5 shrink-0" />
+                <Tooltip>
+                  <TooltipTrigger render={<span className="min-w-0 truncate font-mono text-[11px]" />}>
+                    {repoName(remote)}
+                  </TooltipTrigger>
+                  <TooltipContent>Open {remote}</TooltipContent>
+                </Tooltip>
+              </Button>
+            ) : null}
+            <div className="mr-3 ml-2 flex shrink-0 items-center gap-0.5 pl-2">
               <Tooltip>
                 <TooltipTrigger
                   render={
@@ -3370,7 +3438,8 @@ function App() {
               <aside
                 data-context-surface
                 data-zoom-panel="sidebar"
-                className="flex h-full w-full flex-col bg-sidebar text-sidebar-foreground"
+                aria-label="Sessions"
+                className="@container/sessions flex h-full w-full flex-col bg-sidebar text-sidebar-foreground"
                 onKeyDownCapture={(event) => {
                   if (!shut.sidebar && matchesShortcut(event.nativeEvent, "find")) {
                     event.preventDefault();
@@ -3440,15 +3509,10 @@ function App() {
                   </ScrollArea>
                 ) : (
                   <>
-                    {/* The search field names the panel and searches it, so the list keeps the row a title would cost. */}
-                    <div className="flex h-11 shrink-0 items-center gap-0.5 pr-1.5 pl-2">
-                      <SearchInput
-                        inputRef={sessionSearch}
-                        value={query}
-                        placeholder="Search sessions"
-                        onChange={setQuery}
-                        className="min-w-0 flex-1"
-                      />
+                    <div className="flex h-11 shrink-0 items-center gap-0.5 border-b pr-1.5 pl-3 @max-[11rem]/sessions:*:data-[slot=tooltip-trigger]:size-6">
+                      <h2 className="min-w-0 flex-1 truncate text-xs font-medium @max-[10rem]/sessions:text-[11px]">
+                        Sessions
+                      </h2>
                       <ActionIconButton
                         size="icon-sm"
                         tooltip="New session"
@@ -3476,6 +3540,12 @@ function App() {
                         <ChevronLeft />
                       </ActionIconButton>
                     </div>
+                    <SearchInput
+                      inputRef={sessionSearch}
+                      value={query}
+                      placeholder="Search sessions"
+                      onChange={setQuery}
+                    />
                     <ScrollArea className="min-h-0 flex-1">
                       {/* Clipped so a dragged row's transform never lengthens what edge scrolling can reach. */}
                       <div
@@ -3484,7 +3554,9 @@ function App() {
                         style={contentZoomStyle(sidebarFontSize)}
                       >
                         {query && !visible.length ? (
-                          <p className="px-2 py-1.5 text-xs text-muted-foreground">No session matches “{query}”.</p>
+                          <p className="px-2 py-1.5 text-xs wrap-anywhere text-muted-foreground">
+                            No session matches “{query}”.
+                          </p>
                         ) : null}
                         {listedGroups.map((group) => {
                           const archive = group.key === "archived";
@@ -3500,7 +3572,7 @@ function App() {
                               {sessionView.grouping === "none" && !archive ? null : (
                                 <button
                                   type="button"
-                                  className="flex h-7 w-full items-center gap-1.5 rounded-md px-1.5 text-left text-[10px] font-medium text-muted-foreground hover:bg-sidebar-accent/60 hover:text-sidebar-accent-foreground outline-none focus-visible:ring-[3px] focus-visible:ring-ring/50"
+                                  className="flex h-7 w-full items-center gap-1.5 rounded-md px-1.5 text-left text-[11px] font-medium text-muted-foreground hover:bg-sidebar-accent/60 hover:text-sidebar-accent-foreground outline-none focus-visible:ring-[3px] focus-visible:ring-ring/50"
                                   title={group.title}
                                   aria-label={`${group.name}, ${group.sessions.length} session${group.sessions.length === 1 ? "" : "s"}`}
                                   aria-expanded={open}
@@ -3587,11 +3659,11 @@ function App() {
                 )}
               </aside>
             </ResizablePanel>
-            <ResizableHandle withHandle />
+            <ResizableHandle withHandle aria-label="Resize sessions" />
             <ResizablePanel defaultSize="55%" minSize="38%">
               <section className="flex h-full min-w-0 flex-col">
                 {selected ? (
-                  <div data-terminal-surface className="relative min-h-0 flex-1 overflow-clip">
+                  <div className="relative min-h-0 flex-1 overflow-clip">
                     <Suspense fallback={<div className="absolute inset-0 bg-background" />}>
                       {/* A background terminal is hidden and moved off the viewport rather than shut: xterm
                           pauses its renderer from an IntersectionObserver, which visibility alone never
@@ -3646,52 +3718,6 @@ function App() {
                         ) : null,
                       )}
                     </Suspense>
-                    {selected.running || selectedStarting ? (
-                      <fieldset
-                        aria-label="Session actions"
-                        className="absolute top-2 right-2 z-20 hidden items-center gap-0.5 rounded-lg bg-background/90 p-0.5 text-muted-foreground shadow-sm"
-                        data-terminal-action
-                        onMouseDown={(event) => event.preventDefault()}
-                      >
-                        <ActionIconButton
-                          size="icon-sm"
-                          tooltip="Find in terminal"
-                          aria-label="Find in terminal"
-                          disabled={selectedStarting}
-                          onClick={() =>
-                            document
-                              .querySelector<HTMLElement>(
-                                `[data-context-session="${CSS.escape(selected.id)}"] [data-terminal-search]`,
-                              )
-                              ?.click()
-                          }
-                        >
-                          <Search />
-                        </ActionIconButton>
-                        <ActionIconButton
-                          size="icon-sm"
-                          tooltip="Scroll to bottom"
-                          aria-label="Scroll to bottom"
-                          disabled={selectedStarting}
-                          onClick={() =>
-                            document
-                              .querySelector<HTMLElement>(
-                                `[data-context-session="${CSS.escape(selected.id)}"] [data-terminal-scroll-bottom]`,
-                              )
-                              ?.click()
-                          }
-                        >
-                          <ArrowDownToLine />
-                        </ActionIconButton>
-                        <SessionActionButtons
-                          name={selected.name}
-                          starting={selectedStarting}
-                          onRestart={() => void restartSession(selected)}
-                          onArchive={selected.mode ? undefined : () => archiveSession(selected)}
-                          onClose={() => closeSession(selected)}
-                        />
-                      </fieldset>
-                    ) : null}
                     {selected.running ? null : startingIds.has(selected.id) ? (
                       <Empty className="h-full">
                         <EmptyHeader>
@@ -3720,11 +3746,13 @@ function App() {
                     )}
                   </div>
                 ) : (
-                  <Welcome onChoose={openNewSession} onSettings={() => setSettingsOpen(true)} />
+                  <Welcome onChoose={openNewSession} onAccounts={openAccounts} />
                 )}
                 {error ? (
                   <div className="flex shrink-0 items-start gap-2 border-t bg-destructive/10 px-3 py-2 text-xs text-destructive">
-                    <span className="min-w-0 flex-1">{error}</span>
+                    <span role="alert" className="min-w-0 flex-1 wrap-anywhere">
+                      {error}
+                    </span>
                     <Button
                       variant="ghost"
                       size="icon-xs"
@@ -3740,7 +3768,7 @@ function App() {
             </ResizablePanel>
             {selected ? (
               <>
-                <ResizableHandle withHandle />
+                <ResizableHandle withHandle aria-label="Resize inspector" />
                 <ResizablePanel
                   panelRef={inspectorPanel}
                   defaultSize={SIDES.inspector.size}
@@ -3748,7 +3776,11 @@ function App() {
                   maxSize={SIDES.inspector.max}
                   onResize={(size) => rail("inspector", size)}
                 >
-                  <aside data-zoom-panel="inspector" className="h-full w-full border-l">
+                  <aside
+                    data-zoom-panel="inspector"
+                    aria-label="Inspector"
+                    className="@container/inspector h-full w-full bg-sidebar"
+                  >
                     <PanelZoomControls
                       zoom={(step) =>
                         setInspectorFontSize((current) => zoomedFontSize(INSPECTOR_FONT_KEY, current, step))
@@ -4114,10 +4146,7 @@ function App() {
             }}
             onCreate={(session, pick) => createSession(session, undefined, pick)}
             onGitHubSignIn={() => void signIn({ agent: "shell" })}
-            onApiKeys={() => {
-              setSettingsTab("accounts");
-              setSettingsOpen(true);
-            }}
+            onApiKeys={openAccounts}
           />
           <SessionSwitcher
             open={sessionSwitcherOpen}

@@ -339,7 +339,7 @@ describe("app", () => {
   });
 
   test("a session is renamed, copied, restarted, archived, restored, closed and brought back", async () => {
-    const name = row(shellId)?.querySelector("span.truncate")?.textContent;
+    const name = row(shellId)?.querySelector("[data-session-title]")?.textContent;
     await click(button(`Rename ${name}`));
     const input = await waitFor(() => field("Session name"), "the name field");
     await type(input, "  Release prep  ");

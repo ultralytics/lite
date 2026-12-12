@@ -59,15 +59,16 @@ import {
 import { IS_MAC } from "@/shortcuts";
 import { type Agent, agentLabel, defaultSessionName, folderName, type Session, sessionLabel, tilde } from "@/types";
 
-export const SESSION_CHOICES = [
+const SESSION_CHOICES = [
   ...Object.values(AUTH_PROVIDERS),
   { id: "shell", agent: "shell" as const, provider: undefined, label: "Your login shell" },
 ];
 type Choice = (typeof SESSION_CHOICES)[number];
 // One row per harness, in a fixed order so its number key never moves. Codex is one row whatever
 // provider it runs against; the provider is a choice inside the row.
-const HARNESSES: Agent[] = [...new Set(SESSION_CHOICES.map((option) => option.agent))];
-const CODEX_CHOICES = SESSION_CHOICES.filter((option) => option.agent === "codex");
+export const DEFAULT_CHOICES = SESSION_CHOICES.filter((option) => option.provider === harnessVendor(option.agent));
+const HARNESSES = DEFAULT_CHOICES.map((option) => option.agent);
+export const CODEX_CHOICES = SESSION_CHOICES.filter((option) => option.agent === "codex");
 const CHOICE_KEY = "lite.newSession.choice.v1";
 const CODEX_KEY = "lite.newSession.codexProvider.v1";
 const SOURCE_KEY = "lite.newSession.source.v1";
@@ -179,7 +180,9 @@ function Tile({ children, className }: { children: ReactNode; className?: string
 }
 
 // The vendor whose mark a harness carries: OpenAI's for Codex, the harness's own otherwise.
-const harnessVendor = (agent: Agent) => (agent === "codex" ? "openai" : undefined);
+function harnessVendor(agent: Agent) {
+  return agent === "codex" ? "openai" : undefined;
+}
 
 // The line under a harness: its provider's name, then what the row has to say about it. The provider's
 // mark joins the name only when it is not the harness's own, which the row's main mark already shows. The
@@ -246,14 +249,8 @@ export function NewSessionDialog({
   // Settings, opened where API keys are kept.
   onApiKeys: () => void;
 }) {
-  const [choiceId, setChoiceId] = useState(() => {
-    const stored = localStorage.getItem(CHOICE_KEY);
-    return SESSION_CHOICES.find((option) => option.id === stored)?.id ?? SESSION_CHOICES[0].id;
-  });
-  const [codexId, setCodexId] = useState<string>(() => {
-    const stored = localStorage.getItem(CODEX_KEY);
-    return CODEX_CHOICES.find((option) => option.id === stored)?.id ?? CODEX_CHOICES[0].id;
-  });
+  const [defaultAgent, setDefaultAgent] = useState<Agent>(HARNESSES[0]);
+  const [codexId, setCodexId] = useState<string | null>(null);
   const accounts = useAccounts();
   const [picked, setPicked] = useState(() => ({
     claude: localStorage.getItem(accountKey("claude")) ?? "",
@@ -341,14 +338,12 @@ export function NewSessionDialog({
   const codexChoice = CODEX_CHOICES.find((option) => option.id === codexId) ?? CODEX_CHOICES[0];
   const harnessChoice = (agent: Agent) =>
     agent === "codex" ? codexChoice : (SESSION_CHOICES.find((option) => option.agent === agent) ?? codexChoice);
-  const lastChoice = SESSION_CHOICES.find((option) => option.id === choiceId) ?? SESSION_CHOICES[0];
-  const lastAgent = lastChoice.agent;
+  // A welcome shortcut applies only to the dialog it opens. Cancel keeps the saved defaults.
   useEffect(() => {
-    if (isOpen && chosen) {
-      const option = SESSION_CHOICES.find((entry) => entry.id === chosen);
-      setChoiceId(chosen);
-      if (option?.agent === "codex") setCodexId(chosen);
-    }
+    if (!isOpen) return;
+    const id = chosen ?? localStorage.getItem(CHOICE_KEY);
+    setDefaultAgent(SESSION_CHOICES.find((option) => option.id === id)?.agent ?? HARNESSES[0]);
+    setCodexId(CODEX_CHOICES.find((option) => option.id === chosen)?.id ?? localStorage.getItem(CODEX_KEY));
   }, [isOpen, chosen]);
 
   // Each explicit open asks every harness in parallel. Concurrent opens share the same work, while a
@@ -755,7 +750,7 @@ export function NewSessionDialog({
       };
       onCreate(session, resume);
       localStorage.setItem(CHOICE_KEY, choice.id);
-      setChoiceId(choice.id);
+      if (choice.agent === "codex") localStorage.setItem(CODEX_KEY, choice.id);
       setDirectory(undefined);
       setTitle("");
       setBranch("");
@@ -858,7 +853,7 @@ export function NewSessionDialog({
   // Enter anywhere in the dialog starts the agent used last; the number keys start the others.
   function submit(event: FormEvent) {
     event.preventDefault();
-    launch(lastAgent);
+    launch(defaultAgent);
   }
   function numberKey(event: KeyboardEvent) {
     if (!(IS_MAC ? event.metaKey : event.ctrlKey) || event.altKey || event.key < "1" || event.key > "9") return;
@@ -979,7 +974,7 @@ export function NewSessionDialog({
     return (
       <div
         key={agent}
-        className={`group relative flex items-center gap-1 rounded-xl border pr-2 transition-colors ${agent === lastAgent ? "border-foreground/20 bg-accent/60" : "bg-card"} ${disabled ? "opacity-60" : "hover:border-foreground/25 hover:bg-accent"}`}
+        className={`group relative flex items-center gap-1 rounded-xl border pr-2 transition-colors ${agent === defaultAgent ? "border-foreground/20 bg-accent/60" : "bg-card"} ${disabled ? "opacity-60" : "hover:border-foreground/25 hover:bg-accent"}`}
       >
         <button
           type="button"
@@ -995,13 +990,16 @@ export function NewSessionDialog({
             <span className="flex items-center gap-2 text-sm font-medium whitespace-nowrap">
               <span className="truncate">{agentLabel(agent)}</span>
               {account ? (
-                <span className="rounded-full border border-foreground/20 px-1.5 text-[10px] font-medium">
+                <span
+                  className="max-w-1/2 truncate rounded-full border border-foreground/20 px-1.5 text-[10px] font-medium"
+                  title={account}
+                >
                   {account}
                 </span>
               ) : null}
-              {agent === lastAgent ? (
-                <span className="rounded-full border px-1.5 text-[10px] font-medium text-muted-foreground">
-                  Last used
+              {agent === defaultAgent ? (
+                <span className="shrink-0 rounded-full border px-1.5 text-[10px] font-medium text-muted-foreground">
+                  Default
                 </span>
               ) : null}
             </span>
@@ -1093,7 +1091,7 @@ export function NewSessionDialog({
                         <ProviderIcon agent={option.agent} provider={option.provider} className="size-4" />
                         <span className="flex-1">{providerName(option)}</span>
                         {availability[option.id] && !availability[option.id]?.available ? (
-                          <span className="text-xs text-amber-600 dark:text-amber-400">Add key</span>
+                          <span className="text-xs text-warning">Add key</span>
                         ) : null}
                       </DropdownMenuRadioItem>
                     ))}
@@ -1262,7 +1260,7 @@ export function NewSessionDialog({
           <div className="grid min-h-0 flex-1 grid-cols-1 overflow-y-auto border-t sm:grid-cols-2 sm:overflow-hidden">
             <div className="flex min-h-0 min-w-0 flex-col border-b sm:border-r sm:border-b-0">
               <Tabs value={source} onValueChange={(value) => changeSource(value as Source)} className="px-3 pt-3 pb-2">
-                <TabsList className="w-full">
+                <TabsList className="w-full" aria-label="Project source">
                   <TabsTrigger value="github" disabled={busy}>
                     <GitHubLogomark className="size-3.5" />
                     GitHub
@@ -1444,7 +1442,7 @@ export function NewSessionDialog({
                     </div>
                   ) : null}
                   <div className="space-y-1.5">
-                    {remote ? <Label htmlFor="project-folder">Folder on host</Label> : null}
+                    <Label htmlFor="project-folder">{remote ? "Folder on host" : "Project folder"}</Label>
                     <div className="flex gap-2">
                       <div className="relative min-w-0 flex-1">
                         <Input
@@ -1453,7 +1451,6 @@ export function NewSessionDialog({
                           value={path}
                           className={`pr-8 font-mono ${folder === "directory" ? "border-success focus-visible:border-success focus-visible:ring-success/20" : folder === "missing" ? "border-amber-500 focus-visible:border-amber-500 focus-visible:ring-amber-500/20" : ""}`}
                           placeholder={remote ? "/home/user/project" : "Type or choose a project folder…"}
-                          aria-label={remote ? undefined : "Project folder"}
                           autoComplete="off"
                           spellCheck={false}
                           aria-invalid={folder === "other" || undefined}
@@ -1500,7 +1497,7 @@ export function NewSessionDialog({
                         key authentication must be non-interactive.
                       </p>
                     ) : folder === "missing" ? (
-                      <p id="project-folder-status" className="text-xs text-amber-600 dark:text-amber-400">
+                      <p id="project-folder-status" className="text-xs text-warning">
                         This folder does not exist and will be created.
                       </p>
                     ) : folder === "other" ? (
@@ -1667,7 +1664,7 @@ export function NewSessionDialog({
             <div className="flex min-h-0 min-w-0 flex-col bg-muted/20">
               <div className="flex items-center justify-between gap-3 px-4 pt-4 pb-2">
                 <p className={SECTION}>Start with</p>
-                <p className="truncate text-xs text-muted-foreground">
+                <p className="min-w-0 text-xs text-muted-foreground">
                   {placeReady ? (
                     <span className="flex items-center gap-1.5">
                       <span
@@ -1676,7 +1673,9 @@ export function NewSessionDialog({
                           confirmed ? "bg-success" : "bg-muted-foreground",
                         )}
                       />
-                      in {placeLabel}
+                      <span className="truncate" title={placeLabel}>
+                        in {placeLabel}
+                      </span>
                     </span>
                   ) : source === "github" && !github?.signedIn ? (
                     "Connect GitHub first"
@@ -1696,7 +1695,11 @@ export function NewSessionDialog({
                     {HARNESSES.filter(needsSetup).map(setupRow)}
                   </>
                 ) : null}
-                {error ? <p className="px-1 pt-1 text-xs text-destructive">{error}</p> : null}
+                {error ? (
+                  <p role="alert" className="px-1 pt-1 text-xs wrap-anywhere text-destructive">
+                    {error}
+                  </p>
+                ) : null}
               </div>
             </div>
           </div>
@@ -1705,7 +1708,7 @@ export function NewSessionDialog({
               <Kbd>↑↓</Kbd> Choose
             </span>
             <span className="flex items-center gap-1.5">
-              <Kbd>↵</Kbd> Start {agentLabel(lastAgent)}
+              <Kbd>↵</Kbd> Start {agentLabel(defaultAgent)}
             </span>
             <span className="flex items-center gap-1.5">
               <Kbd>

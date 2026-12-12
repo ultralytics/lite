@@ -39,7 +39,7 @@ function ResizableHandle({
       {...props}
     >
       {withHandle && (
-        <div className="z-10 flex h-6 w-1 shrink-0 rounded-lg bg-border transition-all duration-150 motion-reduce:transition-none" />
+        <div className="z-10 flex h-6 w-1 shrink-0 rounded-lg bg-border transition-colors duration-150 motion-reduce:transition-none" />
       )}
     </ResizablePrimitive.Separator>
   );
