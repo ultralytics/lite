@@ -3471,10 +3471,14 @@ function App() {
                   </ScrollArea>
                 ) : (
                   <>
-                    <div className="flex h-11 shrink-0 items-center gap-0.5 border-b pr-1.5 pl-3 @max-[11rem]/sessions:*:data-[slot=tooltip-trigger]:size-6">
-                      <h2 className="min-w-0 flex-1 truncate text-xs font-medium @max-[10rem]/sessions:text-[11px]">
-                        Sessions
-                      </h2>
+                    <div className="flex shrink-0 flex-wrap items-center justify-between gap-x-0.5 gap-y-1 px-2 py-1.5">
+                      <SearchInput
+                        inputRef={sessionSearch}
+                        value={query}
+                        placeholder="Search sessions"
+                        onChange={setQuery}
+                        className="min-w-0 flex-1 @max-[15.5rem]/sessions:basis-full"
+                      />
                       <ActionIconButton
                         size="icon-sm"
                         tooltip="New session"
@@ -3502,12 +3506,6 @@ function App() {
                         <ChevronLeft />
                       </ActionIconButton>
                     </div>
-                    <SearchInput
-                      inputRef={sessionSearch}
-                      value={query}
-                      placeholder="Search sessions"
-                      onChange={setQuery}
-                    />
                     <ScrollArea className="min-h-0 flex-1">
                       {/* Clipped so a dragged row's transform never lengthens what edge scrolling can reach. */}
                       <div className="flex min-h-full flex-col space-y-0.5 overflow-clip px-2 pb-2" data-session-list>
