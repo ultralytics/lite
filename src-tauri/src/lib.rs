@@ -45,7 +45,7 @@ const MISSING_DIRECTORY: &str = "The selected folder no longer exists";
 const CODEX_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 // Requests stay bounded so an app server that never answers surfaces an error instead of a stuck tab.
 const CODEX_REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
-const CODEX_NOTIFICATION_ARGS: [&str; 9] = [
+const CODEX_NOTIFICATION_ARGS: [&str; 11] = [
     // Per-launch overrides require embedded mode; select it explicitly instead of warning on fallback.
     "--no-daemon",
     // The alternate screen has no scrollback, so Lite could neither scroll nor return to the bottom.
@@ -57,6 +57,9 @@ const CODEX_NOTIFICATION_ARGS: [&str; 9] = [
     r#"tui.notification_condition="always""#,
     "-c",
     r#"tui.terminal_title=["session-id","thread","status"]"#,
+    // Lite copies terminal cells, so keep the Markdown source of tables available for paste.
+    "-c",
+    "tui.rendering.tables=false",
 ];
 const SUPPORTED_KEYS: [&str; 8] = [
     "claude",
