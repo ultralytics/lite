@@ -1055,6 +1055,7 @@ fn usage_reports_reach_the_page_and_are_deleted_with_the_session() {
     let own = snapshot(
         serde_json::json!({
             "model": { "display_name": "Opus" },
+            "fast_mode": true,
             "effort": { "level": "high" },
             "context_window": { "total_input_tokens": 1200, "total_output_tokens": 300, "used_percentage": 25.0, "context_window_size": 9600 },
             "rate_limits": { "five_hour": { "used_percentage": 10.0, "resets_at": 1 } }
@@ -1077,6 +1078,7 @@ fn usage_reports_reach_the_page_and_are_deleted_with_the_session() {
         directory.join(format!("usage-{other}.json")),
     );
     let report = serde_json::to_value(usage("claude", &id).unwrap().unwrap()).unwrap();
+    assert_eq!(report["serviceTier"], "Fast");
     assert_eq!(
         (
             report["reasoning"].as_str(),
@@ -1196,6 +1198,41 @@ fn usage_reports_reach_the_page_and_are_deleted_with_the_session() {
             .unwrap()
             .is_empty()
     );
+}
+
+#[test]
+fn codex_profile_timeout_retries_once_and_preserves_limits() {
+    use serde_json::json;
+    use std::collections::VecDeque;
+    use tungstenite::{WebSocket, protocol::Role};
+
+    let timeout =
+        json!({"id":2,"error":{"code":-32603,"message":"token usage profile fetch timed out"}});
+    let exchange = |retry| {
+        // Queue the server's frames ahead of the client's writes. An extra read fails immediately.
+        let mut server = WebSocket::from_raw_socket(VecDeque::new(), Role::Server, None);
+        for reply in [
+            json!({"id":0,"result":{}}),
+            timeout.clone(),
+            json!({"id":1,"result":{"rateLimits":{"primary":{"usedPercent":42}}}}),
+            retry,
+        ] {
+            server.send(Message::text(reply.to_string())).unwrap();
+        }
+        let client = WebSocket::from_raw_socket(server.into_inner(), Role::Client, None);
+        let requests = [
+            (1, "account/rateLimits/read", json!({})),
+            (2, "account/usage/read", json!({})),
+        ];
+        codex_exchange(client, &requests, |_| Ok(()))
+    };
+    let recovered = exchange(json!({"id":2,"result":{"summary":{"lifetimeTokens":99}}})).unwrap();
+    assert_eq!(recovered[&2]["summary"]["lifetimeTokens"], 99);
+    let partial = exchange(timeout.clone()).unwrap();
+    assert!(partial[&2].is_null());
+    assert_eq!(partial[&1]["rateLimits"]["primary"]["usedPercent"], 42);
+    let denied = exchange(json!({"id":2,"error":{"code":-32603,"message":"401 Unauthorized"}}));
+    assert!(denied.unwrap_err().contains("401"));
 }
 
 // Codex and Qwen keep each session's context in their own logs; only the newest complete report counts.

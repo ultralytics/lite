@@ -56,7 +56,7 @@ const CODEX_NOTIFICATION_ARGS: [&str; 9] = [
     "-c",
     r#"tui.notification_condition="always""#,
     "-c",
-    r#"tui.terminal_title=["session-id","thread","status"]"#,
+    r#"tui.terminal_title=["session-id","thread","status","fast-mode"]"#,
 ];
 const SUPPORTED_KEYS: [&str; 8] = [
     "claude",
@@ -979,6 +979,7 @@ pub struct UsageSnapshot {
     identity: Option<AccountIdentity>,
     model: Option<String>,
     reasoning: Option<String>,
+    service_tier: Option<String>,
     context_used_percent: Option<f64>,
     context_window: Option<u64>,
     context_tokens: Option<u64>,
@@ -2621,6 +2622,14 @@ fn write_usage_snapshot(
                 .map(str::to_owned)
                 .or_else(|| thinking.map(|_| "on".into())),
         },
+        service_tier: if input["fast_mode"] == true {
+            Some("Fast".into())
+        } else {
+            input["service_tier"]
+                .as_str()
+                .or_else(|| context["current_usage"]["service_tier"].as_str())
+                .map(str::to_owned)
+        },
         context_used_percent: reported
             .map(|reported| share(input_tokens + output_tokens).unwrap_or(reported)),
         context_window: window,
@@ -3345,17 +3354,21 @@ fn codex_exchange<S: Read + Write, F: FnOnce(&S) -> Result<(), String>>(
                 .into(),
         ))
         .map_err(|error| error.to_string())?;
-    for (id, method, params) in requests {
+    let request = |(id, method, params): &(u64, &str, serde_json::Value)| {
+        Message::Text(
+            serde_json::json!({"method":method,"id":id,"params":params})
+                .to_string()
+                .into(),
+        )
+    };
+    for call in requests {
         socket
-            .send(Message::Text(
-                serde_json::json!({"method":method,"id":id,"params":params})
-                    .to_string()
-                    .into(),
-            ))
+            .send(request(call))
             .map_err(|error| error.to_string())?;
     }
 
     let mut responses = HashMap::new();
+    let mut retried_usage = false;
     while responses.len() < requests.len() {
         let message = socket.read().map_err(|error| error.to_string())?;
         let Ok(message) = message.to_text() else {
@@ -3366,29 +3379,32 @@ fn codex_exchange<S: Read + Write, F: FnOnce(&S) -> Result<(), String>>(
         let Some(id) = message.get("id").and_then(serde_json::Value::as_u64) else {
             continue;
         };
-        if requests.iter().any(|request| request.0 == id) {
-            if let Some(error) = message.get("error") {
-                let missing_thread = requests.iter().find(|request| request.0 == id).is_some_and(
-                    |(_, method, params)| {
-                        let Some(thread_id) =
-                            params.get("threadId").and_then(serde_json::Value::as_str)
-                        else {
-                            return false;
-                        };
-                        method == &"thread/read"
-                            && error.get("code").and_then(serde_json::Value::as_i64) == Some(-32600)
-                            && error.get("message").and_then(serde_json::Value::as_str)
-                                == Some(&format!("thread not loaded: {thread_id}"))
-                    },
-                );
-                if missing_thread {
-                    responses.insert(id, serde_json::Value::Null);
-                    continue;
-                }
+        let Some(call @ (_, method, params)) = requests.iter().find(|call| call.0 == id) else {
+            continue;
+        };
+        if let Some(error) = message.get("error") {
+            let missing_thread = *method == "thread/read"
+                && error["code"] == -32600
+                && params["threadId"].as_str().is_some_and(|thread| {
+                    error["message"] == format!("thread not loaded: {thread}")
+                });
+            // Only the lifetime token total needs this profile. Retry it once on the same connection,
+            // then leave the total absent so the session context and plan limits still reach the panel.
+            let usage_timeout = *method == "account/usage/read"
+                && error["code"] == -32603
+                && error["message"] == "token usage profile fetch timed out";
+            if usage_timeout && !retried_usage {
+                retried_usage = true;
+                socket
+                    .send(request(call))
+                    .map_err(|error| error.to_string())?;
+                continue;
+            }
+            if !missing_thread && !usage_timeout {
                 return Err(format!("Codex app server request failed: {error}"));
             }
-            responses.insert(id, message.get("result").cloned().unwrap_or_default());
         }
+        responses.insert(id, message.get("result").cloned().unwrap_or_default());
     }
     Ok(responses)
 }
@@ -8737,6 +8753,7 @@ async fn read_usage<R: Runtime>(
                     .windows
                     .retain(|window| window.resets_at.is_none_or(|reset| reset > now));
                 Ok((usage.model.is_some()
+                    || usage.service_tier.is_some()
                     || usage.context_used_percent.is_some()
                     || usage.context_tokens.is_some_and(|tokens| tokens > 0)
                     || usage.cost_usd.is_some_and(|cost| cost > 0.0)

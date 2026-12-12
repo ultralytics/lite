@@ -17,6 +17,7 @@ interface Buffer {
   controlTail: string;
   themeReporting: boolean;
   backgroundActivity?: boolean;
+  serviceTier?: string;
 }
 
 const buffers = new Map<string, Buffer>();
@@ -248,6 +249,17 @@ export function renderedOutput(terminal: Terminal) {
 
 export function readTerminalOutput(sessionId: string) {
   return terminalReaders.get(sessionId)?.() ?? terminalSnapshots.get(sessionId) ?? readTerminalStream(sessionId);
+}
+
+// Codex reports its effective tier after the run state. Keep it with the live output, even when the
+// terminal is hidden or the session has a user-chosen name.
+export function recordCodexTier(sessionId: string, tier: string | undefined) {
+  const buffer = buffers.get(sessionId);
+  if (buffer) buffer.serviceTier = tier;
+}
+
+export function readCodexTier(sessionId: string) {
+  return buffers.get(sessionId)?.serviceTier;
 }
 
 // What the user submitted is kept apart from what the terminal shows, so a reference the user typed still

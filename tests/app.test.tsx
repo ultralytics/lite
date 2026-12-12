@@ -491,6 +491,18 @@ describe("app", () => {
     expect(launch).toMatchObject({ agent: "codex", cwd: "/home/lite/repos/lite-fix-login", resume: false });
     worktreeId = launch.sessionId;
     await waitFor(() => !dialog(), "the dialog to close");
+    const thread = "01a26bc4-c993-7793-a8d0-d8a1c...";
+    const title = `${thread} | Fix | login | Ready | Ultrafast`;
+    await print(`\x1b]0;${title}\x07`);
+    await click(button("Git"));
+    expect(panel()).not.toContain("Ultrafast");
+    await click(button("Usage"));
+    await waitFor(() => panel().includes("Ultrafast"), "the Codex service tier");
+    expect(await recorded("record_codex_session", from)).toMatchObject({ sessionId: worktreeId, title });
+    expect(row(worktreeId)?.querySelector("[data-session-title]")?.textContent).toBe("Fix | login");
+    await print(`\x1b]0;${thread} | Check login | Ready\x07`);
+    await waitFor(() => !panel().includes("Ultrafast"), "the speed to clear");
+    expect(row(worktreeId)?.querySelector("[data-session-title]")?.textContent).toBe("Check login");
 
     ipc.prepare_repository = () => {
       throw new Error("clone failed: network unreachable");
@@ -540,6 +552,7 @@ describe("app", () => {
       identity: null,
       model: "claude-opus",
       reasoning: "high",
+      serviceTier: "Fast",
       contextUsedPercent: 42.4,
       contextWindow: 200000,
       contextTokens: 84800,
@@ -551,6 +564,7 @@ describe("app", () => {
     });
     await click(button("Usage"));
     await waitFor(() => panel().includes("Personal · Max · dev@example.com"), "the account");
+    expect(panel()).toContain("Fast");
     for (const shown of ["42%", "115.2K left", "$1.50 so far", "Expiry dates unavailable for remaining resets."])
       expect(panel()).toContain(shown);
     expect(calls.findLast(([cmd]) => cmd === "read_usage")?.[1]).toMatchObject({

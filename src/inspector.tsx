@@ -23,6 +23,7 @@ import {
   Search,
   Trash2,
   X,
+  Zap,
 } from "lucide-react";
 import {
   lazy,
@@ -71,6 +72,7 @@ import {
 import { SEMANTIC_PROGRESS_CLASSES, type SemanticTone } from "@/lib/semantic-styles";
 import { cn, including, without } from "@/lib/utils";
 import {
+  readCodexTier,
   readTerminalInput,
   readTerminalOutput,
   readTerminalStream,
@@ -413,6 +415,7 @@ interface UsageSnapshot {
   identity: AccountIdentity | null;
   model: string | null;
   reasoning: string | null;
+  serviceTier: string | null;
   contextUsedPercent: number | null;
   contextWindow: number | null;
   contextTokens: number | null;
@@ -2091,6 +2094,9 @@ function UsagePanel({
 }) {
   const [usage, setUsage] = useState<UsageSnapshot | null | undefined>(() => usageCache.get(session.id));
   const [error, setError] = useState("");
+  const [codexTier, setCodexTier] = useState<string>();
+  const tier = session.agent === "codex" ? codexTier : usage?.serviceTier;
+  const showTier = session.running && tier && !/^(standard|default|auto|fast off)$/i.test(tier);
   // Who the account a Claude session's limits belong to is signed in as, asked each time the panel shows.
   // The account's last answer stays up while the next is asked. A shell's own Claude may run on any
   // account, so only a Claude session is asked.
@@ -2150,8 +2156,14 @@ function UsagePanel({
           if (!disposed) onLoad("usage");
         });
     };
+    // Codex reports speed in its terminal title, independently of the slower account request.
+    const syncTier = () => {
+      if (session.agent === "codex") setCodexTier(readCodexTier(session.id));
+    };
+    syncTier();
     read();
     const unsubscribeOutput = subscribeTerminalOutput(session.id, () => {
+      syncTier();
       if (settle) unread = snapshot;
       else settle = window.setTimeout(read, wait);
     });
@@ -2171,9 +2183,9 @@ function UsagePanel({
     <div className="flex h-full min-h-0 flex-col">
       <ScrollArea className="min-h-0 flex-1">
         <div className="p-3" style={contentZoomStyle(fontSize)}>
-          <div className="mb-3 flex items-center gap-2.5">
+          <div className="@container mb-3 flex flex-wrap items-center gap-2.5">
             <ProviderIcon agent={session.agent} provider={session.provider} className="size-5 shrink-0" />
-            <span className="min-w-0 flex-1">
+            <span className="min-w-0 grow basis-20">
               {usage?.model ? (
                 <span className="block truncate text-sm font-medium" title={usage.model}>
                   {usage.model}
@@ -2185,11 +2197,21 @@ function UsagePanel({
                   : sessionLabel(session)}
               </span>
             </span>
-            {usage?.reasoning ? (
-              <Badge variant="secondary" title="Reasoning">
-                <Brain />
-                {usage.reasoning}
-              </Badge>
+            {usage?.reasoning || showTier ? (
+              <div className="flex flex-wrap gap-1 @max-[5.5rem]:*:px-1 @max-[5.5rem]:[&_svg]:hidden">
+                {usage?.reasoning ? (
+                  <Badge variant="secondary" title="Reasoning">
+                    <Brain />
+                    {usage.reasoning}
+                  </Badge>
+                ) : null}
+                {showTier ? (
+                  <Badge variant="info" title="Service tier" className="capitalize">
+                    <Zap />
+                    {tier === "Fast on" ? "Fast" : tier}
+                  </Badge>
+                ) : null}
+              </div>
             ) : null}
           </div>
           {identity ? (
