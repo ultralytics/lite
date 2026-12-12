@@ -23,6 +23,7 @@ import {
   Search,
   Trash2,
   X,
+  Zap,
 } from "lucide-react";
 import {
   lazy,
@@ -1775,22 +1776,22 @@ export function clearInspectorCache(sessionId: string) {
 }
 
 function GitPanel({
-  session,
+  rootId,
+  sessionId,
   remote,
   active,
   fontSize,
   searchRef,
   onLoad,
 }: {
-  session: Session;
+  rootId: string;
+  sessionId: string;
   remote: string;
   active: boolean;
   fontSize: number;
   searchRef: RefObject<HTMLInputElement | null>;
   onLoad: (tab: InspectorTab) => void;
 }) {
-  const { id: sessionId, rootId, agent, account, host, running } = session;
-  const [tier, setTier] = useState<string | null>();
   const [references, setReferences] = useState(() => namedInSession(sessionId, remote));
   const [status, setStatus] = useState(() => {
     const cached = gitStatusCache.get(sessionId);
@@ -1819,12 +1820,6 @@ function GitPanel({
     let settle = 0;
     const scan = () => {
       settle = 0;
-      if (agent === "codex") setTier(readCodexTier(sessionId));
-      else if (!host && running && (agent === "claude" || agent === "gemini")) {
-        void invoke<UsageSnapshot | null>("read_usage_snapshot", { sessionId, account })
-          .then((report) => setTier(report?.serviceTier))
-          .catch(() => setTier(null));
-      }
       const next = namedInSession(sessionId, remote);
       setReferences((current) => {
         // Alternate-screen redraws can hide earlier conversation text, so an observed reference stays
@@ -1848,7 +1843,7 @@ function GitPanel({
       window.clearTimeout(settle);
       unsubscribe();
     };
-  }, [active, remote, sessionId, agent, account, host, running]);
+  }, [active, remote, sessionId]);
 
   // GitHub's answers since the panel was last opened or refreshed, by item, with the reference set each
   // answered: what GitHub said, or null for an item it says does not exist. A listed item is asked again
@@ -2029,25 +2024,7 @@ function GitPanel({
         />
       ) : null}
       <div className={`min-h-0 flex-1 flex-col ${diffPath ? "hidden" : "flex"}`}>
-        <div className="flex shrink-0 flex-wrap items-center gap-2 p-2">
-          <SearchInput
-            inputRef={searchRef}
-            value={query}
-            placeholder="Search items"
-            onChange={setQuery}
-            className="min-w-0 flex-[1_1_7rem]"
-          />
-          {running && tier && !/^(standard|default|auto|fast off)$/i.test(tier) ? (
-            <Badge
-              variant="secondary"
-              title={`${sessionLabel(session)} service tier`}
-              className="max-w-full capitalize"
-            >
-              <ProviderIcon agent={agent} provider={session.provider} />
-              <span className="truncate">{tier === "Fast on" ? "Fast" : tier}</span>
-            </Badge>
-          ) : null}
-        </div>
+        <SearchInput inputRef={searchRef} value={query} placeholder="Search items" onChange={setQuery} />
         <ScrollArea className="min-h-0 flex-1">
           <div className="flex flex-col gap-5 p-3" style={contentZoomStyle(fontSize)}>
             {error ? <p className="text-sm text-destructive">{error}</p> : null}
@@ -2117,6 +2094,9 @@ function UsagePanel({
 }) {
   const [usage, setUsage] = useState<UsageSnapshot | null | undefined>(() => usageCache.get(session.id));
   const [error, setError] = useState("");
+  const [codexTier, setCodexTier] = useState<string>();
+  const tier = session.agent === "codex" ? codexTier : usage?.serviceTier;
+  const showTier = session.running && tier && !/^(standard|default|auto|fast off)$/i.test(tier);
   // Who the account a Claude session's limits belong to is signed in as, asked each time the panel shows.
   // The account's last answer stays up while the next is asked. A shell's own Claude may run on any
   // account, so only a Claude session is asked.
@@ -2176,8 +2156,14 @@ function UsagePanel({
           if (!disposed) onLoad("usage");
         });
     };
+    // Codex reports speed in its terminal title, independently of the slower account request.
+    const syncTier = () => {
+      if (session.agent === "codex") setCodexTier(readCodexTier(session.id));
+    };
+    syncTier();
     read();
     const unsubscribeOutput = subscribeTerminalOutput(session.id, () => {
+      syncTier();
       if (settle) unread = snapshot;
       else settle = window.setTimeout(read, wait);
     });
@@ -2197,9 +2183,9 @@ function UsagePanel({
     <div className="flex h-full min-h-0 flex-col">
       <ScrollArea className="min-h-0 flex-1">
         <div className="p-3" style={contentZoomStyle(fontSize)}>
-          <div className="mb-3 flex items-center gap-2.5">
+          <div className="@container mb-3 flex flex-wrap items-center gap-2.5">
             <ProviderIcon agent={session.agent} provider={session.provider} className="size-5 shrink-0" />
-            <span className="min-w-0 flex-1">
+            <span className="min-w-0 grow basis-20">
               {usage?.model ? (
                 <span className="block truncate text-sm font-medium" title={usage.model}>
                   {usage.model}
@@ -2211,11 +2197,21 @@ function UsagePanel({
                   : sessionLabel(session)}
               </span>
             </span>
-            {usage?.reasoning ? (
-              <Badge variant="secondary" title="Reasoning">
-                <Brain />
-                {usage.reasoning}
-              </Badge>
+            {usage?.reasoning || showTier ? (
+              <div className="flex flex-wrap gap-1 @max-[5.5rem]:*:px-1 @max-[5.5rem]:[&_svg]:hidden">
+                {usage?.reasoning ? (
+                  <Badge variant="secondary" title="Reasoning">
+                    <Brain />
+                    {usage.reasoning}
+                  </Badge>
+                ) : null}
+                {showTier ? (
+                  <Badge variant="info" title="Service tier" className="capitalize">
+                    <Zap />
+                    {tier === "Fast on" ? "Fast" : tier}
+                  </Badge>
+                ) : null}
+              </div>
             ) : null}
           </div>
           {identity ? (
@@ -2558,7 +2554,8 @@ export const Inspector = memo(function Inspector({
             <TabsContent value="git" keepMounted className="min-h-0 overflow-hidden">
               <GitPanel
                 key={`${session.rootId}:${reload.git}`}
-                session={session}
+                rootId={session.rootId}
+                sessionId={session.id}
                 remote={remote}
                 active={tab === "git" && !collapsed}
                 fontSize={fontSize}

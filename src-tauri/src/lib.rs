@@ -2256,9 +2256,10 @@ fn claude_launch_id<R: Runtime>(
     known: Option<&str>,
     free: impl Fn(&str) -> bool,
 ) -> (String, bool) {
-    let reported = read_usage_snapshot(app.clone(), account, session_id)
+    let reported = usage_directory(app, account)
         .ok()
-        .flatten()
+        .and_then(|directory| fs::read(directory.join(format!("usage-{session_id}.json"))).ok())
+        .and_then(|usage| serde_json::from_slice::<UsageSnapshot>(&usage).ok())
         .and_then(|usage| usage.conversation)
         .filter(|id| uuid::Uuid::parse_str(id).is_ok() && free(id));
     let projects: Vec<PathBuf> = provider_home(app, "claude", account)
@@ -2414,23 +2415,6 @@ fn usage_directory<R: Runtime>(
             .join("accounts")
             .join(account_folder("claude", account)?)),
         None => Ok(directory),
-    }
-}
-
-// Git needs only this session's local report. Asking the provider for account limits belongs to Usage.
-#[tauri::command(async)]
-fn read_usage_snapshot<R: Runtime>(
-    app: AppHandle<R>,
-    account: Option<&str>,
-    session_id: &str,
-) -> Result<Option<UsageSnapshot>, String> {
-    let path = usage_directory(&app, account)?.join(format!("usage-{session_id}.json"));
-    match fs::read(path) {
-        Ok(bytes) => serde_json::from_slice(&bytes)
-            .map(Some)
-            .map_err(|error| error.to_string()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(error.to_string()),
     }
 }
 
@@ -8744,14 +8728,20 @@ async fn read_usage<R: Runtime>(
                 if agent == "claude" {
                     refresh_claude_usage(&app, account.as_deref());
                 }
-                let mut usage = read_usage_snapshot(app.clone(), account.as_deref(), &session_id)?
-                    .or_else(|| {
-                        shell_agent.and_then(|processes| {
+                let directory = usage_directory(&app, account.as_deref())?;
+                let path = directory.join(format!("usage-{session_id}.json"));
+                let mut usage = match fs::read(path) {
+                    Ok(bytes) => {
+                        serde_json::from_slice(&bytes).map_err(|error| error.to_string())?
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => shell_agent
+                        .and_then(|processes| {
                             let processes = processes.lock().ok()?.clone();
                             claude_shell_context(&app, &processes)
                         })
-                    })
-                    .unwrap_or_default();
+                        .unwrap_or_default(),
+                    Err(error) => return Err(error.to_string()),
+                };
                 // Claude's limits are account-wide, while its context and cost belong to this session.
                 if agent == "claude" {
                     usage.windows = claude_limits(&app, account.as_deref());
@@ -8763,6 +8753,7 @@ async fn read_usage<R: Runtime>(
                     .windows
                     .retain(|window| window.resets_at.is_none_or(|reset| reset > now));
                 Ok((usage.model.is_some()
+                    || usage.service_tier.is_some()
                     || usage.context_used_percent.is_some()
                     || usage.context_tokens.is_some_and(|tokens| tokens > 0)
                     || usage.cost_usd.is_some_and(|cost| cost > 0.0)
@@ -9204,7 +9195,6 @@ pub fn run() {
             worktree_state,
             remove_worktree,
             forget_worktree,
-            read_usage_snapshot,
             read_usage,
             agent_availability,
             agent_update_available,
