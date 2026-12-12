@@ -3336,51 +3336,6 @@ function App() {
                 <span className="text-sm font-semibold">Lite</span>
               )}
             </div>
-            {selected && (selected.running || selectedStarting) ? (
-              <fieldset
-                aria-label="Session actions"
-                className="flex shrink-0 items-center gap-0.5 text-muted-foreground"
-                onMouseDown={(event) => event.preventDefault()}
-              >
-                <ActionIconButton
-                  size="icon-sm"
-                  tooltip="Find in terminal"
-                  aria-label="Find in terminal"
-                  disabled={selectedStarting}
-                  onClick={() =>
-                    document
-                      .querySelector<HTMLElement>(
-                        `[data-context-session="${CSS.escape(selected.id)}"] [data-terminal-search]`,
-                      )
-                      ?.click()
-                  }
-                >
-                  <Search />
-                </ActionIconButton>
-                <ActionIconButton
-                  size="icon-sm"
-                  tooltip="Scroll to bottom"
-                  aria-label="Scroll to bottom"
-                  disabled={selectedStarting}
-                  onClick={() =>
-                    document
-                      .querySelector<HTMLElement>(
-                        `[data-context-session="${CSS.escape(selected.id)}"] [data-terminal-scroll-bottom]`,
-                      )
-                      ?.click()
-                  }
-                >
-                  <ArrowDownToLine />
-                </ActionIconButton>
-                <SessionActionButtons
-                  name={selected.name}
-                  starting={selectedStarting}
-                  onRestart={() => void restartSession(selected)}
-                  onArchive={selected.mode ? undefined : () => archiveSession(selected)}
-                  onClose={() => closeSession(selected)}
-                />
-              </fieldset>
-            ) : null}
             {selected && remote ? (
               <Button
                 variant="ghost"
@@ -3669,7 +3624,7 @@ function App() {
             <ResizablePanel defaultSize="55%" minSize="38%">
               <section className="flex h-full min-w-0 flex-col">
                 {selected ? (
-                  <div className="relative min-h-0 flex-1 overflow-clip">
+                  <div className="group/terminal relative min-h-0 flex-1 overflow-clip">
                     <Suspense fallback={<div className="absolute inset-0 bg-background" />}>
                       {/* A background terminal is hidden and moved off the viewport rather than shut: xterm
                           pauses its renderer from an IntersectionObserver, which visibility alone never
@@ -3724,6 +3679,51 @@ function App() {
                         ) : null,
                       )}
                     </Suspense>
+                    {selected.running || selectedStarting ? (
+                      <fieldset
+                        aria-label="Session actions"
+                        className="absolute top-2 right-2 z-20 hidden items-center gap-0.5 rounded-lg bg-background/90 p-0.5 text-muted-foreground shadow-sm group-hover/terminal:inline-flex group-focus-within/terminal:inline-flex"
+                        onMouseDown={(event) => event.preventDefault()}
+                      >
+                        <ActionIconButton
+                          size="icon-sm"
+                          tooltip="Find in terminal"
+                          aria-label="Find in terminal"
+                          disabled={selectedStarting}
+                          onClick={() =>
+                            document
+                              .querySelector<HTMLElement>(
+                                `[data-context-session="${CSS.escape(selected.id)}"] [data-terminal-search]`,
+                              )
+                              ?.click()
+                          }
+                        >
+                          <Search />
+                        </ActionIconButton>
+                        <ActionIconButton
+                          size="icon-sm"
+                          tooltip="Scroll to bottom"
+                          aria-label="Scroll to bottom"
+                          disabled={selectedStarting}
+                          onClick={() =>
+                            document
+                              .querySelector<HTMLElement>(
+                                `[data-context-session="${CSS.escape(selected.id)}"] [data-terminal-scroll-bottom]`,
+                              )
+                              ?.click()
+                          }
+                        >
+                          <ArrowDownToLine />
+                        </ActionIconButton>
+                        <SessionActionButtons
+                          name={selected.name}
+                          starting={selectedStarting}
+                          onRestart={() => void restartSession(selected)}
+                          onArchive={selected.mode ? undefined : () => archiveSession(selected)}
+                          onClose={() => closeSession(selected)}
+                        />
+                      </fieldset>
+                    ) : null}
                     {selected.running ? null : startingIds.has(selected.id) ? (
                       <Empty className="h-full">
                         <EmptyHeader>
@@ -3785,7 +3785,7 @@ function App() {
                   <aside
                     data-zoom-panel="inspector"
                     aria-label="Inspector"
-                    className="@container/inspector h-full w-full bg-sidebar"
+                    className="@container/inspector h-full w-full"
                   >
                     <PanelZoomControls
                       zoom={(step) =>
