@@ -364,7 +364,7 @@ case "${0##*/} $*" in
     echo '{"data":{"q0":{"issueOrPullRequest":{"__typename":"PullRequest","state":"MERGED","headRefName":"fix","isCrossRepository":false}}},"errors":[{"type":"NOT_FOUND","path":["q1"]}]}' ;;
 "gh api graphql "*) echo '{"data":{"viewer":{"repositories":{"nodes":[{"name":"lite","owner":{"login":"ultralytics"}}]}}}}' ;;
 "gh repo clone "*) git init -q "$4" && git -C "$4" remote add origin "https://github.com/$3" ;;
-*) printf '%s' "${0##*/}"; printf ' [%s]' "$@"; echo; env | grep -E '^[A-Z_]+_(HOME|DIR|KEY)='; echo ran; read -r _ || true ;;
+*) echo "${0##*/} $*" >> "$HOME/calls"; printf '%s' "${0##*/}"; printf ' [%s]' "$@"; echo; env | grep -E '^[A-Z_]+_(HOME|DIR|KEY)='; echo ran; read -r _ || true ;;
 esac
 "#;
 
@@ -411,16 +411,17 @@ fn home() -> &'static Home {
             symlink("cli", bin.join(name)).unwrap();
         }
         let profile = format!("export PATH={}:\"$PATH\"\n", posix_quote(&path_text(&bin)));
-        for name in [".profile", ".bashrc", ".zshrc"] {
-            fs::write(path.join(name), &profile).unwrap();
-        }
+        fs::write(path.join(".profile"), profile).unwrap();
         #[cfg(target_os = "linux")]
         let real = std::env::home_dir().unwrap();
         // SAFETY: every test that reaches the environment other than through std builds a Workspace, which
         // waits here first; std's own reads, process spawns included, are serialized with these writes.
         unsafe {
+            // A POSIX login shell reads the profile above, where another shell may read some other file
             std::env::set_var("HOME", &path);
+            std::env::set_var("SHELL", "/bin/sh");
             for variable in [
+                "ZDOTDIR",
                 "CLAUDE_CONFIG_DIR",
                 "CODEX_HOME",
                 "KIMI_CODE_HOME",
@@ -430,6 +431,8 @@ fn home() -> &'static Home {
             }
         }
         refresh_user_path();
+        // A real CLI must never run, least of all its installer
+        assert!(resolve_executable("npm").is_some_and(|npm| npm.starts_with(&bin)));
         serve_codex(&path);
         Home {
             path,
@@ -1734,10 +1737,13 @@ fn agents_sign_in_launch_and_report_through_their_own_cli() {
         assert!(
             block_on(install_agent(app(), agent.into()))
                 .unwrap()
-                .unwrap()
-                .contains("[--version]")
+                .is_some()
         );
     }
+    let calls = fs::read_to_string(format!("{home}/calls")).unwrap();
+    assert!(
+        calls.contains("npm install -g @openai/codex@latest\n") && calls.contains("agy update\n")
+    );
 
     let (saved, codex) = (
         uuid::Uuid::new_v4().to_string(),
