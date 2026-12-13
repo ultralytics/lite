@@ -12,7 +12,7 @@
 [![Ultralytics Forums](https://img.shields.io/discourse/users?server=https%3A%2F%2Fcommunity.ultralytics.com&logo=discourse&label=Forums&color=blue)](https://community.ultralytics.com)
 [![Ultralytics Reddit](https://img.shields.io/reddit/subreddit-subscribers/ultralytics?style=flat&logo=reddit&logoColor=white&label=Reddit&color=blue)](https://reddit.com/r/ultralytics)
 
-Lite 是一个快速的本地工作区，支持 [Claude Code](https://code.claude.com/docs/en/overview)、基于 OpenAI、[DeepSeek](https://api-docs.deepseek.com/quick_start/agent_integrations/codex)、[Z.ai](https://docs.z.ai/devpack/tool/codex)、[小米 MiMo](https://mimo.mi.com/docs/en-US/tokenplan/integration/codex-configuration) 或 [OpenRouter](https://openrouter.ai/docs/cookbook/coding-agents/codex-cli) 的 [Codex](https://learn.chatgpt.com/docs/codex/cli)、[Antigravity CLI](https://antigravity.google/docs/getting-started?tab=cli)、[Kimi Code](https://www.kimi.com/code)、[Qwen Code](https://qwenlm.github.io/qwen-code-docs/en/) 以及你的 shell。它把 agent 会话、文件和 Git 上下文放在一起，同时不做仓库索引、不采集遥测数据，也不依赖任何云服务。
+Lite 是一个快速的本地工作区，支持 [Claude Code](https://code.claude.com/docs/en/overview)、基于 OpenAI、[DeepSeek](https://api-docs.deepseek.com/quick_start/agent_integrations/codex/)、[Z.ai](https://docs.z.ai/devpack/tool/codex)、[小米 MiMo](https://mimo.mi.com/docs/en-US/tokenplan/integration/codex-configuration) 或 [OpenRouter](https://openrouter.ai/docs/cookbook/coding-agents/codex-cli) 的 [Codex](https://learn.chatgpt.com/docs/codex/cli)、[Antigravity CLI](https://antigravity.google/docs/getting-started/?tab=cli)、[Kimi Code](https://www.kimi.com/code)、[Qwen Code](https://qwenlm.github.io/qwen-code-docs/en/) 以及你的 shell。它把 agent 会话、文件和 Git 上下文放在一起，同时不做仓库索引、不采集遥测数据，也不依赖任何云服务。
 
 <div align="center">
   <br>
@@ -24,11 +24,11 @@ Lite 是一个快速的本地工作区，支持 [Claude Code](https://code.claud
 
 - 并排运行 Claude Code、Codex、Antigravity CLI、Kimi Code、Qwen Code 和 shell 会话
 - 通过 Codex 使用 DeepSeek V4.1 Flash、Z.ai GLM-5.3、小米 MiMo-V2.6 或 OpenRouter，而无需更改默认的 Codex provider
-- 重启或关闭后有八秒钟可以撤销，之后 Lite 才会停止终端
+- 关闭会话后有八秒钟可以撤销，之后 Lite 才会停止终端
 - 归档会话即可停止它并释放内存，之后在列表底部随时恢复
 - 关闭 Lite 或重启电脑后，会话标签自动恢复
 - 每个 provider 只需登录一次，之后复用其已有的本地凭据
-- 也可以在 Lite 中为每个 provider 保存 API key，完全跳过登录流程
+- 也可以在 Lite 中为受支持的 provider 保存 API key，完全跳过登录流程
 - 按需浏览带语言图标的文件树，并在编辑器中查找、替换与多光标编辑
 - 在源码旁安全地预览渲染后的 Markdown
 - 查看当前 Git 分支、worktree 和已更改文件
@@ -47,11 +47,7 @@ Lite 刻意保持安静：空闲就是空闲。它不索引你的仓库、不监
 
 1. 在 Apple 芯片 Mac 上下载文件名以 `_darwin_aarch64.dmg` 结尾的资源。
 2. 打开磁盘映像，把 **Lite** 拖入 **Applications**。
-3. 从 **Applications** 打开 Lite。如果 macOS 拦截了这个未签名的应用，打开 **系统设置 → 隐私与安全性**，把 **允许以下来源的应用程序** 设为 **App Store 与已知开发者**，为 Lite 选择 **仍要打开**，然后确认。
-
-<div align="center">
-  <img src="https://github.com/user-attachments/assets/a7d3a991-91f2-4d9b-ba57-a8d80bbc37f5" width="70%" alt="在 macOS 系统设置中允许打开 Lite">
-</div>
+3. 从 **Applications** 打开 Lite。
 
 ### Windows
 
@@ -71,7 +67,7 @@ chmod +x Lite_*.AppImage
 ./Lite_*.AppImage
 ```
 
-安装 Lite 之后，点击顶栏的齿轮打开 **设置**，在“关于”中选择 **Check for Updates**，即可安装带签名的更新并重启 Lite。正式版启动后还会检查一次，并在版本徽标上显示结果；Lite 从不在未经你操作的情况下下载或安装更新。
+安装 Lite 之后，点击顶栏的齿轮打开 **设置**，在“关于”中选择 **Check for updates**，即可安装带签名的更新并重启 Lite。正式版启动后还会检查一次，并在版本徽标上显示结果；Lite 从不在未经你操作的情况下下载或安装更新。
 
 ## 🚀 首次运行
 
@@ -79,7 +75,7 @@ chmod +x Lite_*.AppImage
 
 - [Claude Code](https://code.claude.com/docs/en/setup)
 - [Codex](https://learn.chatgpt.com/docs/codex/cli)
-- [Antigravity CLI](https://antigravity.google/docs/getting-started?tab=cli)
+- [Antigravity CLI](https://antigravity.google/docs/getting-started/?tab=cli)
 - [Kimi Code](https://www.kimi.com/code/docs/en/kimi-code-cli/guides/getting-started.html) —— Windows 还需要安装 Git for Windows
 - [Qwen Code](https://qwenlm.github.io/qwen-code-docs/en/)
 
@@ -93,10 +89,10 @@ Lite 使用 Antigravity CLI 取代 Gemini CLI。Gemini CLI 会话仍由 Gemini C
   <img src="https://github.com/user-attachments/assets/d3ccbfcf-bf4c-498a-8f7f-f0a134a90e92" width="100%" alt="在 Lite 中保存 provider API key">
 </div>
 
-**Codex · DeepSeek** 使用 Codex 作为 harness，通过 OpenAI Responses API 运行 DeepSeek V4 Flash 或 Pro。在 Lite 中保存 DeepSeek key 即可——Lite 只会为该次启动定义这个 provider。如果你想自己配置，请使用你自己的 [Codex 配置](https://api-docs.deepseek.com/quick_start/agent_integrations/codex)；在 `$CODEX_HOME` 中放一个 `deepseek.config.toml` profile 最为干净：
+**Codex · DeepSeek** 使用 Codex 作为 harness，通过 OpenAI Responses API 运行 DeepSeek V4.1 Flash。在 Lite 中保存 DeepSeek key 即可——Lite 只会为该次启动定义这个 provider。如果你想自己配置，请使用你自己的 [Codex 配置](https://api-docs.deepseek.com/quick_start/agent_integrations/codex/)；在 `$CODEX_HOME` 中放一个 `deepseek.config.toml` profile 最为干净：
 
 ```toml
-model = "deepseek-v4-flash" # 或使用能力最强的 "deepseek-v4-pro"
+model = "deepseek-flash"
 model_provider = "deepseek"
 
 [model_providers.deepseek]
@@ -116,7 +112,7 @@ experimental_bearer_token = "<你的 DeepSeek API key>"
 
 ## 🛠️ 开发
 
-安装 [Bun](https://bun.sh/)、[Rust](https://www.rust-lang.org/tools/install) 以及对应平台的 [Tauri 前置依赖](https://v2.tauri.app/start/prerequisites/)，然后运行：
+安装 [Bun](https://bun.sh/)、[Rust](https://rust-lang.org/tools/install/) 以及对应平台的 [Tauri 前置依赖](https://v2.tauri.app/start/prerequisites/)，然后运行：
 
 ```bash
 git clone https://github.com/ultralytics/lite
@@ -128,7 +124,7 @@ bun run tauri dev
 常用检查：
 
 ```bash
-bun run check       # Biome 与原生 TypeScript 检查
+bun run check       # Biome lint、原生 TypeScript 检查与 knip 死代码扫描
 bun run local       # 可直接双击运行、带红色图标的 Lite Dev 应用包
 bun run tauri build # 为当前操作系统构建原生安装包
 ```
