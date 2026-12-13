@@ -1,7 +1,5 @@
 # AGENTS.md
 
-Repository guidance for coding agents. `CLAUDE.md` is a symlink to this file.
-
 ## Core Principles (CRITICAL)
 
 **Less is more. The simplest solution is the best solution.** The action hierarchy for every change: **Delete > Replace > Add**.
@@ -37,35 +35,37 @@ After opening a PR:
 4. Never fight other commits: Ultralytics Actions pushes auto-format and header commits, and multiple users may work on the same PR. `git pull --rebase` before pushing; never reset or revert commits you did not author.
 5. After the PR merges, clean up: remove local worktrees and branches for it, then `git checkout main && git pull`.
 
-## Commands and validation
+## Commands
 
 ```bash
-bun install
+bun install # applies the xterm patch; run before bun test
 bun run tauri dev
-bun run format
-bun run check
-bun test
+bun run format # Biome --write
+bun run check  # Biome lint, tsgo, knip
+bun test       # one file: bun test tests/github-items.test.ts
 cargo fmt --check --manifest-path src-tauri/Cargo.toml
 cargo test --manifest-path src-tauri/Cargo.toml
 bun run tauri build --debug --no-bundle
 ```
 
-Use the Bun version in `package.json`, stable Rust, and Tauri's platform prerequisites. Ultralytics Actions formats with Prettier, not Biome, and never runs `cargo fmt`, so run `bun run format` and `cargo fmt` yourself. `bun run local` builds a separate Lite Dev app with separate data. CI builds on macOS, Windows, and Linux; verify all affected platform branches. Terminal/UI changes also need desktop validation with background sessions and alternate screens.
+CI runs `check`, both test suites, `cargo fmt --check`, and the debug build on macOS, Windows, and Linux; verify every affected platform branch. Ultralytics Actions formats with Prettier, never Biome or `cargo fmt`. `bun run local` builds a separate Lite Dev app with its own data. Terminal/UI changes also need desktop validation with background sessions and alternate screens.
 
 ## Where to look
 
-- Session launch and resume → `src/App.tsx` and `spawn_session`/`session_arguments` in `src-tauri/src/lib.rs`.
-- Harness and provider registration → `src/types.ts`, `src/provider-auth.tsx`, `src/brand-icons.tsx`, and the native launch/auth/SSH matches in `src-tauri/src/lib.rs`.
-- Terminal rendering → `src/terminal.tsx`; output/status → `src/output-store.ts`; files/Git → `src/inspector.tsx`.
-- Releases → New features should generally ship with a patch bump in the same PR. Update `version` in `src-tauri/Cargo.toml` and `src-tauri/Cargo.lock`. `publish.yml` publishes when the version changes on `main`.
+- Native commands, PTYs, provider launch/auth/SSH, files, Git, updater → `src-tauri/src/lib.rs` (`spawn_session`, `session_arguments`, `CODEX_PROVIDERS`); Rust tests → `src-tauri/src/tests.rs`.
+- Session launch and resume → `src/App.tsx`; harness/provider registration → `src/types.ts`, `src/provider-auth.tsx`, `src/brand-icons.tsx` plus the native matches in `lib.rs`.
+- Terminal → `src/terminal.tsx`; output/status → `src/output-store.ts`; files/Git → `src/inspector.tsx`.
+
+## Conventions
+
+- New features ship with a patch bump in the same PR: `version` in `src-tauri/Cargo.toml` and `src-tauri/Cargo.lock`. `publish.yml` releases when it changes on `main`.
+- Register Tauri commands in `generate_handler!`, keep heavy work in `spawn_blocking`, match each Serde payload to its TypeScript interface, and cover both local and SSH launch paths. A command `tests.rs` calls (and every helper it passes the handle to) takes `AppHandle<R>` with `R: Runtime` for Tauri's mock runtime; the SSH test needs CI's `lite-test` alias.
 
 ## Pitfalls
 
-- **The xterm patch is load-bearing.** `patches/@xterm%2Fxterm@6.0.0.patch` changes `Viewport.ts`/`Buffer.ts` sources _and_ the built `lib/xterm.mjs`, and switches the package `main` to the ESM build so `bun test` can import it. `@xterm/xterm` is pinned exactly to `6.0.0` for that reason; bumping it means regenerating the patch (`bun patch`) and re-running `tests/terminal-resize.test.ts`. `bun install` must have run before `bun test`.
-- **`bun test` preloads `tests/setup.ts`** (`bunfig.toml`): a happy-dom DOM, Tauri IPC answered from its `ipc` table, and every module in `src` loaded so coverage counts untested files. Loading `src/main.tsx` mounts the app that `tests/app.test.tsx` drives; a module that cannot load under Bun fails every test run.
-- **Output is a channel, not an event.** Session bytes arrive through the `Channel` passed to `spawn_session`. A page reload (or any later `spawn_session` for an id whose PTY is still alive) reattaches to the running PTY instead of respawning, and `launch()` returns early when `runs.current` already holds the session. Do not route terminal bytes through `emit`.
-- **Private OSC 6973 must stay in sync** between the Rust emitters (`capture_claude_status`, the `rebuild` mode of `spawn_session`) and the `METADATA` regex in `output-store.ts`; the "output activity" test in `tests/github-items.test.ts` pins the parsing.
-- **Codex identity depends on the title.** `CODEX_NOTIFICATION_ARGS` sets `tui.terminal_title=["session-id","thread","status","fast-mode"]`. `receiveOutput` passes the title to `record_codex_session` and strips the optional tier and status from the name. Status changes recheck newly persisted threads even when their names stay unchanged. Removing or reordering those args breaks resume.
-- **`write_text_file` checks before it replaces.** It refuses when the bytes on disk differ from `original` (a check, not a lock: another writer can still land between check and write); the editor must send the contents it last loaded or last saved successfully (`FilesPanel` does). The same rule holds over SSH (`cmp -s`).
-
-Register new Tauri commands in `generate_handler!`, keep heavy work in `spawn_blocking`, and match the Serde payload to its TypeScript interface. Check both local and SSH launch paths when adding a harness or provider. A command `src-tauri/src/tests.rs` calls takes `AppHandle<R>` with `R: Runtime`, as does every helper it hands the handle to, so the test can run it on Tauri's mock runtime; the SSH test runs only where CI's `lite-test` SSH alias exists.
+- **xterm patch**: `patches/@xterm%2Fxterm@6.0.0.patch` edits `Viewport.ts`/`Buffer.ts`, the built `lib/xterm.mjs`, and points `main` at the ESM build for `bun test`. `@xterm/xterm` stays pinned to `6.0.0`; a bump means regenerating the patch (`bun patch`) and rerunning `tests/terminal-resize.test.ts`.
+- **`tests/setup.ts` preload** (`bunfig.toml`) provides happy-dom, Tauri IPC from its `ipc` table, and loads every `src` module; a module that cannot load under Bun fails every test.
+- **Output is a channel, not an event**: bytes arrive through the `Channel` passed to `spawn_session`; a later `spawn_session` for a live PTY reattaches instead of respawning, and `launch()` returns early when `runs.current` holds the session. Never route terminal bytes through `emit`.
+- **OSC 6973** emitters in Rust (`capture_claude_status`, `spawn_session`'s `rebuild` mode) must match the `METADATA` regex in `output-store.ts` (pinned by "output activity" in `tests/github-items.test.ts`).
+- **Codex resume depends on the title**: `CODEX_NOTIFICATION_ARGS` sets `tui.terminal_title=["session-id","thread","status","fast-mode"]`, which `receiveOutput` hands to `record_codex_session`; removing or reordering those args breaks resume.
+- **`write_text_file`** refuses when disk bytes differ from `original` (a check, not a lock), so the editor must send its last loaded or saved contents (`FilesPanel` does); SSH uses `cmp -s`.

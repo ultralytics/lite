@@ -12,7 +12,7 @@
 [![Ultralytics Forums](https://img.shields.io/discourse/users?server=https%3A%2F%2Fcommunity.ultralytics.com&logo=discourse&label=Forums&color=blue)](https://community.ultralytics.com)
 [![Ultralytics Reddit](https://img.shields.io/reddit/subreddit-subscribers/ultralytics?style=flat&logo=reddit&logoColor=white&label=Reddit&color=blue)](https://reddit.com/r/ultralytics)
 
-Lite is a fast, local workspace for [Claude Code](https://code.claude.com/docs/en/overview), [Codex](https://learn.chatgpt.com/docs/codex/cli) on OpenAI, [DeepSeek](https://api-docs.deepseek.com/quick_start/agent_integrations/codex), [Z.ai](https://docs.z.ai/devpack/tool/codex), [Xiaomi MiMo](https://mimo.mi.com/docs/en-US/tokenplan/integration/codex-configuration), or [OpenRouter](https://openrouter.ai/docs/cookbook/coding-agents/codex-cli), [Antigravity CLI](https://antigravity.google/docs/getting-started?tab=cli), [Kimi Code](https://www.kimi.com/code), [Qwen Code](https://qwenlm.github.io/qwen-code-docs/en/), and your shell. Keep agent sessions, files, and Git context together without repository indexing, telemetry, or a cloud service.
+Lite is a fast, local workspace for [Claude Code](https://code.claude.com/docs/en/overview), [Codex](https://learn.chatgpt.com/docs/codex/cli) on OpenAI, [DeepSeek](https://api-docs.deepseek.com/quick_start/agent_integrations/codex/), [Z.ai](https://docs.z.ai/devpack/tool/codex), [Xiaomi MiMo](https://mimo.mi.com/docs/en-US/tokenplan/integration/codex-configuration), or [OpenRouter](https://openrouter.ai/docs/cookbook/coding-agents/codex-cli), [Antigravity CLI](https://antigravity.google/docs/getting-started/?tab=cli), [Kimi Code](https://www.kimi.com/code), [Qwen Code](https://qwenlm.github.io/qwen-code-docs/en/), and your shell. Keep agent sessions, files, and Git context together without repository indexing, telemetry, or a cloud service.
 
 <div align="center">
   <br>
@@ -79,7 +79,7 @@ Install the provider CLIs you want to use:
 
 - [Claude Code](https://code.claude.com/docs/en/setup)
 - [Codex](https://learn.chatgpt.com/docs/codex/cli)
-- [Antigravity CLI](https://antigravity.google/docs/getting-started?tab=cli)
+- [Antigravity CLI](https://antigravity.google/docs/getting-started/?tab=cli)
 - [Kimi Code](https://www.kimi.com/code/docs/en/kimi-code-cli/guides/getting-started.html)
 - [Qwen Code](https://qwenlm.github.io/qwen-code-docs/en/)
 
@@ -99,7 +99,7 @@ If you would rather use API keys, open **Settings › Accounts**, choose **Add k
   <img src="https://github.com/user-attachments/assets/d3ccbfcf-bf4c-498a-8f7f-f0a134a90e92" width="100%" alt="Saving provider API keys in Lite">
 </div>
 
-**Codex · DeepSeek** runs the Codex harness against DeepSeek V4.1 Flash through its OpenAI Responses API. Saving a DeepSeek key in Lite is enough — Lite then defines the provider for that launch only. To configure it yourself instead, use your own [Codex configuration](https://api-docs.deepseek.com/quick_start/agent_integrations/codex); a `deepseek.config.toml` profile in `$CODEX_HOME` is cleanest:
+**Codex · DeepSeek** runs the Codex harness against DeepSeek V4.1 Flash through its OpenAI Responses API. Saving a DeepSeek key in Lite is enough — Lite then defines the provider for that launch only. To configure it yourself instead, use your own [Codex configuration](https://api-docs.deepseek.com/quick_start/agent_integrations/codex/); a `deepseek.config.toml` profile in `$CODEX_HOME` is cleanest:
 
 ```toml
 model = "deepseek-flash"
@@ -124,7 +124,7 @@ Choose a project folder, create a session, and work. Lite saves only the local m
 
 ## 🛠️ Development
 
-Install [Bun](https://bun.sh/), [Rust](https://www.rust-lang.org/tools/install), and the platform-specific [Tauri prerequisites](https://v2.tauri.app/start/prerequisites/), then run:
+Install [Bun](https://bun.sh/), [Rust](https://rust-lang.org/tools/install/), and the platform-specific [Tauri prerequisites](https://v2.tauri.app/start/prerequisites/), then run:
 
 ```bash
 git clone https://github.com/ultralytics/lite
