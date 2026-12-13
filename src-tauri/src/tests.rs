@@ -351,9 +351,150 @@ struct Workspace {
     root: PathBuf,
 }
 
+// Stands in for the CLI it is named after: it answers what Lite asks a CLI, and a session prints its
+// arguments, homes and keys, then waits for a line so the PTY delivers all of it.
+#[cfg(not(windows))]
+const FAKE_CLI: &str = r#"#!/bin/sh
+case "${0##*/} $*" in
+"claude auth status --json") echo '{"loggedIn":true,"email":"lite@example.com"}' ;;
+"codex app-server --listen unix://"*)
+    ln -s "$HOME/.codex/app-server-control/app-server-control.sock" "${3#unix://}" && exec sleep 60 ;;
+"codex debug models --bundled") echo '{"models":[{"slug":"gpt-5.5","display_name":"GPT-5.5"}]}' ;;
+"gh api graphql "*issueOrPullRequest*)
+    echo '{"data":{"q0":{"issueOrPullRequest":{"__typename":"PullRequest","state":"MERGED","headRefName":"fix","isCrossRepository":false}}},"errors":[{"type":"NOT_FOUND","path":["q1"]}]}' ;;
+"gh api graphql "*) echo '{"data":{"viewer":{"repositories":{"nodes":[{"name":"lite","owner":{"login":"ultralytics"}}]}}}}' ;;
+"gh repo clone "*) git init -q "$4" && git -C "$4" remote add origin "https://github.com/$3" ;;
+*) echo "${0##*/} $*" >> "$HOME/calls"; printf '%s' "${0##*/}"; printf ' [%s]' "$@"; echo; env | grep -E '^[A-Z_]+_(HOME|DIR|KEY)='; echo ran; read -r _ || true ;;
+esac
+"#;
+
+#[cfg(not(windows))]
+const CODEX_THREAD: &str = "5f0c6d2e-0000-4000-8000-000000000001";
+
+// Every test runs Lite in one stand-in home, so no developer's sign-ins, settings or CLIs reach a test and
+// nothing a test writes lands in a real home. Its shell profiles put the stand-in CLIs first on the login
+// shell's PATH, where Lite looks, and a stand-in Codex app server listens where Lite expects the shared
+// one. A Unix socket's path is short, so the home is in /tmp, and each run removes those it outlived.
+#[cfg(not(windows))]
+struct Home {
+    path: PathBuf,
+    // The account's own home, where CI set up the key of the real SSH test.
+    #[cfg(target_os = "linux")]
+    real: PathBuf,
+}
+
+#[cfg(not(windows))]
+fn home() -> &'static Home {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    static HOME: std::sync::OnceLock<Home> = std::sync::OnceLock::new();
+    HOME.get_or_init(|| {
+        let tmp = fs::canonicalize("/tmp").unwrap();
+        for entry in fs::read_dir(&tmp).unwrap().flatten() {
+            let name = entry.file_name().into_string().unwrap_or_default();
+            let Some(pid) = name.strip_prefix("lite-home-") else {
+                continue;
+            };
+            let alive = Command::new("kill")
+                .args(["-0", pid])
+                .stderr(Stdio::null())
+                .status();
+            if !alive.unwrap().success() {
+                let _ = fs::remove_dir_all(entry.path());
+            }
+        }
+        let path = tmp.join(format!("lite-home-{}", std::process::id()));
+        let bin = path.join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        fs::write(bin.join("cli"), FAKE_CLI).unwrap();
+        fs::set_permissions(bin.join("cli"), fs::Permissions::from_mode(0o755)).unwrap();
+        for name in ["claude", "codex", "agy", "kimi", "qwen", "gh", "npm"] {
+            symlink("cli", bin.join(name)).unwrap();
+        }
+        let profile = format!("export PATH={}:\"$PATH\"\n", posix_quote(&path_text(&bin)));
+        fs::write(path.join(".profile"), profile).unwrap();
+        #[cfg(target_os = "linux")]
+        let real = std::env::home_dir().unwrap();
+        // SAFETY: every test that reaches the environment other than through std builds a Workspace, which
+        // waits here first; std's own reads, process spawns included, are serialized with these writes.
+        unsafe {
+            // A POSIX login shell reads the profile above, where another shell may read some other file
+            std::env::set_var("HOME", &path);
+            std::env::set_var("SHELL", "/bin/sh");
+            for variable in [
+                "ZDOTDIR",
+                "CLAUDE_CONFIG_DIR",
+                "CODEX_HOME",
+                "KIMI_CODE_HOME",
+                "QWEN_HOME",
+            ] {
+                std::env::remove_var(variable);
+            }
+        }
+        refresh_user_path();
+        // A real CLI must never run, least of all its installer
+        assert!(resolve_executable("npm").is_some_and(|npm| npm.starts_with(&bin)));
+        serve_codex(&path);
+        Home {
+            path,
+            #[cfg(target_os = "linux")]
+            real,
+        }
+    })
+}
+
+// The Codex app server answers a ChatGPT sign-in with its week, and one saved thread.
+#[cfg(not(windows))]
+fn serve_codex(home: &Path) {
+    use serde_json::json;
+    let socket = home.join(".codex/app-server-control/app-server-control.sock");
+    fs::create_dir_all(socket.parent().unwrap()).unwrap();
+    let listener = std::os::unix::net::UnixListener::bind(socket).unwrap();
+    let thread = path_text(&home.join("thread.jsonl"));
+    let answer = move |method: Option<&str>| match method {
+        Some("account/read") => {
+            json!({ "account": { "type": "chatgpt", "email": "lite@example.com" } })
+        }
+        Some("account/rateLimits/read") => {
+            json!({ "rateLimits": { "primary": { "usedPercent": 40.0, "windowDurationMins": 10080 } } })
+        }
+        Some("thread/read") => {
+            json!({ "thread": { "model": "gpt-5.5", "source": "cli", "path": thread } })
+        }
+        _ => json!({}),
+    };
+    thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let answer = answer.clone();
+            thread::spawn(move || {
+                let Ok(mut socket) = tungstenite::accept(stream) else {
+                    return;
+                };
+                while let Ok(message) = socket.read() {
+                    let request: serde_json::Value =
+                        serde_json::from_str(message.to_text().unwrap_or("{}")).unwrap_or_default();
+                    let reply = json!({ "id": request["id"], "result": answer(request["method"].as_str()) });
+                    if request["id"].is_u64()
+                        && socket.send(Message::text(reply.to_string())).is_err()
+                    {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+}
+
+#[cfg(not(windows))]
+fn write_home(relative: &str, contents: &str) {
+    let path = home().path.join(relative);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(path, contents).unwrap();
+}
+
 #[cfg(not(windows))]
 impl Workspace {
     fn new(name: &str) -> Self {
+        home();
         let base = std::env::temp_dir().join(format!("lite-{name}-{}", uuid::Uuid::new_v4()));
         fs::create_dir_all(base.join("root")).unwrap();
         let base = fs::canonicalize(base).unwrap();
@@ -367,8 +508,10 @@ impl Workspace {
             .manage(FileBrowserSettings::default())
             .manage(Sessions::default())
             .manage(ProviderSessions::default())
+            .manage(Installer::default())
             .build(context)
             .unwrap();
+        app.manage(load_codex_server(app.handle()).unwrap());
         app.state::<Roots>()
             .0
             .lock()
@@ -1381,7 +1524,7 @@ impl Drop for Sshd {
 #[test]
 fn ssh_workspaces_browse_edit_and_run_sessions_over_a_real_connection() {
     let workspace = Workspace::new("ssh");
-    let key = std::env::home_dir().unwrap().join(".ssh/lite-test.pub");
+    let key = home().real.join(".ssh/lite-test.pub");
     if !key.is_file() {
         eprintln!("skipped: needs the lite-test SSH alias that CI sets up");
         return;
@@ -1559,4 +1702,201 @@ fn every_agent_starts_resumes_and_forks_its_own_conversation() {
         );
     }
     assert!(check_session_flags("qwen".into(), String::new()).is_ok());
+}
+
+// Each agent signs in, starts, resumes and reports usage through its own CLI, run in the real PTY with
+// Lite's settings, homes and keys.
+#[cfg(not(windows))]
+#[test]
+fn agents_sign_in_launch_and_report_through_their_own_cli() {
+    let workspace = Workspace::new("agents");
+    let (app, home) = (|| workspace.handle(), path_text(&home().path));
+    block_on(save_api_key(app(), "deepseek".into(), "sk-deepseek".into())).unwrap();
+    let accounts = HashMap::from([("codex".to_owned(), vec!["work".to_owned()])]);
+    let auth = serde_json::to_value(block_on(provider_auth(app(), accounts)).unwrap()).unwrap();
+    let auth = |name: &str, account: Option<&str>| {
+        let mut entries = auth.as_array().unwrap().iter();
+        entries
+            .find(|entry| entry["name"] == name && entry["account"].as_str() == account)
+            .unwrap()
+            .clone()
+    };
+    assert_eq!(
+        auth("claude", None)["identity"]["email"],
+        "lite@example.com"
+    );
+    assert_eq!(auth("codex", Some("work"))["week"]["usedPercent"], 40.0);
+    assert_eq!(auth("deepseek", None)["keyHint"], "sk-deep");
+    // A CLI is found on the user's PATH and updated by whoever installed it: npm, or Antigravity itself
+    for agent in ["codex", "gemini"] {
+        assert!(
+            block_on(agent_availability(app(), agent.into(), None))
+                .unwrap()
+                .available
+        );
+        assert!(
+            block_on(install_agent(app(), agent.into()))
+                .unwrap()
+                .is_some()
+        );
+    }
+    let calls = fs::read_to_string(format!("{home}/calls")).unwrap();
+    assert!(
+        calls.contains("npm install -g @openai/codex@latest\n") && calls.contains("agy update\n")
+    );
+
+    let (saved, codex) = (
+        uuid::Uuid::new_v4().to_string(),
+        uuid::Uuid::new_v4().to_string(),
+    );
+    write_home(
+        &format!(".claude/projects/lite/{saved}.jsonl"),
+        "{\"type\":\"user\"}\n",
+    );
+    write_home(&format!(".qwen/projects/lite/chats/{saved}.jsonl"), "{}\n");
+    let exits = workspace.events("pty-exit");
+    let other = || uuid::Uuid::new_v4().to_string();
+    for (agent, account, provider, id, expected) in [
+        (
+            "claude",
+            None,
+            None,
+            saved.clone(),
+            format!("[--resume] [{saved}] [--settings]"),
+        ),
+        (
+            "claude",
+            Some("work"),
+            None,
+            other(),
+            format!("CLAUDE_CONFIG_DIR={home}/.claude-work"),
+        ),
+        (
+            "codex",
+            None,
+            None,
+            codex.clone(),
+            format!("[resume] [{CODEX_THREAD}]"),
+        ),
+        (
+            "codex",
+            Some("work"),
+            None,
+            other(),
+            format!("CODEX_HOME={home}/.codex-work"),
+        ),
+        (
+            "codex",
+            None,
+            Some("deepseek"),
+            other(),
+            "DEEPSEEK_API_KEY=sk-deepseek".into(),
+        ),
+        (
+            "qwen",
+            None,
+            None,
+            saved.clone(),
+            format!("[--resume] [{saved}]"),
+        ),
+        (
+            "gemini",
+            None,
+            None,
+            other(),
+            "agy [--settings] [{\"title\"".into(),
+        ),
+        ("kimi", None, None, other(), "kimi []".into()),
+    ] {
+        let output = Received::default();
+        let mut launch = workspace.launch(&id, "run", agent);
+        (launch.resume, launch.account, launch.provider) =
+            (true, account.map(Into::into), provider.map(Into::into));
+        launch.provider_session_id = (agent == "codex").then(|| CODEX_THREAD.into());
+        workspace.spawn(&output, launch).unwrap();
+        output.wait_for("\nran\r");
+        workspace.type_text(&id, "\r");
+        while next(&exits)["sessionId"] != id.as_str() {}
+        assert!(
+            output.text().contains(&expected),
+            "{expected} in {}",
+            output.text()
+        );
+    }
+
+    // Codex reports the thread's model and context through its app server, and forks only a saved thread
+    write_home(
+        "thread.jsonl",
+        r#"{"payload":{"info":{"last_token_usage":{"total_tokens":62000},"model_context_window":112000}},"type":"token_count"}"#,
+    );
+    let usage = read_usage(
+        app(),
+        workspace.app.state(),
+        "codex".into(),
+        None,
+        None,
+        codex.clone(),
+        None,
+    );
+    let usage = block_on(usage).unwrap().unwrap();
+    assert_eq!(
+        (usage.model.as_deref(), usage.context_used_percent),
+        (Some("gpt-5.5"), Some(50.0))
+    );
+    for (id, agent, expected) in [
+        (codex, "codex", CODEX_THREAD),
+        (saved.clone(), "claude", &saved),
+    ] {
+        let source = fork_source(app(), id, agent.into(), None, "root".into());
+        assert_eq!(block_on(source).as_deref(), Ok(expected));
+    }
+}
+
+// GitHub answers through gh's own sign-in: the state of linked work, the user's repositories, and clones.
+#[cfg(not(windows))]
+#[test]
+fn github_items_repositories_and_clones_come_through_gh() {
+    let workspace = Workspace::new("github");
+    let (app, roots) = (|| workspace.handle(), || workspace.roots());
+    let urls = [
+        "https://github.com/ultralytics/lite/pull/1",
+        "https://github.com/ultralytics/gone/issues/2",
+    ];
+    let items =
+        serde_json::to_value(block_on(github_items(urls.map(Into::into).to_vec()))).unwrap();
+    assert_eq!(
+        items,
+        serde_json::json!([{ "url": urls[0], "title": null, "state": "merged", "occurredAt": null,
+        "updatedAt": null, "additions": null, "deletions": null, "headBranch": "fix" }])
+    );
+
+    workspace.commit();
+    workspace.git(&[
+        "remote",
+        "add",
+        "origin",
+        "https://github.com/ultralytics/lite.git",
+    ]);
+    let root = path_text(&workspace.root);
+    let listed = block_on(github_repositories(
+        app(),
+        String::new(),
+        vec![root.clone()],
+    ))
+    .unwrap();
+    assert_eq!(listed.repositories[0].local, Some(root));
+    let clone = |owner: &str| {
+        block_on(prepare_repository(
+            app(),
+            roots(),
+            owner.into(),
+            "clone-me".into(),
+            None,
+        ))
+        .map(|grant| grant.path)
+    };
+    let path = path_text(&home().path.join("lite/clone-me"));
+    assert_eq!(clone("ultralytics"), Ok(path.clone()));
+    assert_eq!(clone("ultralytics"), Ok(path));
+    assert!(clone("someone").is_err());
 }

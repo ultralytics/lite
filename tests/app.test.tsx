@@ -9,13 +9,25 @@ import { IS_MAC } from "../src/shortcuts";
 import { calls, ipc } from "./setup";
 
 const settle = (ms = 0) => new Promise((resolve) => setTimeout(resolve, ms));
+// Checked after every task the app queues, so a test waits no longer than the app takes
 const waitFor = async <T,>(ready: () => T, what = "condition"): Promise<NonNullable<T>> => {
-  for (let wait = 0; wait < 3000; wait += 5) {
+  for (const deadline = performance.now() + 3000; performance.now() < deadline; await settle()) {
     const value = ready();
     if (value) return value as NonNullable<T>;
-    await settle(5);
   }
   throw new Error(`Timed out waiting for ${what}`);
+};
+// Lite paces some reads to once a second while an agent works. A test keeps every pace in proportion, its own
+// output included, but runs the app's waits fifty times faster.
+const hurry = async <T,>(run: () => Promise<T>) => {
+  const later = window.setTimeout;
+  window.setTimeout = ((handler: TimerHandler, ms = 0, ...rest: unknown[]) =>
+    later(handler, ms / 50, ...rest)) as typeof window.setTimeout;
+  try {
+    return await run();
+  } finally {
+    window.setTimeout = later;
+  }
 };
 const press = async (key: string, code: string, init: KeyboardEventInit = {}) => {
   (document.activeElement ?? document.body).dispatchEvent(
@@ -191,10 +203,12 @@ describe("app", () => {
     for (const shown of ["Uncommitted changes", "2 to push", "Crash on resume", "#300 · merged", "1 open"])
       expect(panel()).toContain(shown);
     // A working agent redraws without pause, and a link it prints mid-turn still reaches the open panel
-    const working = setInterval(() => void print("\r"), 100);
-    await print("https://github.com/ultralytics/lite/pull/301\r\n", "pull/301");
-    await waitFor(() => panel().includes("#301 · merged"), "the pull request printed mid-turn");
-    clearInterval(working);
+    await hurry(async () => {
+      const working = setInterval(() => void print("\r"), 2);
+      await print("https://github.com/ultralytics/lite/pull/301\r\n", "pull/301");
+      await waitFor(() => panel().includes("#301 · merged"), "the pull request printed mid-turn");
+      clearInterval(working);
+    });
     await click(document.querySelector(`button[data-context-url="${pull}"]`));
     expect(calls.findLast(([cmd]) => cmd === "open_url")?.[1]).toEqual({ url: pull });
     await click(button("View diff for src/app.ts"));
@@ -448,8 +462,10 @@ describe("app", () => {
     // A new account is checked, picked, and the installed agent starts on it in a fresh clone
     // GitHub is searched once typing pauses, for repositories the user's own list does not hold
     const search = document.querySelector('input[placeholder^="Search your"]') as HTMLInputElement;
-    await type(search, "ultra");
-    await waitFor(() => repoRow("ultralytics/ultralytics"), "the GitHub search results");
+    await hurry(async () => {
+      await type(search, "ultra");
+      await waitFor(() => repoRow("ultralytics/ultralytics"), "the GitHub search results");
+    });
     expect(calls.findLast(([cmd]) => cmd === "github_repositories")?.[1]).toMatchObject({ query: "ultra" });
     expect(repoRow("me/notes")).toBeUndefined();
     await type(search, "");
@@ -574,8 +590,10 @@ describe("app", () => {
     // A working agent never stops printing, and usage is still read while it does
     const reads = () => calls.filter(([cmd]) => cmd === "read_usage").length;
     const read = reads();
-    const working = setInterval(() => void print("\rworking", undefined, claude), 100);
-    await waitFor(() => reads() > read, "usage read while the agent works").finally(() => clearInterval(working));
+    await hurry(async () => {
+      const working = setInterval(() => void print("\rworking", undefined, claude), 2);
+      await waitFor(() => reads() > read, "usage read while the agent works").finally(() => clearInterval(working));
+    });
     ipc.read_usage = () => {
       throw new Error("HTTP 401 Unauthorized");
     };
