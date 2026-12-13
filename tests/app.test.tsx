@@ -517,7 +517,12 @@ describe("app", () => {
     const thread = "01a26bc4-c993-7793-a8d0-d8a1c...";
     const title = `${thread} | Fix | login | Ready | Ultrafast`;
     await print(`\x1b]0;${title}\x07`);
+    ipc.codex_github_output = () => "gh issue view 12 -R ultralytics/lite\n";
     await click(button("Git"));
+    await waitFor(() => panel().includes("Crash on resume"), "the folded issue command");
+    ipc.codex_github_output = () => "https://github.com/ultralytics/lite/pull/300\n";
+    await print("\x1b]9;Turn complete\x07");
+    await waitFor(() => panel().includes("Speed up startup"), "the folded PR result");
     expect(panel()).not.toContain("Ultrafast");
     await click(button("Usage"));
     await waitFor(() => panel().includes("Ultrafast"), "the Codex service tier");

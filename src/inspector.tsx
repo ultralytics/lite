@@ -225,15 +225,19 @@ function retainGitHubItems(sessionId: string, updates: GitHubItem[], disowned = 
 // Full-screen terminals and long sessions can redraw or scroll a reference away before the Git panel is
 // opened. Remember references when xterm renders them; the panel resolves ambiguous ones against the
 // session's repositories and fills in current GitHub metadata when it is visited.
-export function rememberGitHubReferences(sessionId: string, output: string, terminalStream: string) {
+export function rememberGitHubReferences(sessionId: string, output: string, terminalStream?: string) {
   const current = rememberedReferences(sessionId);
-  const { explicit, remembered } = githubItemReferences(output, "", terminalStream, "", current);
-  const settled = new Set([...current.mentions, ...(lastRendered.get(sessionId) ?? [])]);
-  lastRendered.set(sessionId, remembered.mentions);
+  const { explicit, remembered } = githubItemReferences(output, "", terminalStream ?? "", "", current);
+  // Saved commands are complete. Only a terminal redraw can end with a partial number.
+  if (terminalStream !== undefined) {
+    const settled = new Set([...current.mentions, ...(lastRendered.get(sessionId) ?? [])]);
+    lastRendered.set(sessionId, remembered.mentions);
+    remembered.mentions = remembered.mentions.filter((mention) => settled.has(mention));
+  }
   // What the terminal still shows comes last, so the same output always keeps the same, newest mentions, and
   // the first repositories a session names stay named.
   const next = {
-    mentions: remembered.mentions.filter((mention) => settled.has(mention)).slice(-MAX_MENTIONS),
+    mentions: remembered.mentions.slice(-MAX_MENTIONS),
     repositories: remembered.repositories.slice(0, MAX_REPOSITORIES),
   };
   if (JSON.stringify(next) !== JSON.stringify(current)) {
@@ -1776,16 +1780,14 @@ export function clearInspectorCache(sessionId: string) {
 }
 
 function GitPanel({
-  rootId,
-  sessionId,
+  session: { rootId, id: sessionId, agent, account, host },
   remote,
   active,
   fontSize,
   searchRef,
   onLoad,
 }: {
-  rootId: string;
-  sessionId: string;
+  session: Session;
   remote: string;
   active: boolean;
   fontSize: number;
@@ -1839,11 +1841,24 @@ function GitPanel({
       settle ||= window.setTimeout(scan, 1000);
     });
     scan();
+    let disposed = false;
+    const readCommands = async () => {
+      const output = await invoke<string | null>("codex_github_output", { sessionId, account }).catch(() => null);
+      if (!disposed && output) {
+        rememberGitHubReferences(sessionId, output);
+        setReferences(namedInSession(sessionId, remote));
+      }
+    };
+    const localCodex = agent === "codex" && !host;
+    if (localCodex) void readCommands();
+    const stop = localCodex && subscribeNotifications(sessionId, readCommands);
     return () => {
+      disposed = true;
+      if (stop) stop();
       window.clearTimeout(settle);
       unsubscribe();
     };
-  }, [active, remote, sessionId]);
+  }, [account, active, agent, host, remote, sessionId]);
 
   // GitHub's answers since the panel was last opened or refreshed, by item, with the reference set each
   // answered: what GitHub said, or null for an item it says does not exist. A listed item is asked again
@@ -2554,8 +2569,7 @@ export const Inspector = memo(function Inspector({
             <TabsContent value="git" keepMounted className="min-h-0 overflow-hidden">
               <GitPanel
                 key={`${session.rootId}:${reload.git}`}
-                rootId={session.rootId}
-                sessionId={session.id}
+                session={session}
                 remote={remote}
                 active={tab === "git" && !collapsed}
                 fontSize={fontSize}
