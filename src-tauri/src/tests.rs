@@ -390,9 +390,15 @@ fn home() -> &'static Home {
     HOME.get_or_init(|| {
         let tmp = fs::canonicalize("/tmp").unwrap();
         for entry in fs::read_dir(&tmp).unwrap().flatten() {
-            if let Some(pid) = entry.file_name().to_str().and_then(|name| name.strip_prefix("lite-home-"))
-                && !Command::new("kill").args(["-0", pid]).stderr(Stdio::null()).status().unwrap().success()
-            {
+            let name = entry.file_name().into_string().unwrap_or_default();
+            let Some(pid) = name.strip_prefix("lite-home-") else {
+                continue;
+            };
+            let alive = Command::new("kill")
+                .args(["-0", pid])
+                .stderr(Stdio::null())
+                .status();
+            if !alive.unwrap().success() {
                 let _ = fs::remove_dir_all(entry.path());
             }
         }
@@ -410,47 +416,69 @@ fn home() -> &'static Home {
         }
         #[cfg(target_os = "linux")]
         let real = std::env::home_dir().unwrap();
-        // SAFETY: set once, before any test reads Lite's PATH or a provider home.
+        // SAFETY: every test that reaches the environment other than through std builds a Workspace, which
+        // waits here first; std's own reads, process spawns included, are serialized with these writes.
         unsafe {
             std::env::set_var("HOME", &path);
-            for variable in ["CLAUDE_CONFIG_DIR", "CODEX_HOME", "KIMI_CODE_HOME", "QWEN_HOME"] {
+            for variable in [
+                "CLAUDE_CONFIG_DIR",
+                "CODEX_HOME",
+                "KIMI_CODE_HOME",
+                "QWEN_HOME",
+            ] {
                 std::env::remove_var(variable);
             }
         }
         refresh_user_path();
-        // The app server answers a ChatGPT sign-in with its week, and one saved thread
-        let socket = path.join(".codex/app-server-control/app-server-control.sock");
-        fs::create_dir_all(socket.parent().unwrap()).unwrap();
-        let listener = std::os::unix::net::UnixListener::bind(socket).unwrap();
-        let thread = path_text(&path.join("thread.jsonl"));
-        thread::spawn(move || {
-            for stream in listener.incoming().flatten() {
-                let thread = thread.clone();
-                thread::spawn(move || {
-                    let mut socket = tungstenite::accept(stream).unwrap();
-                    while let Ok(message) = socket.read() {
-                        let request: serde_json::Value =
-                            serde_json::from_str(message.to_text().unwrap_or("{}")).unwrap_or_default();
-                        let result = match request["method"].as_str() {
-                            Some("account/read") => serde_json::json!({ "account": { "type": "chatgpt", "email": "lite@example.com" } }),
-                            Some("account/rateLimits/read") => serde_json::json!({ "rateLimits": { "primary": { "usedPercent": 40.0, "windowDurationMins": 10080 } } }),
-                            Some("thread/read") => serde_json::json!({ "thread": { "model": "gpt-5.5", "source": "cli", "path": thread } }),
-                            _ => serde_json::json!({}),
-                        };
-                        let reply = serde_json::json!({ "id": request["id"], "result": result });
-                        if request["id"].is_u64() && socket.send(Message::text(reply.to_string())).is_err() {
-                            return;
-                        }
-                    }
-                });
-            }
-        });
+        serve_codex(&path);
         Home {
             path,
             #[cfg(target_os = "linux")]
             real,
         }
     })
+}
+
+// The Codex app server answers a ChatGPT sign-in with its week, and one saved thread.
+#[cfg(not(windows))]
+fn serve_codex(home: &Path) {
+    use serde_json::json;
+    let socket = home.join(".codex/app-server-control/app-server-control.sock");
+    fs::create_dir_all(socket.parent().unwrap()).unwrap();
+    let listener = std::os::unix::net::UnixListener::bind(socket).unwrap();
+    let thread = path_text(&home.join("thread.jsonl"));
+    let answer = move |method: Option<&str>| match method {
+        Some("account/read") => {
+            json!({ "account": { "type": "chatgpt", "email": "lite@example.com" } })
+        }
+        Some("account/rateLimits/read") => {
+            json!({ "rateLimits": { "primary": { "usedPercent": 40.0, "windowDurationMins": 10080 } } })
+        }
+        Some("thread/read") => {
+            json!({ "thread": { "model": "gpt-5.5", "source": "cli", "path": thread } })
+        }
+        _ => json!({}),
+    };
+    thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let answer = answer.clone();
+            thread::spawn(move || {
+                let Ok(mut socket) = tungstenite::accept(stream) else {
+                    return;
+                };
+                while let Ok(message) = socket.read() {
+                    let request: serde_json::Value =
+                        serde_json::from_str(message.to_text().unwrap_or("{}")).unwrap_or_default();
+                    let reply = json!({ "id": request["id"], "result": answer(request["method"].as_str()) });
+                    if request["id"].is_u64()
+                        && socket.send(Message::text(reply.to_string())).is_err()
+                    {
+                        return;
+                    }
+                }
+            });
+        }
+    });
 }
 
 #[cfg(not(windows))]
@@ -1684,8 +1712,8 @@ fn agents_sign_in_launch_and_report_through_their_own_cli() {
     let accounts = HashMap::from([("codex".to_owned(), vec!["work".to_owned()])]);
     let auth = serde_json::to_value(block_on(provider_auth(app(), accounts)).unwrap()).unwrap();
     let auth = |name: &str, account: Option<&str>| {
-        let auth = auth.as_array().unwrap().iter();
-        auth.clone()
+        let mut entries = auth.as_array().unwrap().iter();
+        entries
             .find(|entry| entry["name"] == name && entry["account"].as_str() == account)
             .unwrap()
             .clone()
