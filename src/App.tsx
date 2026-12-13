@@ -3061,9 +3061,8 @@ function App() {
         setSelectedId((current) => (current === session.id ? next : current));
         clearOutput(session.id);
       },
-      (reason) => {
-        setError(`Session could not be archived: ${String(reason)}`);
-        void launch(session, true);
+      async (reason) => {
+        if (await launch(session, true)) setError(`Session could not be archived: ${String(reason)}`);
       },
     );
   }
