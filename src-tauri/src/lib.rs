@@ -3853,8 +3853,8 @@ fn codex_thread_ids(server: &CodexServer, prefix: &str) -> Result<HashSet<String
 // A terminal title identifies the visible thread, which can be ephemeral (/btw) or
 // an unsaved fork. Only persisted threads can replace the session's resume target.
 #[tauri::command]
-async fn record_codex_session<R: Runtime>(
-    app: AppHandle<R>,
+async fn record_codex_session(
+    app: AppHandle,
     session_id: String,
     run_id: String,
     root_id: String,
@@ -4441,8 +4441,8 @@ fn codex_identity(
 
 // The usage panel names the account a session's limits belong to.
 #[tauri::command]
-async fn claude_account<R: Runtime>(
-    app: AppHandle<R>,
+async fn claude_account(
+    app: AppHandle,
     account: Option<String>,
 ) -> Result<Option<AccountIdentity>, String> {
     tauri::async_runtime::spawn_blocking(move || {
@@ -4636,7 +4636,7 @@ async fn save_api_key<R: Runtime>(
 }
 
 #[tauri::command]
-async fn delete_api_key<R: Runtime>(app: AppHandle<R>, name: String) -> Result<(), String> {
+async fn delete_api_key(app: AppHandle, name: String) -> Result<(), String> {
     let mut keys = load_api_keys(&app);
     if keys.remove(&name).is_some() {
         return write_api_keys(&app, &keys);
@@ -5642,7 +5642,7 @@ fn install_git<R: Runtime>(app: &AppHandle<R>) -> Result<bool, String> {
 // a new computer gets both first. The CLI is GitHub's release build, unpacked into ~/.local/bin with no
 // administrator needed. False means it was cancelled.
 #[tauri::command]
-async fn prepare_github<R: Runtime>(app: AppHandle<R>) -> Result<bool, String> {
+async fn prepare_github(app: AppHandle) -> Result<bool, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let installer = app.state::<Installer>();
         let _turn = installer.turn()?;
@@ -5777,10 +5777,10 @@ async fn open_setup_docs(agent: String, provider: Option<String>) -> Result<(), 
 
 // Only clicks resolve paths. Files return to Lite's editor; directories and URLs open externally.
 #[tauri::command]
-async fn open_url<R: Runtime>(
+async fn open_url(
     url: String,
     root_id: Option<String>,
-    app: AppHandle<R>,
+    app: AppHandle,
 ) -> Result<Option<String>, String> {
     tauri::async_runtime::spawn_blocking(move || {
         if url.starts_with("https://") || url.starts_with("http://") {
