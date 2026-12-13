@@ -1815,6 +1815,9 @@ fn agents_sign_in_launch_and_report_through_their_own_cli() {
         launch.provider_session_id = (agent == "codex").then(|| CODEX_THREAD.into());
         workspace.spawn(&output, launch).unwrap();
         output.wait_for("\nran\r");
+        if agent == "codex" {
+            assert!(!output.text().contains("tui.alternate_screen"));
+        }
         workspace.type_text(&id, "\r");
         while next(&exits)["sessionId"] != id.as_str() {}
         assert!(
@@ -1827,7 +1830,17 @@ fn agents_sign_in_launch_and_report_through_their_own_cli() {
     // Codex reports the thread's model and context through its app server, and forks only a saved thread
     write_home(
         "thread.jsonl",
-        r#"{"payload":{"info":{"last_token_usage":{"total_tokens":62000},"model_context_window":112000}},"type":"token_count"}"#,
+        r#"{"payload":{"info":{"last_token_usage":{"total_tokens":62000},"model_context_window":112000}},"type":"token_count"}
+{"payload":{"type":"message","text":"gh pr view 999"}}
+{"payload":{"type":"function_call","arguments":"{\"cmd\":\"gh issue view 12 -R ultralytics/lite\"}"}}
+{"payload":{"type":"custom_tool_call_output","output":[{"type":"input_text","text":"noise\nhttps://github.com/ultralytics/lite/pull/300"}]}}"#,
+    );
+    let output = block_on(codex_github_output(app(), codex.clone(), None)).unwrap();
+    assert_eq!(
+        output.as_deref(),
+        Some(
+            "gh issue view 12 -R ultralytics/lite\nhttps://github.com/ultralytics/lite/pull/300\n"
+        )
     );
     let usage = read_usage(
         app(),

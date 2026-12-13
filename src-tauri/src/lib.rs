@@ -45,12 +45,9 @@ const MISSING_DIRECTORY: &str = "The selected folder no longer exists";
 const CODEX_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 // Requests stay bounded so an app server that never answers surfaces an error instead of a stuck tab.
 const CODEX_REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
-const CODEX_NOTIFICATION_ARGS: [&str; 9] = [
+const CODEX_NOTIFICATION_ARGS: [&str; 7] = [
     // Per-launch overrides require embedded mode; select it explicitly instead of warning on fallback.
     "--no-daemon",
-    // The alternate screen has no scrollback, so Lite could neither scroll nor return to the bottom.
-    "-c",
-    r#"tui.alternate_screen="never""#,
     "-c",
     r#"tui.notification_method="osc9""#,
     "-c",
@@ -753,6 +750,17 @@ struct FileBrowserSettings {
 
 #[derive(Default)]
 struct ProviderSessions(Mutex<HashMap<String, String>>);
+
+impl ProviderSessions {
+    fn get(&self, session_id: &str) -> Result<Option<String>, String> {
+        Ok(self
+            .0
+            .lock()
+            .map_err(|error| error.to_string())?
+            .get(session_id)
+            .cloned())
+    }
+}
 
 struct CodexServer(Mutex<CodexServerState>);
 
@@ -3941,11 +3949,11 @@ fn record_antigravity_session<R: Runtime>(
     Ok(())
 }
 
-fn codex_thread_resumable<R: Runtime>(
+fn codex_thread<R: Runtime>(
     app: &AppHandle<R>,
     account: Option<&str>,
     thread_id: &str,
-) -> Result<bool, String> {
+) -> Result<Option<serde_json::Value>, String> {
     with_codex_server(app, account, false, |server| {
         codex_requests(
             server,
@@ -3956,13 +3964,74 @@ fn codex_thread_resumable<R: Runtime>(
             )],
         )
     })
-    .map(|responses| {
-        responses
-            .get(&4)
-            .and_then(|response| response.pointer("/thread/source"))
-            .and_then(serde_json::Value::as_str)
-            .is_some_and(|source| source == "cli" || source == "vscode")
+    .map(|mut responses| {
+        let thread = responses.get_mut(&4)?.get_mut("thread")?;
+        matches!(thread["source"].as_str(), Some("cli" | "vscode")).then(|| thread.take())
     })
+}
+
+// A collapsed command may never reach xterm. Only pass GitHub lines from recent tool
+// calls and results to the same parser as terminal output, never prompts or reasoning.
+fn codex_github_lines(path: &Path) -> Option<String> {
+    let mut lines = String::new();
+    let github = |line: &&str| {
+        line.contains("github.com/")
+            || line.contains("gh pr ")
+            || line.contains("gh issue ")
+            || line.contains("gh api ")
+    };
+    let mut append = |text: &str| {
+        for line in text.lines().filter(github) {
+            lines.push_str(line);
+            lines.push('\n');
+        }
+    };
+    for line in file_tail(path)?.lines().filter(github) {
+        let Ok(event) = serde_json::from_str::<serde_json::Value>(line) else {
+            continue;
+        };
+        let item = &event["payload"];
+        match item["type"].as_str() {
+            Some("function_call") => {
+                if let Some(args) = item["arguments"]
+                    .as_str()
+                    .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok())
+                {
+                    append(args["cmd"].as_str().unwrap_or_default());
+                }
+            }
+            Some("custom_tool_call") if item["name"] == "exec" => {
+                append(item["input"].as_str().unwrap_or_default())
+            }
+            Some("function_call_output" | "custom_tool_call_output") => {
+                if let Some(parts) = item["output"].as_array() {
+                    for part in parts {
+                        append(part["text"].as_str().unwrap_or_default());
+                    }
+                } else {
+                    append(item["output"].as_str().unwrap_or_default());
+                }
+            }
+            _ => {}
+        }
+    }
+    Some(lines)
+}
+
+#[tauri::command]
+async fn codex_github_output<R: Runtime>(
+    app: AppHandle<R>,
+    session_id: String,
+    account: Option<String>,
+) -> Result<Option<String>, String> {
+    let id = app.state::<ProviderSessions>().get(&session_id)?;
+    let Some(id) = id else { return Ok(None) };
+    tauri::async_runtime::spawn_blocking(move || {
+        Ok(codex_thread(&app, account.as_deref(), &id)?
+            .and_then(|thread| codex_github_lines(Path::new(thread["path"].as_str()?))))
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 // The saved conversation a fork of this tab copies, checked before the fork's tab exists. Codex names
@@ -3977,13 +4046,7 @@ async fn fork_source<R: Runtime>(
 ) -> Result<String, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let remote = ssh_root(&app.state::<Roots>(), &root_id)?;
-        let known = app
-            .state::<ProviderSessions>()
-            .0
-            .lock()
-            .map_err(|error| error.to_string())?
-            .get(&session_id)
-            .cloned();
+        let known = app.state::<ProviderSessions>().get(&session_id)?;
         let saved = match (agent.as_str(), remote) {
             ("claude", None) => {
                 let known = known.as_deref();
@@ -4000,7 +4063,7 @@ async fn fork_source<R: Runtime>(
                 .then_some(id)
             }
             ("codex", None) => match known {
-                Some(thread) if codex_thread_resumable(&app, account.as_deref(), &thread)? => {
+                Some(thread) if codex_thread(&app, account.as_deref(), &thread)?.is_some() => {
                     Some(thread)
                 }
                 _ => None,
@@ -5955,6 +6018,8 @@ fn ssh_session_command(
                     "Lite-managed Codex providers are available in local workspaces only".into(),
                 );
             }
+            // A remote transcript is unavailable to the Git panel. Keep commands in scrollback.
+            args.extend(["-c".into(), r#"tui.alternate_screen="never""#.into()]);
             args.extend(CODEX_NOTIFICATION_ARGS.map(str::to_owned));
             args.extend(session_arguments(launch)?);
         } else {
@@ -6265,12 +6330,7 @@ async fn spawn_session<R: Runtime>(
     }
     if !signing_in
         && matches!(agent.as_str(), "codex" | "gemini" | "kimi")
-        && let Some(saved_provider_session_id) = provider_sessions
-            .0
-            .lock()
-            .map_err(|error| error.to_string())?
-            .get(&session_id)
-            .cloned()
+        && let Some(saved_provider_session_id) = provider_sessions.get(&session_id)?
     {
         provider_session_id = Some(saved_provider_session_id);
     }
@@ -6366,7 +6426,7 @@ async fn spawn_session<R: Runtime>(
         && !signing_in
         && agent == "codex"
         && let Some(thread_id) = provider_session_id.as_deref()
-        && !codex_thread_resumable(&app, account.as_deref(), thread_id).unwrap_or(true)
+        && matches!(codex_thread(&app, account.as_deref(), thread_id), Ok(None))
     {
         update_provider_session(&app, &provider_sessions, &session_id, None)?;
         provider_session_id = None;
@@ -8717,12 +8777,7 @@ async fn read_usage<R: Runtime>(
         return Ok(None);
     }
     let provider_session_id = if agent == "codex" || agent == "kimi" {
-        provider_sessions
-            .0
-            .lock()
-            .map_err(|error| error.to_string())?
-            .get(&session_id)
-            .cloned()
+        provider_sessions.get(&session_id)?
     } else {
         None
     };
@@ -9173,6 +9228,7 @@ pub fn run() {
             choose_directory,
             follow_directory,
             github_items,
+            codex_github_output,
             use_directory,
             use_ssh_directory,
             default_directory,
