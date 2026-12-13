@@ -379,6 +379,13 @@ describe("app", () => {
     expect(await recorded("stop_session", from)).toEqual({ sessionId: shellId });
     expect(((await recorded("spawn_session", from)) as Spawn).launch).toMatchObject({ resume: true });
 
+    // A session that will not stop is reattached where it was, and says why
+    ipc.stop_session = () => {
+      throw new Error("process is stuck");
+    };
+    await click(await enabled("Archive Release prep"));
+    await waitFor(() => text().includes("Session could not be archived: Error: process is stuck"), "the archive error");
+    delete ipc.stop_session;
     let at = calls.length;
     await click(await enabled("Archive Release prep"));
     expect(await recorded("stop_session", at)).toEqual({ sessionId: shellId });
