@@ -1310,7 +1310,7 @@ fn last_directory_path<R: Runtime>(app: &AppHandle<R>) -> Result<PathBuf, String
         .join("last-directory"))
 }
 
-fn repositories_record_path(app: &AppHandle) -> Result<PathBuf, String> {
+fn repositories_record_path<R: Runtime>(app: &AppHandle<R>) -> Result<PathBuf, String> {
     Ok(app
         .path()
         .app_data_dir()
@@ -1632,7 +1632,7 @@ fn ssh_native_session_state(
     }
 }
 
-fn load_codex_server(app: &AppHandle) -> Result<CodexServer, String> {
+fn load_codex_server<R: Runtime>(app: &AppHandle<R>) -> Result<CodexServer, String> {
     let endpoint = if cfg!(unix) {
         let home = std::env::var_os("CODEX_HOME")
             .filter(|home| !home.is_empty())
@@ -3008,7 +3008,7 @@ async fn github_items(urls: Vec<String>) -> Vec<GitHubItem> {
 
 // Where Lite keeps the repositories it clones. The user may move it; otherwise it is `lite` in the home
 // folder, which every platform has.
-fn repositories_directory_path(app: &AppHandle) -> Result<PathBuf, String> {
+fn repositories_directory_path<R: Runtime>(app: &AppHandle<R>) -> Result<PathBuf, String> {
     match fs::read_to_string(repositories_record_path(app)?) {
         Ok(path) => Ok(PathBuf::from(path)),
         Err(_) => Ok(app
@@ -3201,8 +3201,8 @@ fn list_github_repositories(
 }
 
 #[tauri::command]
-async fn github_repositories(
-    app: AppHandle,
+async fn github_repositories<R: Runtime>(
+    app: AppHandle<R>,
     query: String,
     known: Vec<String>,
 ) -> Result<GitHubRepositories, String> {
@@ -3258,8 +3258,8 @@ fn prepare_repository_path(
 }
 
 #[tauri::command]
-async fn prepare_repository(
-    app: AppHandle,
+async fn prepare_repository<R: Runtime>(
+    app: AppHandle<R>,
     roots: State<'_, Roots>,
     owner: String,
     name: String,
@@ -3853,8 +3853,8 @@ fn codex_thread_ids(server: &CodexServer, prefix: &str) -> Result<HashSet<String
 // A terminal title identifies the visible thread, which can be ephemeral (/btw) or
 // an unsaved fork. Only persisted threads can replace the session's resume target.
 #[tauri::command]
-async fn record_codex_session(
-    app: AppHandle,
+async fn record_codex_session<R: Runtime>(
+    app: AppHandle<R>,
     session_id: String,
     run_id: String,
     root_id: String,
@@ -3968,8 +3968,8 @@ fn codex_thread_resumable<R: Runtime>(
 // The saved conversation a fork of this tab copies, checked before the fork's tab exists. Codex names
 // a thread before its first message but saves nothing to fork until then.
 #[tauri::command]
-async fn fork_source(
-    app: AppHandle,
+async fn fork_source<R: Runtime>(
+    app: AppHandle<R>,
     session_id: String,
     agent: String,
     account: Option<String>,
@@ -4348,7 +4348,10 @@ fn load_api_keys<R: Runtime>(app: &AppHandle<R>) -> HashMap<String, String> {
 
 // The file is created owner-only rather than made so afterwards, so no save leaves it readable for a
 // moment between the rename and the change of mode.
-fn write_api_keys(app: &AppHandle, keys: &HashMap<String, String>) -> Result<(), String> {
+fn write_api_keys<R: Runtime>(
+    app: &AppHandle<R>,
+    keys: &HashMap<String, String>,
+) -> Result<(), String> {
     let path = api_keys_path(app)?;
     if let Some(directory) = path.parent() {
         fs::create_dir_all(directory).map_err(|error| error.to_string())?;
@@ -4394,7 +4397,10 @@ fn claude_cli<R: Runtime>(app: &AppHandle<R>, account: Option<&str>) -> Option<C
 // Claude Code reports its own sign-in, per config folder, so a named account is asked the same way as
 // the default one and Lite never looks where either keeps its credentials. Signed in through a key, Claude
 // names no one, so the identity inside is only there for an account sign-in.
-fn claude_identity(app: &AppHandle, account: Option<&str>) -> Option<Option<AccountIdentity>> {
+fn claude_identity<R: Runtime>(
+    app: &AppHandle<R>,
+    account: Option<&str>,
+) -> Option<Option<AccountIdentity>> {
     let mut command = claude_cli(app, account)?;
     command.args(["auth", "status", "--json"]);
     // Signed out exits with an error, still printing the same summary.
@@ -4435,8 +4441,8 @@ fn codex_identity(
 
 // The usage panel names the account a session's limits belong to.
 #[tauri::command]
-async fn claude_account(
-    app: AppHandle,
+async fn claude_account<R: Runtime>(
+    app: AppHandle<R>,
     account: Option<String>,
 ) -> Result<Option<AccountIdentity>, String> {
     tauri::async_runtime::spawn_blocking(move || {
@@ -4462,7 +4468,7 @@ fn key_hint(key: &str) -> String {
         .collect()
 }
 
-fn kimi_auth(app: &AppHandle) -> Option<CliAuthMethod> {
+fn kimi_auth<R: Runtime>(app: &AppHandle<R>) -> Option<CliAuthMethod> {
     let home = kimi_home(app).ok()?;
     // Check only whether Kimi has stored its sign-in.
     if home.join("credentials/kimi-code.json").is_file() {
@@ -4485,7 +4491,7 @@ fn kimi_auth(app: &AppHandle) -> Option<CliAuthMethod> {
     .then_some(CliAuthMethod::Provider)
 }
 
-fn cli_auth(app: &AppHandle, name: &str) -> Option<CliAuthMethod> {
+fn cli_auth<R: Runtime>(app: &AppHandle<R>, name: &str) -> Option<CliAuthMethod> {
     match name {
         name if CODEX_PROVIDERS.iter().any(|provider| provider.id == name) => {
             let provider = codex_provider(Some(name))?;
@@ -4515,8 +4521,8 @@ struct ProviderAuth {
 }
 
 #[tauri::command]
-async fn provider_auth(
-    app: AppHandle,
+async fn provider_auth<R: Runtime>(
+    app: AppHandle<R>,
     accounts: HashMap<String, Vec<String>>,
 ) -> Result<Vec<ProviderAuth>, String> {
     tauri::async_runtime::spawn_blocking(move || {
@@ -4612,7 +4618,11 @@ async fn provider_auth(
 }
 
 #[tauri::command]
-async fn save_api_key(app: AppHandle, name: String, key: String) -> Result<(), String> {
+async fn save_api_key<R: Runtime>(
+    app: AppHandle<R>,
+    name: String,
+    key: String,
+) -> Result<(), String> {
     let key = key.trim().to_owned();
     if key.is_empty() {
         return Err("Enter an API key".into());
@@ -4626,7 +4636,7 @@ async fn save_api_key(app: AppHandle, name: String, key: String) -> Result<(), S
 }
 
 #[tauri::command]
-async fn delete_api_key(app: AppHandle, name: String) -> Result<(), String> {
+async fn delete_api_key<R: Runtime>(app: AppHandle<R>, name: String) -> Result<(), String> {
     let mut keys = load_api_keys(&app);
     if keys.remove(&name).is_some() {
         return write_api_keys(&app, &keys);
@@ -4830,7 +4840,7 @@ fn codex_config_states(path: &Path, stated: impl Fn(&str) -> bool) -> bool {
         .any(|line| stated(&line))
 }
 
-fn codex_declares_provider(app: &AppHandle, provider: &str) -> bool {
+fn codex_declares_provider<R: Runtime>(app: &AppHandle<R>, provider: &str) -> bool {
     let Ok(home) = codex_home(app) else {
         return false;
     };
@@ -5231,8 +5241,8 @@ struct Availability {
 }
 
 #[tauri::command]
-async fn agent_availability(
-    app: AppHandle,
+async fn agent_availability<R: Runtime>(
+    app: AppHandle<R>,
     agent: String,
     provider: Option<String>,
 ) -> Result<Availability, String> {
@@ -5321,7 +5331,10 @@ fn version_number(output: &str) -> Option<String> {
 
 // Resolves to no version when the install was cancelled, which is not a failure to report.
 #[tauri::command]
-async fn install_agent(app: AppHandle, agent: String) -> Result<Option<String>, String> {
+async fn install_agent<R: Runtime>(
+    app: AppHandle<R>,
+    agent: String,
+) -> Result<Option<String>, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let installer = app.state::<Installer>();
         let _turn = installer.turn()?;
@@ -5506,7 +5519,11 @@ fn installer_shell(script: &str) -> Result<Command, String> {
 }
 
 // Runs one installer where Cancel can stop it. False means it was cancelled.
-fn run_installer(app: &AppHandle, mut command: Command, name: &str) -> Result<bool, String> {
+fn run_installer<R: Runtime>(
+    app: &AppHandle<R>,
+    mut command: Command,
+    name: &str,
+) -> Result<bool, String> {
     if let Some(path) = user_path() {
         command.env("PATH", path);
     }
@@ -5572,7 +5589,7 @@ fn run_installer(app: &AppHandle, mut command: Command, name: &str) -> Result<bo
 // A new computer has no Git: macOS has only a stub until Apple's Command Line Tools are installed,
 // Windows has none, and Linux leaves it to the package manager. Each system's own installer adds it,
 // asking for the administrator's approval in its own window. False means it was cancelled.
-fn install_git(app: &AppHandle) -> Result<bool, String> {
+fn install_git<R: Runtime>(app: &AppHandle<R>) -> Result<bool, String> {
     // Apple's installer runs on its own once asked, and can be declined, so Lite does not wait for it.
     #[cfg(target_os = "macos")]
     {
@@ -5625,7 +5642,7 @@ fn install_git(app: &AppHandle) -> Result<bool, String> {
 // a new computer gets both first. The CLI is GitHub's release build, unpacked into ~/.local/bin with no
 // administrator needed. False means it was cancelled.
 #[tauri::command]
-async fn prepare_github(app: AppHandle) -> Result<bool, String> {
+async fn prepare_github<R: Runtime>(app: AppHandle<R>) -> Result<bool, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let installer = app.state::<Installer>();
         let _turn = installer.turn()?;
@@ -5760,10 +5777,10 @@ async fn open_setup_docs(agent: String, provider: Option<String>) -> Result<(), 
 
 // Only clicks resolve paths. Files return to Lite's editor; directories and URLs open externally.
 #[tauri::command]
-async fn open_url(
+async fn open_url<R: Runtime>(
     url: String,
     root_id: Option<String>,
-    app: AppHandle,
+    app: AppHandle<R>,
 ) -> Result<Option<String>, String> {
     tauri::async_runtime::spawn_blocking(move || {
         if url.starts_with("https://") || url.starts_with("http://") {
