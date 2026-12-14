@@ -1081,7 +1081,7 @@ export function NewSessionDialog({
                   size="icon-sm"
                   aria-label={`${agentLabel(agent)} account`}
                   title="Switch account"
-                  disabled={busy}
+                  disabled={busy || (!remote && !state?.available)}
                 >
                   <UserRound />
                 </Button>

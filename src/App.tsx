@@ -2656,6 +2656,11 @@ function App() {
   async function signIn({ agent, account }: SignInTarget) {
     setSettingsOpen(false);
     try {
+      // Settings can start sign-in before New Session has checked for the CLI.
+      if (agent === "claude" || agent === "codex") {
+        const { installable } = await invoke<{ installable: boolean }>("agent_availability", { agent });
+        if (installable) return openNewSession(agent);
+      }
       if (agent === "shell") {
         // A new computer gets Git and the GitHub CLI first; the toast appears only when that takes a while.
         let setup = "";

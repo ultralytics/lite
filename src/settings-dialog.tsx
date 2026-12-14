@@ -560,7 +560,7 @@ export function SettingsDialog({
                       {(["codex", "claude"] as const)
                         .filter((agent) => accounts[agent].hidden)
                         .map((agent) => (
-                          <DropdownMenuItem key={agent} onClick={() => restoreDefault(agent)}>
+                          <DropdownMenuItem key={`restore-${agent}`} onClick={() => restoreDefault(agent)}>
                             <RotateCcw /> Restore default {agentLabel(agent)} account
                           </DropdownMenuItem>
                         ))}
