@@ -476,10 +476,12 @@ describe("app", () => {
     expect(calls.findLast(([cmd]) => cmd === "github_repositories")?.[1]).toMatchObject({ query: "ultra" });
     expect(repoRow("me/notes")).toBeUndefined();
     await type(search, "");
+    from = calls.length;
     await click(button("Claude Code account"));
     await click(await waitFor(() => menuItem("Add account"), "the account menu"));
     const login = ((await recorded("spawn_session", from)) as Spawn).launch;
-    expect(login).toMatchObject({ agent: "claude", mode: "login" });
+    expect(login).toMatchObject({ agent: "claude", mode: "login", cwd: "", rootId: "" });
+    expect(calls.slice(from).some(([cmd]) => cmd === "choose_directory" || cmd === "default_directory")).toBe(false);
     expect(field("Account name")).toBeFalsy();
     const account = login.account;
     ipc.provider_auth = () => [
