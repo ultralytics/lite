@@ -696,7 +696,10 @@ describe("app", () => {
     ];
     const { emit } = await import("@tauri-apps/api/event");
     await emit("pty-exit", { sessionId: launch.sessionId, runId: launch.runId });
-    await waitFor(() => button("Codex account")?.textContent?.includes("two@example.com"), "the new Codex account");
+    await waitFor(
+      () => document.querySelector('button[aria-label^="Start Codex · two@example.com"]'),
+      "the new Codex account",
+    );
     expect(row(launch.sessionId)).toBeNull();
     await press("Escape", "Escape");
     await finishSignIn("codex", "team");
