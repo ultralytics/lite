@@ -44,17 +44,17 @@ import { Spinner } from "@/components/ui/spinner";
 import { Switch } from "@/components/ui/switch";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import {
-  AccountDialog,
   ApiKeyDialog,
   AUTH_PROVIDERS,
-  createAccountDialog,
   identityText,
   KEY_PROVIDERS,
   type KeyProvider,
+  newAccount,
   type ProviderAuth,
   providerName,
   readProviderAuth,
-  setAccounts,
+  removeAccount,
+  restoreDefault,
   useAccounts,
 } from "@/provider-auth";
 import {
@@ -263,8 +263,7 @@ export function SettingsDialog({
   const [fonts, setFonts] = useState<string[]>([]);
   // The vendor whose key is being added or replaced.
   const [keying, setKeying] = useState<KeyProvider>();
-  const [accountDialog] = useState(createAccountDialog);
-  const accounts = useAccounts();
+  const accounts = useAccounts(auth);
   const [busy, setBusy] = useState("");
   const [error, setError] = useState("");
   const [notificationsSupported, setNotificationsSupported] = useState<boolean>();
@@ -546,7 +545,7 @@ export function SettingsDialog({
               </Section>
               <Section
                 title="Sign-ins"
-                description="Each CLI keeps its own sign-in. Lite runs the sign-in and never reads it."
+                description="Removing an account keeps existing sessions and CLI sign-ins intact."
                 action={
                   <DropdownMenu>
                     <DropdownMenuTrigger
@@ -558,8 +557,15 @@ export function SettingsDialog({
                       }
                     />
                     <DropdownMenuContent align="end">
+                      {(["codex", "claude"] as const)
+                        .filter((agent) => accounts[agent].hidden)
+                        .map((agent) => (
+                          <DropdownMenuItem key={agent} onClick={() => restoreDefault(agent)}>
+                            <RotateCcw /> Restore default {agentLabel(agent)} account
+                          </DropdownMenuItem>
+                        ))}
                       {(["codex", "claude"] as const).map((agent) => (
-                        <DropdownMenuItem key={agent} onClick={() => accountDialog.openWithPayload(agent)}>
+                        <DropdownMenuItem key={agent} onClick={() => onSignIn(newAccount(agent))}>
                           <ProviderIcon agent={agent} className="size-4" />
                           {agentLabel(agent)}
                         </DropdownMenuItem>
@@ -569,61 +575,63 @@ export function SettingsDialog({
                 }
               >
                 {SIGN_INS.flatMap((option) =>
-                  [
-                    undefined,
-                    ...(option.agent === "claude" || option.agent === "codex" ? accounts[option.agent] : []),
-                  ].map((account) => {
-                    const status = auth?.find(
-                      (entry) => entry.name === option.id && entry.account === (account ?? null),
-                    );
-                    const signedIn = status?.cliAuthMethod === "provider";
-                    return (
-                      <Setting
-                        key={account ? `${option.id}-${account}` : option.id}
-                        media={<ProviderIcon agent={option.agent} provider={option.provider} className="size-5" />}
-                        title={sessionLabel({ agent: option.agent, account })}
-                        description={
-                          !auth ? (
-                            "Checking…"
-                          ) : option.agent === "gemini" ? (
-                            "Managed by Antigravity"
-                          ) : signedIn ? (
-                            <span className="flex items-center gap-1.5">
-                              <Check className="size-3.5 text-success" />
-                              {status.identity ? `Signed in · ${identityText(status.identity)}` : "Signed in"}
-                            </span>
-                          ) : status?.cliAuthMethod === "apiKey" ? (
-                            "API key in Codex configuration"
-                          ) : (
-                            "Not signed in"
-                          )
-                        }
-                      >
-                        {account && (option.agent === "codex" || option.agent === "claude") && (
-                          <ActionIconButton
-                            size="icon-sm"
-                            className="hover:text-destructive"
-                            tooltip={`Forget this account. ~/.${option.agent}-${account} stays as it is.`}
-                            aria-label={`Forget the ${account} ${agentLabel(option.agent)} account`}
-                            onClick={() =>
-                              setAccounts(
-                                option.agent,
-                                accounts[option.agent].filter((name) => name !== account),
-                              )
-                            }
+                  (option.agent === "claude" || option.agent === "codex" ? accounts[option.agent].rows : [[""]]).map(
+                    (group) => {
+                      const account = group[0] || undefined;
+                      const status = auth?.find(
+                        (entry) => entry.name === option.id && entry.account === (account ?? null),
+                      );
+                      const signedIn = status?.cliAuthMethod === "provider";
+                      const label = status?.identity?.email || (auth ? account : undefined);
+                      const detail = status?.identity && identityText({ ...status.identity, email: null });
+                      return (
+                        <Setting
+                          key={account ? `${option.id}-${account}` : option.id}
+                          media={<ProviderIcon agent={option.agent} provider={option.provider} className="size-5" />}
+                          title={sessionLabel({ agent: option.agent, account: label })}
+                          description={
+                            !auth ? (
+                              "Checking…"
+                            ) : option.agent === "gemini" ? (
+                              "Managed by Antigravity"
+                            ) : signedIn ? (
+                              <span className="flex items-center gap-1.5">
+                                <Check className="size-3.5 text-success" />
+                                {detail || "Signed in"}
+                              </span>
+                            ) : status?.cliAuthMethod === "apiKey" ? (
+                              "API key in Codex configuration"
+                            ) : (
+                              "Not signed in"
+                            )
+                          }
+                        >
+                          {auth &&
+                            (account || (signedIn && !status?.keyHint)) &&
+                            (option.agent === "codex" || option.agent === "claude") && (
+                              <ActionIconButton
+                                size="icon-sm"
+                                className="hover:text-destructive"
+                                tooltip="Remove from Lite"
+                                aria-label={`Remove the ${label || "default"} ${agentLabel(option.agent)} account`}
+                                onClick={() => removeAccount(option.agent, group)}
+                              >
+                                <Trash2 />
+                              </ActionIconButton>
+                            )}
+                          <Button
+                            variant="outline"
+                            size="sm"
+                            onClick={() => onSignIn({ agent: option.agent, account })}
                           >
-                            <Trash2 />
-                          </ActionIconButton>
-                        )}
-                        <Button variant="outline" size="sm" onClick={() => onSignIn({ agent: option.agent, account })}>
-                          {option.agent === "gemini" ? "Open" : signedIn ? "Sign in again" : "Sign in"}
-                        </Button>
-                      </Setting>
-                    );
-                  }),
+                            {option.agent === "gemini" ? "Open" : signedIn ? "Sign in again" : "Sign in"}
+                          </Button>
+                        </Setting>
+                      );
+                    },
+                  ),
                 )}
               </Section>
-              <AccountDialog handle={accountDialog} onAdded={(agent, account) => onSignIn({ agent, account })} />
               <ApiKeyDialog
                 provider={keying}
                 replacing={saved.some(({ option }) => option.id === keying?.id)}

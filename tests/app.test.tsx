@@ -478,18 +478,27 @@ describe("app", () => {
     await type(search, "");
     await click(button("Claude Code account"));
     await click(await waitFor(() => menuItem("Add account"), "the account menu"));
-    const account = await waitFor(() => field("Account name"), "the account field");
-    await type(account, "Work Laptop");
-    await waitFor(() => text().includes("Use up to 32 lowercase letters"), "the name rule");
-    await type(account, "work");
-    await click(byText("Add account", "[role=dialog] button"));
+    const login = ((await recorded("spawn_session", from)) as Spawn).launch;
+    expect(login).toMatchObject({ agent: "claude", mode: "login" });
+    expect(field("Account name")).toBeFalsy();
+    const account = login.account;
+    ipc.provider_auth = () => [
+      { name: "codex", account: null, keyHint: null, cliAuthMethod: "provider", identity, week },
+      { name: "claude", account, keyHint: null, cliAuthMethod: "provider", identity, week },
+    ];
+    const { emit } = await import("@tauri-apps/api/event");
+    await emit("pty-exit", { sessionId: login.sessionId, runId: login.runId });
+    await waitFor(() => localStorage.getItem("lite.newSession.claudeAccount.v1") === account, "the signed-in account");
+    from = calls.length;
+    await click(button("New session"));
+    await click(byText("GitHubGitHub", "[role=tab]"));
     await click(await waitFor(() => repoRow("ultralytics/lite"), "the repositories"));
     await click(await enabled("Start Claude Code"));
     expect(await recorded("prepare_repository", from)).toEqual({ owner: "ultralytics", name: "lite", local: null });
     claude = (await recorded("spawn_session", from)) as Spawn;
     expect(claude.launch).toMatchObject({
       agent: "claude",
-      account: "work",
+      account,
       cwd: "/home/lite/repos/lite",
       resume: false,
     });
@@ -659,6 +668,44 @@ describe("app", () => {
     await waitFor(() => !row(worktreeId), "the row to leave");
   });
 
+  test("personal accounts switch by email, duplicate sign-ins collapse and workspaces stay distinct", async () => {
+    const { finishSignIn } = await import("../src/provider-auth");
+    const status = (account: string | null, email: string, organization: string | null = null) => ({
+      name: "codex",
+      account,
+      keyHint: null,
+      cliAuthMethod: "provider",
+      identity: { email, organization, plan: organization ? "team" : "pro" },
+    });
+    const first = status(null, "one@example.com");
+    const second = status("second", "two@example.com");
+    ipc.provider_auth = () => [
+      first,
+      second,
+      status("team", "one@example.com", "Studio"),
+      status("again", "ONE@example.com"),
+    ];
+    await finishSignIn("codex", "second");
+    await finishSignIn("codex", "team");
+    await finishSignIn("codex", "again");
+    expect(JSON.parse(localStorage.getItem("lite.codexAccounts.v1") ?? "")).toEqual(["second", "team"]);
+    await click(button("New session"));
+    await click(await enabled("Codex account"));
+    const options = () => [...document.querySelectorAll("[role=menuitemradio]")];
+    await waitFor(() => options().some((el) => el.textContent?.includes("Studio")), "the workspaces");
+    expect(options().map((el) => el.textContent)).toEqual([
+      "one@example.comPersonal · Pro",
+      "two@example.comPersonal · Pro",
+      "one@example.comStudio · Team",
+    ]);
+    await click(options()[1]);
+    await waitFor(() => localStorage.getItem("lite.newSession.codexAccount.v1") === "second", "second account");
+    await click(button("Codex account"));
+    await click(await waitFor(() => options()[0], "the first account"));
+    expect(localStorage.getItem("lite.newSession.codexAccount.v1")).toBe("");
+    await press("Escape", "Escape");
+  });
+
   test("Settings manages keys, accounts, shortcuts, preferences and updates", async () => {
     const openSettings = async (tab: string) => {
       await waitFor(() => !dialog(), "other dialogs to close");
@@ -694,7 +741,7 @@ describe("app", () => {
       delete keys[String(name)];
     };
     await openSettings("Accounts");
-    await waitFor(() => settings().includes("Signed in · Ultralytics · Team · dev@example.com"), "the sign-ins");
+    await waitFor(() => settings().includes("Claude Code · dev@example.comUltralytics · Team"), "the sign-ins");
     let from = calls.length;
     await click(byText("Add key"));
     await click(await waitFor(() => menuItem("Anthropic"), "the Anthropic item"));
@@ -713,8 +760,14 @@ describe("app", () => {
     await click(await waitFor(() => button("Remove the Anthropic key"), "the saved key"));
     expect(await recorded("delete_api_key", from)).toEqual({ name: "claude" });
     await waitFor(() => !button("Remove the Anthropic key"), "the key to leave");
-    await click(button("Forget the work Claude Code account"));
+    const account = localStorage.getItem("lite.newSession.claudeAccount.v1");
+    await click(button(`Remove the ${account} Claude Code account`));
     expect(JSON.parse(localStorage.getItem("lite.claudeAccounts.v1") ?? "")).toEqual([]);
+    await click(button("Remove the dev@example.com Claude Code account"));
+    expect(settings()).not.toContain("dev@example.com");
+    await click(byText("Add account"));
+    await click(await waitFor(() => menuItem("Restore default Claude Code account"), "restore default"));
+    await waitFor(() => settings().includes("dev@example.com"), "restored sign-in");
     await click(button("Replace the OpenAI key"));
     expect(text()).toContain("Replace OpenAI API key");
     await click(byText("Cancel"));
