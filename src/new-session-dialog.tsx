@@ -856,7 +856,7 @@ export function NewSessionDialog({
       );
   }
 
-  // Enter anywhere in the dialog starts the agent used last; the number keys start the others.
+  // Enter starts the highlighted harness, including after switching accounts.
   function submit(event: FormEvent) {
     event.preventDefault();
     launch(defaultAgent);

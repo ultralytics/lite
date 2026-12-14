@@ -2730,7 +2730,10 @@ function App() {
       }
       const id = crypto.randomUUID();
       if (fromDraft) setDraft({ ...draft, login: id });
-      if (settingsOpen === true) setSettingsOpen(accountLogin ? id : false);
+      if (settingsOpen === true) {
+        if (accountLogin) setSettingsTab("accounts");
+        setSettingsOpen(accountLogin ? id : false);
+      }
       createSession({
         id,
         agent,

@@ -492,7 +492,9 @@ describe("app", () => {
     await waitFor(() => dialog() && !row(login.sessionId), "the dialog to replace the sign-in tab");
     from = calls.length;
     await click(await waitFor(() => repoRow("ultralytics/lite"), "the repositories"));
-    await click(await enabled("Start Claude Code"));
+    // Enter should start the harness we just signed into, even with Shell saved as the default.
+    const start = await enabled("Start Claude Code");
+    start.form?.requestSubmit();
     expect(await recorded("prepare_repository", from)).toEqual({ owner: "ultralytics", name: "lite", local: null });
     claude = (await recorded("spawn_session", from)) as Spawn;
     expect(claude.launch).toMatchObject({
