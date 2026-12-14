@@ -489,9 +489,8 @@ describe("app", () => {
     const { emit } = await import("@tauri-apps/api/event");
     await emit("pty-exit", { sessionId: login.sessionId, runId: login.runId });
     await waitFor(() => localStorage.getItem("lite.newSession.claudeAccount.v1") === account, "the signed-in account");
+    await waitFor(() => dialog() && !row(login.sessionId), "the dialog to replace the sign-in tab");
     from = calls.length;
-    await click(button("New session"));
-    await click(byText("GitHubGitHub", "[role=tab]"));
     await click(await waitFor(() => repoRow("ultralytics/lite"), "the repositories"));
     await click(await enabled("Start Claude Code"));
     expect(await recorded("prepare_repository", from)).toEqual({ owner: "ultralytics", name: "lite", local: null });
@@ -678,17 +677,29 @@ describe("app", () => {
       identity: { email, organization, plan: organization ? "team" : "pro" },
     });
     const first = status(null, "one@example.com");
-    const second = status("second", "two@example.com");
+    ipc.provider_auth = () => [first];
+    await click(button("New session"));
+    await click(await enabled("Codex account"));
+    const from = calls.length;
+    await click(await waitFor(() => menuItem("Add account"), "Add account"));
+    const { launch } = (await recorded("spawn_session", from)) as Spawn;
+    expect(launch).toMatchObject({ agent: "codex", mode: "login" });
+    const account = launch.account as string;
+    const second = status(account, "two@example.com");
     ipc.provider_auth = () => [
       first,
       second,
       status("team", "one@example.com", "Studio"),
       status("again", "ONE@example.com"),
     ];
-    await finishSignIn("codex", "second");
+    const { emit } = await import("@tauri-apps/api/event");
+    await emit("pty-exit", { sessionId: launch.sessionId, runId: launch.runId });
+    await waitFor(() => button("Codex account")?.textContent?.includes("two@example.com"), "the new Codex account");
+    expect(row(launch.sessionId)).toBeNull();
+    await press("Escape", "Escape");
     await finishSignIn("codex", "team");
     await finishSignIn("codex", "again");
-    expect(JSON.parse(localStorage.getItem("lite.codexAccounts.v1") ?? "")).toEqual(["second", "team"]);
+    expect(JSON.parse(localStorage.getItem("lite.codexAccounts.v1") ?? "")).toEqual([account, "team"]);
     await click(button("New session"));
     await click(await enabled("Codex account"));
     const options = () => [...document.querySelectorAll("[role=menuitemradio]")];
@@ -699,7 +710,7 @@ describe("app", () => {
       "one@example.comStudio · Team",
     ]);
     await click(options()[1]);
-    await waitFor(() => localStorage.getItem("lite.newSession.codexAccount.v1") === "second", "second account");
+    await waitFor(() => localStorage.getItem("lite.newSession.codexAccount.v1") === account, "second account");
     await click(button("Codex account"));
     await click(await waitFor(() => options()[0], "the first account"));
     expect(localStorage.getItem("lite.newSession.codexAccount.v1")).toBe("");
