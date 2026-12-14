@@ -117,7 +117,7 @@ import {
   syncTerminalTheme,
   writeSession,
 } from "@/output-store";
-import { providerName } from "@/provider-auth";
+import { finishSignIn, providerName } from "@/provider-auth";
 import { SettingsDialog } from "@/settings-dialog";
 import {
   eventCombo,
@@ -2398,6 +2398,9 @@ function App() {
       listen<{ sessionId: string; runId: string }>("pty-exit", ({ payload }) => {
         if (runs.current.get(payload.sessionId)?.id !== payload.runId) return;
         runs.current.delete(payload.sessionId);
+        const login = sessionsRef.current.find((session) => session.id === payload.sessionId);
+        if (login?.mode === "login" && login.account && (login.agent === "claude" || login.agent === "codex"))
+          void finishSignIn(login.agent, login.account).catch((reason) => setError(String(reason)));
         forgetShellAgent(payload.sessionId);
         const timer = workTimers.current.get(payload.sessionId);
         if (timer) window.clearTimeout(timer);
@@ -2653,6 +2656,11 @@ function App() {
   async function signIn({ agent, account }: SignInTarget) {
     setSettingsOpen(false);
     try {
+      // Settings can start sign-in before New Session has checked for the CLI.
+      if (agent === "claude" || agent === "codex") {
+        const { installable } = await invoke<{ installable: boolean }>("agent_availability", { agent });
+        if (installable) return openNewSession(agent);
+      }
       if (agent === "shell") {
         // A new computer gets Git and the GitHub CLI first; the toast appears only when that takes a while.
         let setup = "";
@@ -2683,7 +2691,7 @@ function App() {
         cwd: grant.path,
         rootId: grant.id,
         // A shell sign-in is the GitHub CLI's, which the new-session dialog lists repositories through.
-        name: `Sign in · ${agent === "shell" ? "GitHub" : sessionLabel({ agent, account })}`,
+        name: `Sign in · ${agent === "shell" ? "GitHub" : sessionLabel({ agent })}`,
         running: false,
       });
     } catch (reason) {
@@ -4151,8 +4159,8 @@ function App() {
               }
             }}
             onCreate={(session, pick) => createSession(session, undefined, pick)}
-            onGitHubSignIn={() => void signIn({ agent: "shell" })}
-            onApiKeys={openAccounts}
+            onSignIn={signIn}
+            onAccounts={openAccounts}
           />
           <SessionSwitcher
             open={sessionSwitcherOpen}

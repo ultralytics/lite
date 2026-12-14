@@ -14,6 +14,8 @@ export interface Session {
   // The named Claude Code or OpenAI account the session signs in with, which keeps its own config folder; absent
   // for the default account. Fixed at creation, since the conversation lives in that account's folder.
   account?: string;
+  // The identity shown when this session started. Only account selects the CLI folder.
+  accountLabel?: string;
   // Provider model chosen when the session was created; absent for providers that own model choice.
   model?: string;
   reasoningEffort?: string;
@@ -69,9 +71,15 @@ export function providerLabel(provider: ModelProvider): string {
   return providerLabels[provider];
 }
 
-export function sessionLabel({ agent, provider, account }: Pick<Session, "agent" | "provider" | "account">): string {
+export function sessionLabel({
+  agent,
+  provider,
+  account,
+  accountLabel,
+}: Pick<Session, "agent" | "provider" | "account" | "accountLabel">): string {
   if (agent === "codex" && provider && provider !== "openai") return `Codex · ${providerLabels[provider]}`;
-  return account ? `${agentLabels[agent]} · ${account}` : agentLabels[agent];
+  const label = accountLabel || account;
+  return label ? `${agentLabels[agent]} · ${label}` : agentLabels[agent];
 }
 
 // The last real segment of a path, on either separator; empty when the path has none.

@@ -1,6 +1,5 @@
 // Ultralytics 🚀 AGPL-3.0 License - https://ultralytics.com/license
 
-import { Dialog as BaseDialog } from "@base-ui/react/dialog";
 import { invoke } from "@tauri-apps/api/core";
 import { Check, ExternalLink, Eye, EyeOff } from "lucide-react";
 import { type ReactNode, useState, useSyncExternalStore } from "react";
@@ -15,9 +14,9 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
-import { Input } from "@/components/ui/input";
 import { InputGroup, InputGroupAddon, InputGroupButton, InputGroupInput } from "@/components/ui/input-group";
 import { Spinner } from "@/components/ui/spinner";
+import { toast } from "@/components/ui/toast";
 import type { UsageWindow } from "@/inspector";
 import { type Agent, agentLabel, type ModelProvider, providerLabel } from "@/types";
 
@@ -152,24 +151,38 @@ export function identityText({ email, organization, plan }: AccountIdentity): st
   return [organization || (personal ? "Personal" : ""), tier, email].filter(Boolean).join(" · ");
 }
 
-export type AccountAgent = "claude" | "codex";
+type AccountAgent = "claude" | "codex";
 const ACCOUNT_NAME = /^[a-z0-9][a-z0-9_-]{0,31}$/;
 const accountsKey = (agent: AccountAgent) => `lite.${agent}Accounts.v1`;
 const accountListeners = new Set<() => void>();
 function storedAccounts(agent: AccountAgent): string[] {
   try {
     const stored: unknown = JSON.parse(localStorage.getItem(accountsKey(agent)) ?? "[]");
-    return Array.isArray(stored) ? stored.filter((name) => typeof name === "string" && ACCOUNT_NAME.test(name)) : [];
+    return Array.isArray(stored)
+      ? [...new Set(stored.filter((name) => typeof name === "string" && ACCOUNT_NAME.test(name)))]
+      : [];
   } catch {
     return [];
   }
 }
 
-let accounts = { claude: storedAccounts("claude"), codex: storedAccounts("codex") };
+const accountKey = (agent: AccountAgent) => `lite.newSession.${agent}Account.v1`;
+const hiddenKey = (agent: AccountAgent) => `lite.${agent}DefaultHidden.v1`;
+function profiles(agent: AccountAgent) {
+  return {
+    names: storedAccounts(agent),
+    picked: localStorage.getItem(accountKey(agent)) ?? "",
+    hidden: !!localStorage.getItem(hiddenKey(agent)),
+  };
+}
 
-export function setAccounts(agent: AccountAgent, names: string[]) {
-  accounts = { ...accounts, [agent]: names };
-  localStorage.setItem(accountsKey(agent), JSON.stringify(names));
+let accounts = { claude: profiles("claude"), codex: profiles("codex") };
+
+function updateAccounts(agent: AccountAgent, { names, picked, hidden }: Partial<ReturnType<typeof profiles>>) {
+  if (names) localStorage.setItem(accountsKey(agent), JSON.stringify(names));
+  if (picked !== undefined) localStorage.setItem(accountKey(agent), picked);
+  if (hidden !== undefined) localStorage.setItem(hiddenKey(agent), hidden ? "1" : "");
+  accounts = { ...accounts, [agent]: profiles(agent) };
   for (const listener of accountListeners) listener();
 }
 
@@ -178,12 +191,98 @@ function subscribeAccounts(listener: () => void) {
   return () => accountListeners.delete(listener);
 }
 
-export function useAccounts() {
-  return useSyncExternalStore(subscribeAccounts, () => accounts);
+// Group local profiles by the identity the CLI reports. SSH hosts own their own sign-ins.
+function accountList(
+  id: string,
+  auth: ProviderAuth[] | undefined,
+  profile?: ReturnType<typeof profiles>,
+  remote = false,
+) {
+  const { names = [], picked = "", hidden = false } = profile ?? {};
+  const groups = new Map<
+    string,
+    { name: string; group: string[]; status?: ProviderAuth; label: string; workspace: string }
+  >();
+  for (const name of ["", ...names]) {
+    const status = remote ? undefined : auth?.find((entry) => entry.name === id && entry.account === (name || null));
+    if (!remote && !name && hidden && !status?.keyHint) continue;
+    const identity = status?.keyHint ? null : status?.identity;
+    const key = identity?.email
+      ? JSON.stringify([identity.email.trim().toLowerCase(), identity.organization, identity.plan])
+      : name;
+    const existing = groups.get(key);
+    if (existing) {
+      existing.group.push(name);
+      if (name !== picked) continue;
+    }
+    const label = identity?.email || (remote || auth ? name : "");
+    const workspace = identity ? identityText({ ...identity, email: null }) : "";
+    groups.set(key, { name, group: existing?.group ?? [name], status, label, workspace });
+  }
+  const rows = [...groups.values()];
+  return { rows, selected: rows.find((row) => row.name === picked) ?? rows[0], hidden };
 }
 
-export function readProviderAuth() {
-  return invoke<ProviderAuth[]>("provider_auth", { accounts });
+export function useAccounts(auth?: ProviderAuth[], remote = false) {
+  const stored = useSyncExternalStore(subscribeAccounts, () => accounts);
+  return (id: string) => accountList(id, auth, id === "claude" || id === "codex" ? stored[id] : undefined, remote);
+}
+
+export function pickAccount(agent: AccountAgent, picked: string) {
+  const { names } = accounts[agent];
+  updateAccounts(agent, { picked, names: picked && !names.includes(picked) ? [...names, picked] : undefined });
+}
+
+export function restoreDefault(agent: AccountAgent) {
+  updateAccounts(agent, { hidden: false, picked: "" });
+}
+
+export function removeAccount(agent: AccountAgent, group: string[]) {
+  const { names, picked, hidden } = accounts[agent];
+  updateAccounts(agent, {
+    names: names.filter((name) => !group.includes(name)),
+    hidden: hidden || group.includes(""),
+    picked: group.includes(picked) ? "" : picked,
+  });
+  const id = toast.add({
+    title: "Account removed from Lite",
+    description: "Existing sessions and CLI sign-ins are unchanged.",
+    actionProps: {
+      children: "Undo",
+      onClick: () => {
+        updateAccounts(agent, {
+          names: [...new Set([...accounts[agent].names, ...group.filter(Boolean)])],
+          hidden: group.includes("") ? false : accounts[agent].hidden,
+          picked,
+        });
+        toast.close(id);
+      },
+    },
+  });
+}
+
+export function newAccount(agent: AccountAgent, remote = false) {
+  const account = `account-${crypto.randomUUID().slice(0, 12)}`;
+  if (remote) pickAccount(agent, account);
+  return { agent, account };
+}
+
+export function readProviderAuth({ claude, codex } = accounts) {
+  return invoke<ProviderAuth[]>("provider_auth", { accounts: { claude: claude.names, codex: codex.names } });
+}
+
+export async function finishSignIn(agent: AccountAgent, account: string) {
+  const current = accounts[agent];
+  if (current.names.includes(account)) return;
+  const profile = { ...current, names: [...current.names, account] };
+  const auth = await readProviderAuth({ ...accounts, [agent]: profile });
+  const row = accountList(agent, auth, profile).rows.find((item) => item.group.includes(account));
+  if (!row?.status?.cliAuthMethod) return;
+  pickAccount(agent, row.name);
+  toast.add({
+    title: row.name === account ? "Account added" : "Account already added",
+    description: row.status.identity && identityText(row.status.identity),
+  });
 }
 
 // The vendor a provider belongs to. A Codex provider is named by types.ts, which owns every ModelProvider
@@ -335,105 +434,5 @@ export function ApiKeyDialog({
         </DialogContent>
       ) : null}
     </Dialog>
-  );
-}
-
-export const createAccountDialog = () => BaseDialog.createHandle<AccountAgent>();
-
-export function AccountDialog({
-  handle,
-  onAdded,
-}: {
-  handle: BaseDialog.Handle<AccountAgent>;
-  onAdded: (agent: AccountAgent, account: string) => void;
-}) {
-  return (
-    <BaseDialog.Root handle={handle}>
-      {({ payload: agent }) =>
-        agent && (
-          <DialogContent className="sm:max-w-md">
-            <AccountForm agent={agent} onClose={() => handle.close()} onAdded={(name) => onAdded(agent, name)} />
-          </DialogContent>
-        )
-      }
-    </BaseDialog.Root>
-  );
-}
-
-function AccountForm({
-  agent,
-  onClose,
-  onAdded,
-}: {
-  agent: AccountAgent;
-  onClose: () => void;
-  onAdded: (account: string) => void;
-}) {
-  const accounts = useAccounts()[agent];
-  const [name, setName] = useState("");
-  const account = name.trim();
-  const problem = !account
-    ? ""
-    : !ACCOUNT_NAME.test(account)
-      ? "Use up to 32 lowercase letters, digits, - and _, starting with a letter or digit."
-      : accounts.includes(account)
-        ? "That account is already added."
-        : "";
-  function add() {
-    if (!account || problem) return;
-    setAccounts(agent, [...accounts, account]);
-    onClose();
-    onAdded(account);
-  }
-  return (
-    <>
-      <DialogHeader>
-        <DialogTitle className="flex items-center gap-2">
-          <ProviderIcon agent={agent} className="size-5" />
-          Add {agentLabel(agent)} account
-        </DialogTitle>
-        <DialogDescription>
-          {agent === "claude"
-            ? "This account shares your Claude Code settings, skills, plugins, user MCP servers and history."
-            : "This account shares your Codex settings, permissions, instructions and skills. It keeps its own sign-in, conversations and generated memories."}
-        </DialogDescription>
-      </DialogHeader>
-      <form
-        className="space-y-1.5"
-        onSubmit={(event) => {
-          event.preventDefault();
-          add();
-        }}
-      >
-        <Input
-          autoFocus
-          value={name}
-          placeholder="e.g., work"
-          aria-label="Account name"
-          autoComplete="off"
-          spellCheck={false}
-          onChange={(event) => setName(event.target.value.toLowerCase())}
-        />
-        <p className={`text-xs ${problem ? "text-destructive" : "text-muted-foreground"}`}>
-          {problem || (
-            <>
-              {agentLabel(agent)} keeps its sign-in in{" "}
-              <span className="font-mono">
-                ~/.{agent}-{account || "name"}
-              </span>
-              , on this computer and on SSH hosts.
-            </>
-          )}
-        </p>
-      </form>
-      <DialogFooter>
-        <Button type="button" variant="outline" onClick={onClose}>
-          Cancel
-        </Button>
-        <Button type="button" disabled={!account || Boolean(problem)} onClick={add}>
-          Add account
-        </Button>
-      </DialogFooter>
-    </>
   );
 }
