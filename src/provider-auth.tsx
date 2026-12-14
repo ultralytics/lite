@@ -151,7 +151,7 @@ export function identityText({ email, organization, plan }: AccountIdentity): st
   return [organization || (personal ? "Personal" : ""), tier, email].filter(Boolean).join(" · ");
 }
 
-export type AccountAgent = "claude" | "codex";
+type AccountAgent = "claude" | "codex";
 const ACCOUNT_NAME = /^[a-z0-9][a-z0-9_-]{0,31}$/;
 const accountsKey = (agent: AccountAgent) => `lite.${agent}Accounts.v1`;
 const accountListeners = new Set<() => void>();
@@ -192,34 +192,45 @@ function subscribeAccounts(listener: () => void) {
 }
 
 // Group local profiles by the identity the CLI reports. SSH hosts own their own sign-ins.
-function accountList(agent: AccountAgent, auth?: ProviderAuth[], remote = false, names = accounts[agent].names) {
-  const { picked, hidden } = accounts[agent];
-  const groups = new Map<string, string[]>();
+function accountList(
+  id: string,
+  auth: ProviderAuth[] | undefined,
+  profile?: ReturnType<typeof profiles>,
+  remote = false,
+) {
+  const { names = [], picked = "", hidden = false } = profile ?? {};
+  const groups = new Map<
+    string,
+    { name: string; group: string[]; status?: ProviderAuth; label: string; workspace: string }
+  >();
   for (const name of ["", ...names]) {
-    const status = auth?.find((entry) => entry.name === agent && entry.account === (name || null));
+    const status = remote ? undefined : auth?.find((entry) => entry.name === id && entry.account === (name || null));
     if (!remote && !name && hidden && !status?.keyHint) continue;
-    const identity = !remote && !status?.keyHint && status?.identity;
-    const key =
-      identity && identity.email
-        ? JSON.stringify([identity.email.trim().toLowerCase(), identity.organization, identity.plan])
-        : name;
-    const group = groups.get(key);
-    if (group && name === picked) group.unshift(name);
-    else if (group) group.push(name);
-    else groups.set(key, [name]);
+    const identity = status?.keyHint ? null : status?.identity;
+    const key = identity?.email
+      ? JSON.stringify([identity.email.trim().toLowerCase(), identity.organization, identity.plan])
+      : name;
+    const existing = groups.get(key);
+    if (existing) {
+      existing.group.push(name);
+      if (name !== picked) continue;
+    }
+    const label = identity?.email || (remote || auth ? name : "");
+    const workspace = identity ? identityText({ ...identity, email: null }) : "";
+    groups.set(key, { name, group: existing?.group ?? [name], status, label, workspace });
   }
   const rows = [...groups.values()];
-  const selected = rows.find((group) => group.includes(picked)) ?? rows[0];
-  return { rows, selected: selected?.[0], hidden };
+  return { rows, selected: rows.find((row) => row.name === picked) ?? rows[0], hidden };
 }
 
 export function useAccounts(auth?: ProviderAuth[], remote = false) {
-  useSyncExternalStore(subscribeAccounts, () => accounts);
-  return { claude: accountList("claude", auth, remote), codex: accountList("codex", auth, remote) };
+  const stored = useSyncExternalStore(subscribeAccounts, () => accounts);
+  return (id: string) => accountList(id, auth, id === "claude" || id === "codex" ? stored[id] : undefined, remote);
 }
 
 export function pickAccount(agent: AccountAgent, picked: string) {
-  updateAccounts(agent, { picked });
+  const { names } = accounts[agent];
+  updateAccounts(agent, { picked, names: picked && !names.includes(picked) ? [...names, picked] : undefined });
 }
 
 export function restoreDefault(agent: AccountAgent) {
@@ -252,28 +263,25 @@ export function removeAccount(agent: AccountAgent, group: string[]) {
 
 export function newAccount(agent: AccountAgent, remote = false) {
   const account = `account-${crypto.randomUUID().slice(0, 12)}`;
-  if (remote) updateAccounts(agent, { names: [...accounts[agent].names, account], picked: account });
+  if (remote) pickAccount(agent, account);
   return { agent, account };
 }
 
-export function readProviderAuth(extra?: { agent: AccountAgent; account: string }) {
-  const names = { claude: accounts.claude.names, codex: accounts.codex.names };
-  if (extra) names[extra.agent] = [...names[extra.agent], extra.account];
-  return invoke<ProviderAuth[]>("provider_auth", { accounts: names });
+export function readProviderAuth({ claude, codex } = accounts) {
+  return invoke<ProviderAuth[]>("provider_auth", { accounts: { claude: claude.names, codex: codex.names } });
 }
 
 export async function finishSignIn(agent: AccountAgent, account: string) {
-  if (accounts[agent].names.includes(account)) return;
-  const auth = await readProviderAuth({ agent, account });
-  const status = auth.find((entry) => entry.name === agent && entry.account === account);
-  if (!status?.cliAuthMethod) return;
-  const { names } = accounts[agent];
-  const match =
-    accountList(agent, auth, false, [...names, account]).rows.find((group) => group.includes(account))?.[0] ?? account;
-  updateAccounts(agent, { names: match === account ? [...names, account] : names, picked: match });
+  const current = accounts[agent];
+  if (current.names.includes(account)) return;
+  const profile = { ...current, names: [...current.names, account] };
+  const auth = await readProviderAuth({ ...accounts, [agent]: profile });
+  const row = accountList(agent, auth, profile).rows.find((item) => item.group.includes(account));
+  if (!row?.status?.cliAuthMethod) return;
+  pickAccount(agent, row.name);
   toast.add({
-    title: match === account ? "Account added" : "Account already added",
-    description: status.identity && identityText(status.identity),
+    title: row.name === account ? "Account added" : "Account already added",
+    description: row.status.identity && identityText(row.status.identity),
   });
 }
 

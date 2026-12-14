@@ -47,7 +47,6 @@ import { cn } from "@/lib/utils";
 import {
   ApiKeyDialog,
   AUTH_PROVIDERS,
-  identityText,
   type KeyProvider,
   newAccount,
   type ProviderAuth,
@@ -280,12 +279,6 @@ export function NewSessionDialog({
   const [availability, setAvailability] = useState<Record<string, Availability | null>>({});
   const [auth, setAuth] = useState<ProviderAuth[]>();
   const accounts = useAccounts(auth, remote);
-  function selectedAccount({ id }: Choice) {
-    const account = id === "claude" || id === "codex" ? accounts[id].selected || undefined : undefined;
-    const identity =
-      account && !remote ? auth?.find((entry) => entry.name === id && entry.account === account)?.identity : null;
-    return { account, accountLabel: identity?.email || undefined };
-  }
   const [installing, setInstalling] = useState("");
   // Undefined while checking, null when the registry could not answer, otherwise whether an update exists.
   const [updates, setUpdates] = useState<Record<string, boolean | null>>({});
@@ -734,11 +727,13 @@ export function NewSessionDialog({
       }
       const name = title.trim();
       const panel = pickers.find((picker) => picker.id === choice.id);
+      const profile = accounts(choice.id).selected;
       const session: Session = {
         id: crypto.randomUUID(),
         agent: choice.agent,
         provider: choice.provider,
-        ...selectedAccount(choice),
+        account: profile?.name || undefined,
+        accountLabel: profile?.name && profile.label !== profile.name ? profile.label : undefined,
         model: panel && codexChoices[modelKey(panel.id)],
         reasoningEffort: panel && codexChoices[levelKey(panel.id)],
         flags: sessionFlags,
@@ -839,7 +834,7 @@ export function NewSessionDialog({
     // Locally an agent starts only once its check answered that it can; SSH checks on the host.
     if (busy || !placeReady || remoteUnsupported(remote, choice) || (!remote && !status)) return;
     if (!remote && status && !status.available) setUp(choice);
-    else if ((choice.id === "claude" || choice.id === "codex") && !accounts[choice.id].rows.length) {
+    else if ((choice.id === "claude" || choice.id === "codex") && !accounts(choice.id).selected) {
       changeOpen(false);
       onSignIn(newAccount(choice.id));
     } else void create(choice, resume);
@@ -934,18 +929,12 @@ export function NewSessionDialog({
     const unsupported = remoteUnsupported(remote, choice);
     const panel = pickers.find((picker) => picker.id === choice.id);
     const authProvider = "signIn" in choice ? choice : undefined;
-    const { account, accountLabel } = selectedAccount(choice);
-    const noAccount = (choice.id === "claude" || choice.id === "codex") && !accounts[choice.id].rows.length;
-    const authStatus =
-      authProvider && !noAccount
-        ? auth?.find((entry) => entry.name === authProvider.id && entry.account === (account ?? null))
-        : undefined;
-    const workspace =
-      !remote && authStatus?.identity
-        ? identityText({ ...authStatus.identity, email: null }) || authStatus.identity.email
-        : account;
-    const target = sessionLabel({ ...choice, account, accountLabel }) + (placeLabel ? ` in ${placeLabel}` : "");
-    const week = remote ? null : authStatus?.week;
+    const { rows, selected } = accounts(choice.id);
+    const account = selected?.name;
+    const workspace = selected?.workspace || selected?.label;
+    const target =
+      sessionLabel({ ...choice, account: account && selected.label }) + (placeLabel ? ` in ${placeLabel}` : "");
+    const week = selected?.status?.week;
     const update = updates[agent];
     const managed = agent !== "shell" && state && !state.installable;
     // A registry that could not answer knows of no update, so only one it reported is offered.
@@ -970,7 +959,7 @@ export function NewSessionDialog({
       ) : (
         "Setup required"
       )
-    ) : noAccount ? (
+    ) : !selected ? (
       "Add account"
     ) : panel && state ? (
       <span className="flex items-center gap-1.5">
@@ -979,7 +968,7 @@ export function NewSessionDialog({
         {codexChoices[levelKey(panel.id)]} thinking
       </span>
     ) : authProvider ? (
-      <ProviderAuthDescription provider={authProvider} status={authStatus} />
+      <ProviderAuthDescription provider={authProvider} status={selected.status} />
     ) : state ? (
       "Available"
     ) : (
@@ -1065,7 +1054,7 @@ export function NewSessionDialog({
             size="icon-sm"
             tooltip="Resume a conversation saved in this folder"
             aria-label={`Resume with ${target}`}
-            disabled={disabled || noAccount || (!remote && !state?.available)}
+            disabled={disabled || !selected || (!remote && !state?.available)}
             onClick={() => launch(agent, true)}
           >
             <History aria-hidden="true" />
@@ -1094,34 +1083,28 @@ export function NewSessionDialog({
                   value={account ?? ""}
                   onValueChange={(value) => pickAccount(agent, value as string)}
                 >
-                  {accounts[agent].rows.map(([name]) => {
-                    const status = auth?.find((entry) => entry.name === agent && entry.account === (name || null));
-                    const identity = !remote && !status?.keyHint ? status?.identity : null;
-                    const label = identity?.email || (!remote && !auth ? "Checking…" : name || "Default");
-                    const workspace = identity && identityText({ ...identity, email: null });
-                    return (
-                      <DropdownMenuRadioItem key={name} value={name} closeOnClick>
-                        <span className="flex min-w-0 flex-1 flex-col">
-                          <span className="truncate">{label}</span>
-                          {workspace ? (
-                            <span className="break-words text-xs text-muted-foreground">{workspace}</span>
-                          ) : remote || identity ? null : (
-                            <span className="truncate text-xs text-muted-foreground">
-                              <ProviderAuthDescription provider={AUTH_PROVIDERS[agent]} status={status} />
+                  {rows.map(({ name, status, label, workspace }) => (
+                    <DropdownMenuRadioItem key={name} value={name} closeOnClick>
+                      <span className="flex min-w-0 flex-1 flex-col">
+                        <span className="truncate">{label || (!remote && !auth ? "Checking…" : "Default")}</span>
+                        {workspace ? (
+                          <span className="break-words text-xs text-muted-foreground">{workspace}</span>
+                        ) : remote || (status?.identity && !status.keyHint) ? null : (
+                          <span className="truncate text-xs text-muted-foreground">
+                            <ProviderAuthDescription provider={AUTH_PROVIDERS[agent]} status={status} />
+                          </span>
+                        )}
+                        {status?.week ? (
+                          <span className="mt-1.5 flex items-center gap-2">
+                            <Meter label={`${label} week used`} value={status.week.usedPercent} className="flex-1" />
+                            <span className="text-xs text-muted-foreground tabular-nums">
+                              Week {Math.round(status.week.usedPercent)}%
                             </span>
-                          )}
-                          {status?.week && !remote ? (
-                            <span className="mt-1.5 flex items-center gap-2">
-                              <Meter label={`${label} week used`} value={status.week.usedPercent} className="flex-1" />
-                              <span className="text-xs text-muted-foreground tabular-nums">
-                                Week {Math.round(status.week.usedPercent)}%
-                              </span>
-                            </span>
-                          ) : null}
-                        </span>
-                      </DropdownMenuRadioItem>
-                    );
-                  })}
+                          </span>
+                        ) : null}
+                      </span>
+                    </DropdownMenuRadioItem>
+                  ))}
                 </DropdownMenuRadioGroup>
               </DropdownMenuGroup>
               <DropdownMenuSeparator />
