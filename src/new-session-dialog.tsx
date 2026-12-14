@@ -936,9 +936,9 @@ export function NewSessionDialog({
     const authProvider = "signIn" in choice ? choice : undefined;
     const { rows, selected } = accounts(choice.id);
     const account = selected?.name;
-    const workspace = selected?.workspace || selected?.label;
-    const target =
-      sessionLabel({ ...choice, account: account && selected.label }) + (placeLabel ? ` in ${placeLabel}` : "");
+    // A named account falls back to its label; the default account's label is the email the second line shows.
+    const workspace = account ? selected.workspace || selected.label : selected?.workspace;
+    const target = sessionLabel({ ...choice, account: selected?.label }) + (placeLabel ? ` in ${placeLabel}` : "");
     const week = selected?.status?.week;
     const update = updates[agent];
     const managed = agent !== "shell" && state && !state.installable;
@@ -998,10 +998,10 @@ export function NewSessionDialog({
           <span className="flex min-w-0 flex-1 flex-col gap-0.5">
             <span className="flex items-center gap-2 text-sm font-medium whitespace-nowrap">
               <span className="truncate">{agentLabel(agent)}</span>
-              {account && (remote || auth) ? (
+              {workspace && (remote || auth) ? (
                 <span
                   className="max-w-1/2 truncate rounded-full border border-foreground/20 px-1.5 text-[10px] font-medium"
-                  title={workspace ?? undefined}
+                  title={workspace}
                 >
                   {workspace}
                 </span>
