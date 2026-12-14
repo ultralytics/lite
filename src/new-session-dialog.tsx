@@ -230,6 +230,8 @@ const reveal = (row: HTMLButtonElement | null) => row?.scrollIntoView({ block: "
 
 export function NewSessionDialog({
   open: isOpen,
+  signingIn,
+  signedIn,
   choice: chosen,
   initialPath,
   remoteSsh,
@@ -242,6 +244,8 @@ export function NewSessionDialog({
   onAccounts,
 }: {
   open: boolean;
+  signingIn: boolean;
+  signedIn?: ProviderAuth[];
   // A choice made outside the dialog — a welcome tile — which the dialog opens on.
   choice?: string;
   initialPath?: string;
@@ -277,7 +281,8 @@ export function NewSessionDialog({
   const [path, setPath] = useState("");
   const [host, setHost] = useState(() => localStorage.getItem(SSH_HOST_KEY) ?? "");
   const [availability, setAvailability] = useState<Record<string, Availability | null>>({});
-  const [auth, setAuth] = useState<ProviderAuth[]>();
+  const [initialAuth, setAuth] = useState<ProviderAuth[]>();
+  const auth = signedIn ?? initialAuth;
   const accounts = useAccounts(auth, remote);
   const [installing, setInstalling] = useState("");
   // Undefined while checking, null when the registry could not answer, otherwise whether an update exists.
@@ -733,7 +738,7 @@ export function NewSessionDialog({
         agent: choice.agent,
         provider: choice.provider,
         account: profile?.name || undefined,
-        accountLabel: profile?.name && profile.label !== profile.name ? profile.label : undefined,
+        accountLabel: profile?.label !== profile?.name ? profile?.label : undefined,
         model: panel && codexChoices[modelKey(panel.id)],
         reasoningEffort: panel && codexChoices[levelKey(panel.id)],
         flags: sessionFlags,
@@ -835,7 +840,7 @@ export function NewSessionDialog({
     if (busy || !placeReady || remoteUnsupported(remote, choice) || (!remote && !status)) return;
     if (!remote && status && !status.available) setUp(choice);
     else if ((choice.id === "claude" || choice.id === "codex") && !accounts(choice.id).selected) {
-      changeOpen(false);
+      setDefaultAgent(agent);
       onSignIn(newAccount(choice.id));
     } else void create(choice, resume);
   }
@@ -851,7 +856,7 @@ export function NewSessionDialog({
       );
   }
 
-  // Enter anywhere in the dialog starts the agent used last; the number keys start the others.
+  // Enter starts the highlighted harness, including after switching accounts.
   function submit(event: FormEvent) {
     event.preventDefault();
     launch(defaultAgent);
@@ -931,9 +936,8 @@ export function NewSessionDialog({
     const authProvider = "signIn" in choice ? choice : undefined;
     const { rows, selected } = accounts(choice.id);
     const account = selected?.name;
-    const workspace = selected?.workspace || selected?.label;
-    const target =
-      sessionLabel({ ...choice, account: account && selected.label }) + (placeLabel ? ` in ${placeLabel}` : "");
+    const label = selected?.label;
+    const target = sessionLabel({ ...choice, account: label }) + (placeLabel ? ` in ${placeLabel}` : "");
     const week = selected?.status?.week;
     const update = updates[agent];
     const managed = agent !== "shell" && state && !state.installable;
@@ -967,6 +971,8 @@ export function NewSessionDialog({
         {panel.models.find(([slug]) => slug === codexChoices[modelKey(panel.id)])?.[1]} ·{" "}
         {codexChoices[levelKey(panel.id)]} thinking
       </span>
+    ) : label && selected.status?.cliAuthMethod === "provider" ? (
+      "Signed in"
     ) : authProvider ? (
       <ProviderAuthDescription provider={authProvider} status={selected.status} />
     ) : state ? (
@@ -978,7 +984,7 @@ export function NewSessionDialog({
     return (
       <div
         key={agent}
-        className={`group relative flex items-center gap-1 rounded-xl border pr-2 transition-colors ${agent === defaultAgent ? "border-foreground/20 bg-accent/60" : "bg-card"} ${disabled ? "opacity-60" : "hover:border-foreground/25 hover:bg-accent"}`}
+        className={`group relative flex flex-wrap items-center gap-x-1 rounded-xl border pr-2 transition-colors ${agent === defaultAgent ? "border-foreground/20 bg-accent/60" : "bg-card"} ${disabled ? "opacity-60" : "hover:border-foreground/25 hover:bg-accent"}`}
       >
         <button
           type="button"
@@ -993,14 +999,6 @@ export function NewSessionDialog({
           <span className="flex min-w-0 flex-1 flex-col gap-0.5">
             <span className="flex items-center gap-2 text-sm font-medium whitespace-nowrap">
               <span className="truncate">{agentLabel(agent)}</span>
-              {account && (remote || auth) ? (
-                <span
-                  className="max-w-1/2 truncate rounded-full border border-foreground/20 px-1.5 text-[10px] font-medium"
-                  title={workspace ?? undefined}
-                >
-                  {workspace}
-                </span>
-              ) : null}
               {agent === defaultAgent ? (
                 <span className="shrink-0 rounded-full border px-1.5 text-[10px] font-medium text-muted-foreground">
                   Default
@@ -1022,7 +1020,7 @@ export function NewSessionDialog({
               className="shrink-0 px-1 text-xs text-muted-foreground tabular-nums"
               title={`${Math.round(week.usedPercent)}% of this week's limit used`}
             >
-              {Math.round(week.usedPercent)}%
+              {Math.round(week.usedPercent)}% used
             </span>
             {/* The card's bottom border is the week's track: the meter fills it from the left. */}
             <Meter
@@ -1067,12 +1065,16 @@ export function NewSessionDialog({
                 <Button
                   type="button"
                   variant="outline"
-                  size="icon-sm"
+                  size="sm"
+                  className="order-last mb-2 ml-2 w-[calc(100%-0.5rem)] justify-start text-xs"
                   aria-label={`${agentLabel(agent)} account`}
-                  title="Switch account"
+                  title={label || "Switch account"}
                   disabled={busy || (!remote && !state?.available)}
                 >
                   <UserRound />
+                  <span className="truncate">{label || (selected ? "Switch account" : "Add account")}</span>
+                  <span className="ml-auto truncate text-muted-foreground">{selected?.workspace}</span>
+                  <ChevronDown />
                 </Button>
               }
             />
@@ -1081,7 +1083,10 @@ export function NewSessionDialog({
                 <DropdownMenuLabel>Account</DropdownMenuLabel>
                 <DropdownMenuRadioGroup
                   value={account ?? ""}
-                  onValueChange={(value) => pickAccount(agent, value as string)}
+                  onValueChange={(value) => {
+                    pickAccount(agent, value as string);
+                    setDefaultAgent(agent);
+                  }}
                 >
                   {rows.map(({ name, status, label, workspace }) => (
                     <DropdownMenuRadioItem key={name} value={name} closeOnClick>
@@ -1098,7 +1103,7 @@ export function NewSessionDialog({
                           <span className="mt-1.5 flex items-center gap-2">
                             <Meter label={`${label} week used`} value={status.week.usedPercent} className="flex-1" />
                             <span className="text-xs text-muted-foreground tabular-nums">
-                              Week {Math.round(status.week.usedPercent)}%
+                              Week {Math.round(status.week.usedPercent)}% used
                             </span>
                           </span>
                         ) : null}
@@ -1110,11 +1115,9 @@ export function NewSessionDialog({
               <DropdownMenuSeparator />
               <DropdownMenuItem
                 onClick={() => {
+                  setDefaultAgent(agent);
                   const target = newAccount(agent, remote);
-                  if (!remote) {
-                    changeOpen(false);
-                    onSignIn(target);
-                  }
+                  if (!remote) onSignIn(target);
                 }}
               >
                 <Plus aria-hidden="true" />
@@ -1252,7 +1255,7 @@ export function NewSessionDialog({
   };
 
   return (
-    <Dialog open={isOpen} onOpenChange={changeOpen}>
+    <Dialog open={isOpen && !signingIn} onOpenChange={changeOpen}>
       <DialogContent
         initialFocus={() => searchRef.current ?? folderRef.current ?? true}
         // A successful launch hands focus to the terminal. Only cancellation returns it to the opener.

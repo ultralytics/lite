@@ -271,18 +271,26 @@ export function readProviderAuth({ claude, codex } = accounts) {
   return invoke<ProviderAuth[]>("provider_auth", { accounts: { claude: claude.names, codex: codex.names } });
 }
 
-export async function finishSignIn(agent: AccountAgent, account: string) {
+export async function finishSignIn(agent: AccountAgent, account?: string) {
   const current = accounts[agent];
-  if (current.names.includes(account)) return;
+  if (!account || current.names.includes(account)) return;
   const profile = { ...current, names: [...current.names, account] };
   const auth = await readProviderAuth({ ...accounts, [agent]: profile });
   const row = accountList(agent, auth, profile).rows.find((item) => item.group.includes(account));
-  if (!row?.status?.cliAuthMethod) return;
+  if (!row?.status?.cliAuthMethod) {
+    toast.add({
+      title: "Sign-in did not complete",
+      description: "No account was added. Try Add account again.",
+      type: "error",
+    });
+    return;
+  }
   pickAccount(agent, row.name);
   toast.add({
     title: row.name === account ? "Account added" : "Account already added",
     description: row.status.identity && identityText(row.status.identity),
   });
+  return auth;
 }
 
 // The vendor a provider belongs to. A Codex provider is named by types.ts, which owns every ModelProvider

@@ -117,7 +117,7 @@ import {
   syncTerminalTheme,
   writeSession,
 } from "@/output-store";
-import { finishSignIn, providerName } from "@/provider-auth";
+import { finishSignIn, type ProviderAuth, providerName } from "@/provider-auth";
 import { SettingsDialog } from "@/settings-dialog";
 import {
   eventCombo,
@@ -829,6 +829,10 @@ const SESSION_STATE_LABELS = {
   idle: "Idle",
   disconnected: "Disconnected",
 } as const;
+
+function isAccountLogin(session: Session): session is Session & { agent: "claude" | "codex"; mode: "login" } {
+  return session.mode === "login" && (session.agent === "claude" || session.agent === "codex");
+}
 
 function sessionStatus(session: Session, attention: boolean, working: boolean) {
   return SESSION_STATUS[!session.running ? "disconnected" : attention ? "attention" : working ? "working" : "idle"];
@@ -1769,10 +1773,9 @@ function App() {
   const [sessionVisit, setSessionVisit] = useState(0);
   const [attention, setAttention] = useState<string[]>([]);
   const terminalMenu = useRef<TerminalMenu>(null);
-  const [newSessionOpen, setNewSessionOpen] = useState(false);
-  const [newSessionChoice, setNewSessionChoice] = useState<string>();
-  const [newSessionPath, setNewSessionPath] = useState<string>();
-  const [settingsOpen, setSettingsOpen] = useState(false);
+  // A sign-in tab temporarily hides the dialog without discarding its draft or directory grant.
+  const [draft, setDraft] = useState<{ choice?: string; path?: string; login?: string; auth?: ProviderAuth[] }>();
+  const [settingsOpen, setSettingsOpen] = useState<boolean | string>(false);
   // A tab asked for from elsewhere, such as the new-session dialog's key setup; otherwise Settings opens on its first.
   const [settingsTab, setSettingsTab] = useState<string>();
   const [fileBrowserVersion, setFileBrowserVersion] = useState(0);
@@ -1985,11 +1988,8 @@ function App() {
 
   const openNewSession = useCallback((choice?: string) => {
     const session = selectedRef.current;
-    setNewSessionPath(
-      session && !session.host ? (directoryUpdates.current.get(session.id)?.path ?? session.cwd) : undefined,
-    );
-    setNewSessionChoice(choice);
-    setNewSessionOpen(true);
+    const path = session && !session.host ? (directoryUpdates.current.get(session.id)?.path ?? session.cwd) : undefined;
+    setDraft((current) => (current ? { ...current, login: undefined } : { choice, path }));
   }, []);
 
   // A drag reports every frame, so a side changes state only when the answer changes: handing back the
@@ -2305,6 +2305,40 @@ function App() {
     });
   }, []);
 
+  const endRun = useCallback(
+    (sessionId: string) => {
+      runs.current.delete(sessionId);
+      forgetShellAgent(sessionId);
+      const timer = workTimers.current.get(sessionId);
+      if (timer) window.clearTimeout(timer);
+      workTimers.current.delete(sessionId);
+      setWorking((current) => without(current, sessionId));
+    },
+    [forgetShellAgent],
+  );
+
+  const removeLogin = useCallback(
+    (id: string, auth?: ProviderAuth[]) => {
+      clearAttention(id);
+      clearOutput(id);
+      clearInspectorCache(id);
+      setSessions((current) => current.filter((item) => item.id !== id));
+      const foreground = selectedRef.current?.id === id;
+      setDraft((current) =>
+        current?.login === id
+          ? { ...current, login: foreground ? undefined : id, auth: auth ?? current.auth }
+          : current,
+      );
+      setSettingsOpen((open) => (open === id ? foreground : open));
+      if (foreground) {
+        const previous = recentSessions.current.find((other) => other !== id) ?? "";
+        resumed.current = previous;
+        setSelectedId(previous);
+      }
+    },
+    [clearAttention],
+  );
+
   const markDirectory = useCallback((sessionId: string, path: string) => {
     const session = sessionsRef.current.find((item) => item.id === sessionId);
     if (session?.agent !== "shell") return;
@@ -2397,18 +2431,21 @@ function App() {
     void Promise.all([
       listen<{ sessionId: string; runId: string }>("pty-exit", ({ payload }) => {
         if (runs.current.get(payload.sessionId)?.id !== payload.runId) return;
-        runs.current.delete(payload.sessionId);
-        const login = sessionsRef.current.find((session) => session.id === payload.sessionId);
-        if (login?.mode === "login" && login.account && (login.agent === "claude" || login.agent === "codex"))
-          void finishSignIn(login.agent, login.account).catch((reason) => setError(String(reason)));
-        forgetShellAgent(payload.sessionId);
-        const timer = workTimers.current.get(payload.sessionId);
-        if (timer) window.clearTimeout(timer);
-        workTimers.current.delete(payload.sessionId);
-        setWorking((current) => without(current, payload.sessionId));
-        setSessions((current) =>
-          current.map((session) => (session.id === payload.sessionId ? { ...session, running: false } : session)),
-        );
+        const session = sessionsRef.current.find((item) => item.id === payload.sessionId);
+        if (!session) return;
+        endRun(session.id);
+        if (isAccountLogin(session)) {
+          void finishSignIn(session.agent, session.account)
+            .catch((reason) => {
+              toast.add({ title: "Could not verify sign-in", description: String(reason), type: "error" });
+              return undefined;
+            })
+            .then((auth) => removeLogin(session.id, auth));
+        } else {
+          setSessions((current) =>
+            current.map((item) => (item.id === session.id ? { ...item, running: false } : item)),
+          );
+        }
       }),
       listen<{ sessionId: string; runId: string; agent: Agent | null }>("shell-agent", ({ payload }) => {
         if (runs.current.get(payload.sessionId)?.id !== payload.runId) return;
@@ -2444,7 +2481,7 @@ function App() {
       for (const timer of timers.values()) window.clearTimeout(timer);
       timers.clear();
     };
-  }, [clearAttention, forgetShellAgent, markAttention, markDirectory, markWorking, markTitle]);
+  }, [clearAttention, endRun, markAttention, markDirectory, markWorking, markTitle, removeLogin]);
 
   const changeNotifications = useCallback(async (enabled: boolean) => {
     const stored = localStorage.getItem(NOTIFICATIONS_KEY);
@@ -2480,76 +2517,84 @@ function App() {
   }, []);
 
   // What a launch opens on: the tab's own conversation, a new one, or one picked from the CLI's own list.
-  const launch = useCallback(async (session: Session, resume: boolean | "pick", prompt?: string, fork?: string) => {
-    if (runs.current.has(session.id)) return true;
-    recoveryFailures.current.delete(session.id);
-    const runId = crypto.randomUUID();
-    // Let the terminal measure its pane before the child draws its first prompt.
-    const fitted = new Promise<ITerminalDimensions>((fit) => runs.current.set(session.id, { id: runId, fit }));
-    setStartingIds((current) => new Set(current).add(session.id));
-    setError("");
-    try {
-      if (session.worktree) {
-        const folder = await invoke<{ id: string; path: string } | null>("restore_worktree", {
-          rootId: session.rootId,
-          ownedOnly: false,
-        });
-        if (folder) {
-          setSessions((current) =>
-            current.map((item) => (item.id === session.id ? { ...item, cwd: folder.path } : item)),
-          );
+  const launch = useCallback(
+    async (session: Session, resume: boolean | "pick", prompt?: string, fork?: string) => {
+      if (runs.current.has(session.id)) return true;
+      recoveryFailures.current.delete(session.id);
+      const runId = crypto.randomUUID();
+      // Let the terminal measure its pane before the child draws its first prompt.
+      const fitted = new Promise<ITerminalDimensions>((fit) => runs.current.set(session.id, { id: runId, fit }));
+      setStartingIds((current) => new Set(current).add(session.id));
+      setError("");
+      try {
+        if (session.worktree) {
+          const folder = await invoke<{ id: string; path: string } | null>("restore_worktree", {
+            rootId: session.rootId,
+            ownedOnly: false,
+          });
+          if (folder) {
+            setSessions((current) =>
+              current.map((item) => (item.id === session.id ? { ...item, cwd: folder.path } : item)),
+            );
+          }
         }
+        const output = new Channel<ArrayBuffer>();
+        output.onmessage = (data) => receiveOutput.current(session.id, runId, new Uint8Array(data));
+        const { cols, rows } = await fitted;
+        const providerSessionId = await invoke<string | null>("spawn_session", {
+          output,
+          launch: {
+            sessionId: session.id,
+            runId,
+            rootId: session.rootId,
+            cwd: session.cwd,
+            host: session.host ?? null,
+            providerSessionId: session.providerSessionId,
+            agent: session.agent,
+            provider: session.provider,
+            account: session.account,
+            model: session.model,
+            reasoningEffort: session.reasoningEffort,
+            flags: session.flags,
+            mode: session.mode,
+            initialPrompt: prompt ?? null,
+            theme: themeRef.current,
+            resume: resume === true,
+            fork,
+            pick: resume === "pick",
+            cols,
+            rows,
+          },
+        });
+        if (runs.current.get(session.id)?.id !== runId) return false;
+        setSessions((current) =>
+          current.map((item) =>
+            item.id === session.id
+              ? {
+                  ...item,
+                  running: true,
+                  providerSessionId: providerSessionId ?? item.providerSessionId,
+                }
+              : item,
+          ),
+        );
+        return true;
+      } catch (reason) {
+        if (runs.current.get(session.id)?.id === runId) endRun(session.id);
+        if (isAccountLogin(session)) {
+          removeLogin(session.id);
+          toast.add({ title: "Could not start sign-in", description: String(reason), type: "error" });
+          return false;
+        }
+        setSessions((current) => current.map((item) => (item.id === session.id ? { ...item, running: false } : item)));
+        setError(String(reason));
+        return false;
+      } finally {
+        setStartingIds((current) => without(current, session.id));
       }
-      const output = new Channel<ArrayBuffer>();
-      output.onmessage = (data) => receiveOutput.current(session.id, runId, new Uint8Array(data));
-      const { cols, rows } = await fitted;
-      const providerSessionId = await invoke<string | null>("spawn_session", {
-        output,
-        launch: {
-          sessionId: session.id,
-          runId,
-          rootId: session.rootId,
-          cwd: session.cwd,
-          host: session.host ?? null,
-          providerSessionId: session.providerSessionId,
-          agent: session.agent,
-          provider: session.provider,
-          account: session.account,
-          model: session.model,
-          reasoningEffort: session.reasoningEffort,
-          flags: session.flags,
-          mode: session.mode,
-          initialPrompt: prompt ?? null,
-          theme: themeRef.current,
-          resume: resume === true,
-          fork,
-          pick: resume === "pick",
-          cols,
-          rows,
-        },
-      });
-      if (runs.current.get(session.id)?.id !== runId) return false;
-      setSessions((current) =>
-        current.map((item) =>
-          item.id === session.id
-            ? {
-                ...item,
-                running: true,
-                providerSessionId: providerSessionId ?? item.providerSessionId,
-              }
-            : item,
-        ),
-      );
-      return true;
-    } catch (reason) {
-      if (runs.current.get(session.id)?.id === runId) runs.current.delete(session.id);
-      setSessions((current) => current.map((item) => (item.id === session.id ? { ...item, running: false } : item)));
-      setError(String(reason));
-      return false;
-    } finally {
-      setStartingIds((current) => without(current, session.id));
-    }
-  }, []);
+    },
+    [endRun, removeLogin],
+  );
 
   const resumeSession = useCallback(
     async (session: Session) => {
@@ -2654,12 +2699,16 @@ function App() {
   }, [rootId]);
 
   async function signIn({ agent, account }: SignInTarget) {
-    setSettingsOpen(false);
     try {
       // Settings can start sign-in before New Session has checked for the CLI.
-      if (agent === "claude" || agent === "codex") {
+      const accountLogin = agent === "claude" || agent === "codex";
+      const fromDraft = draft && !draft.login && accountLogin;
+      if (accountLogin && !fromDraft) {
         const { installable } = await invoke<{ installable: boolean }>("agent_availability", { agent });
-        if (installable) return openNewSession(agent);
+        if (installable) {
+          setSettingsOpen(false);
+          return openNewSession(agent);
+        }
       }
       if (agent === "shell") {
         // A new computer gets Git and the GitHub CLI first; the toast appears only when that takes a while.
@@ -2679,8 +2728,14 @@ function App() {
         });
         if (!ready) return;
       }
+      const id = crypto.randomUUID();
+      if (fromDraft) setDraft({ ...draft, login: id });
+      if (settingsOpen === true) {
+        if (accountLogin) setSettingsTab("accounts");
+        setSettingsOpen(accountLogin ? id : false);
+      }
       createSession({
-        id: crypto.randomUUID(),
+        id,
         agent,
         account,
         mode: "login",
@@ -2945,6 +3000,12 @@ function App() {
       return;
     }
     if (!recovered && startingIds.has(session.id)) return;
+    if (isAccountLogin(session)) {
+      endRun(session.id);
+      removeLogin(session.id);
+      void invoke("stop_session", { sessionId: session.id }).catch((reason) => setError(String(reason)));
+      return;
+    }
     if (!session.worktree) return closeSessionNow(session);
     // One close flow across the app at a time: the dialog is singular, so from probe to answer
     // only one worktree session may be closing at all — a second would overwrite the dialog and
@@ -3037,16 +3098,10 @@ function App() {
     closeSessionNow(session, false);
   }
 
-  // What a running session holds in this window, let go of when it is closed or archived.
   function untrack(sessionId: string) {
     clearAttention(sessionId);
-    runs.current.delete(sessionId);
-    forgetShellAgent(sessionId);
     if (resumed.current === sessionId) resumed.current = "";
-    const timer = workTimers.current.get(sessionId);
-    if (timer) window.clearTimeout(timer);
-    workTimers.current.delete(sessionId);
-    setWorking((current) => without(current, sessionId));
+    endRun(sessionId);
   }
 
   // Archiving stops the session and frees its output, but keeps everything closing deletes — the
@@ -4141,20 +4196,17 @@ function App() {
             </DialogContent>
           </Dialog>
           <NewSessionDialog
-            open={newSessionOpen}
-            choice={newSessionChoice}
-            initialPath={newSessionPath}
+            open={!!draft}
+            signingIn={!!draft?.login}
+            signedIn={draft?.auth}
+            choice={draft?.choice}
+            initialPath={draft?.path}
             remoteSsh={remoteSsh}
             sessions={sessions}
             recentFolders={recentFolders}
             onRemoveRecent={(path) => setRecentFolders((folders) => folders.filter((folder) => folder !== path))}
             onOpenChange={(open) => {
-              setNewSessionOpen(open);
-              // A welcome tile's choice is for the dialog it opened; the next opening is the user's own.
-              if (!open) {
-                setNewSessionChoice(undefined);
-                setNewSessionPath(undefined);
-              }
+              if (!open) setDraft(undefined);
             }}
             onCreate={(session, pick) => createSession(session, undefined, pick)}
             onSignIn={signIn}
@@ -4211,7 +4263,7 @@ function App() {
             onSelect={(session) => openRef.current(session)}
           />
           <SettingsDialog
-            open={settingsOpen}
+            open={settingsOpen === true}
             tab={settingsTab}
             onOpenChange={(open) => {
               setSettingsOpen(open);
