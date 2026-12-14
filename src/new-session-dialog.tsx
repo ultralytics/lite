@@ -936,8 +936,9 @@ export function NewSessionDialog({
     const authProvider = "signIn" in choice ? choice : undefined;
     const { rows, selected } = accounts(choice.id);
     const account = selected?.name;
-    const label = selected?.label;
-    const target = sessionLabel({ ...choice, account: label }) + (placeLabel ? ` in ${placeLabel}` : "");
+    // A named account falls back to its label; the default account's label is the email the second line shows.
+    const workspace = account ? selected.workspace || selected.label : selected?.workspace;
+    const target = sessionLabel({ ...choice, account: selected?.label }) + (placeLabel ? ` in ${placeLabel}` : "");
     const week = selected?.status?.week;
     const update = updates[agent];
     const managed = agent !== "shell" && state && !state.installable;
@@ -971,8 +972,6 @@ export function NewSessionDialog({
         {panel.models.find(([slug]) => slug === codexChoices[modelKey(panel.id)])?.[1]} ·{" "}
         {codexChoices[levelKey(panel.id)]} thinking
       </span>
-    ) : label && selected.status?.cliAuthMethod === "provider" ? (
-      "Signed in"
     ) : authProvider ? (
       <ProviderAuthDescription provider={authProvider} status={selected.status} />
     ) : state ? (
@@ -984,7 +983,7 @@ export function NewSessionDialog({
     return (
       <div
         key={agent}
-        className={`group relative flex flex-wrap items-center gap-x-1 rounded-xl border pr-2 transition-colors ${agent === defaultAgent ? "border-foreground/20 bg-accent/60" : "bg-card"} ${disabled ? "opacity-60" : "hover:border-foreground/25 hover:bg-accent"}`}
+        className={`group relative flex items-center gap-1 rounded-xl border pr-2 transition-colors ${agent === defaultAgent ? "border-foreground/20 bg-accent/60" : "bg-card"} ${disabled ? "opacity-60" : "hover:border-foreground/25 hover:bg-accent"}`}
       >
         <button
           type="button"
@@ -999,6 +998,14 @@ export function NewSessionDialog({
           <span className="flex min-w-0 flex-1 flex-col gap-0.5">
             <span className="flex items-center gap-2 text-sm font-medium whitespace-nowrap">
               <span className="truncate">{agentLabel(agent)}</span>
+              {workspace && (remote || auth) ? (
+                <span
+                  className="max-w-1/2 truncate rounded-full border border-foreground/20 px-1.5 text-[10px] font-medium"
+                  title={workspace}
+                >
+                  {workspace}
+                </span>
+              ) : null}
               {agent === defaultAgent ? (
                 <span className="shrink-0 rounded-full border px-1.5 text-[10px] font-medium text-muted-foreground">
                   Default
@@ -1020,7 +1027,7 @@ export function NewSessionDialog({
               className="shrink-0 px-1 text-xs text-muted-foreground tabular-nums"
               title={`${Math.round(week.usedPercent)}% of this week's limit used`}
             >
-              {Math.round(week.usedPercent)}% used
+              {Math.round(week.usedPercent)}%
             </span>
             {/* The card's bottom border is the week's track: the meter fills it from the left. */}
             <Meter
@@ -1065,16 +1072,12 @@ export function NewSessionDialog({
                 <Button
                   type="button"
                   variant="outline"
-                  size="sm"
-                  className="order-last mb-2 ml-2 w-[calc(100%-0.5rem)] justify-start text-xs"
+                  size="icon-sm"
                   aria-label={`${agentLabel(agent)} account`}
-                  title={label || "Switch account"}
+                  title="Switch account"
                   disabled={busy || (!remote && !state?.available)}
                 >
                   <UserRound />
-                  <span className="truncate">{label || (selected ? "Switch account" : "Add account")}</span>
-                  <span className="ml-auto truncate text-muted-foreground">{selected?.workspace}</span>
-                  <ChevronDown />
                 </Button>
               }
             />
@@ -1103,7 +1106,7 @@ export function NewSessionDialog({
                           <span className="mt-1.5 flex items-center gap-2">
                             <Meter label={`${label} week used`} value={status.week.usedPercent} className="flex-1" />
                             <span className="text-xs text-muted-foreground tabular-nums">
-                              Week {Math.round(status.week.usedPercent)}% used
+                              Week {Math.round(status.week.usedPercent)}%
                             </span>
                           </span>
                         ) : null}
