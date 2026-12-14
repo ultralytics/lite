@@ -4076,6 +4076,89 @@ async fn fork_source<R: Runtime>(
     .map_err(|error| error.to_string())?
 }
 
+// A session moving to another OpenAI account keeps its conversation. Codex finds a thread by ID in its own
+// home, and a fork or an undo continues an earlier rollout named by the first record's history base, so
+// each file is hard-linked to the same place in the new home and both accounts append to one conversation.
+#[tauri::command]
+async fn carry_codex_thread<R: Runtime>(
+    app: AppHandle<R>,
+    session_id: String,
+    from: Option<String>,
+    to: Option<String>,
+) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let Some(thread) = app.state::<ProviderSessions>().get(&session_id)? else {
+            return Ok(());
+        };
+        let Some(mut path) = codex_thread(&app, from.as_deref(), &thread)?
+            .and_then(|thread| thread["path"].as_str().map(PathBuf::from))
+        else {
+            return Ok(());
+        };
+        let source = provider_home(&app, "codex", from.as_deref())?
+            .canonicalize()
+            .map_err(|error| error.to_string())?;
+        let target = match to.as_deref() {
+            Some(account) => prepare_account_home(&app, "codex", account)?,
+            None => provider_home(&app, "codex", None)?,
+        };
+        loop {
+            let canonical = path.canonicalize().map_err(|error| error.to_string())?;
+            let relative = canonical
+                .strip_prefix(&source)
+                .map_err(|_| "The conversation is outside its Codex home")?;
+            let link = target.join(relative);
+            let parent = link.parent().ok_or("Invalid Codex conversation path")?;
+            fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+            // The moving session wrote last, so its file replaces any earlier copy in the new home.
+            let temporary = parent.join(format!(".lite-{}", uuid::Uuid::new_v4()));
+            fs::hard_link(&canonical, &temporary)
+                .or_else(|_| fs::copy(&canonical, &temporary).map(drop))
+                .and_then(|()| fs::rename(&temporary, &link))
+                .map_err(|error| error.to_string())?;
+            let _ = fs::remove_file(&temporary);
+            let mut first = String::new();
+            BufReader::new(fs::File::open(&canonical).map_err(|error| error.to_string())?)
+                .take(MAX_FILE_BYTES)
+                .read_line(&mut first)
+                .map_err(|error| error.to_string())?;
+            let Some(base) = serde_json::from_str::<serde_json::Value>(&first)
+                .ok()
+                .and_then(|record| {
+                    record["payload"]["history_base"]["thread_id"]
+                        .as_str()
+                        .map(|id| format!("-{id}.jsonl"))
+                })
+            else {
+                return Ok(());
+            };
+            path = codex_rollout(&source, &base)
+                .ok_or("An earlier part of this Codex conversation is missing")?;
+        }
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+// Codex files rollouts under sessions/ by date, and archived ones under archived_sessions/.
+fn codex_rollout(home: &Path, suffix: &str) -> Option<PathBuf> {
+    fn find(directory: &Path, suffix: &str) -> Option<PathBuf> {
+        fs::read_dir(directory).ok()?.flatten().find_map(|entry| {
+            let path = entry.path();
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if entry.file_type().ok()?.is_dir() {
+                find(&path, suffix)
+            } else {
+                (name.starts_with("rollout-") && name.ends_with(suffix)).then_some(path)
+            }
+        })
+    }
+    ["sessions", "archived_sessions"]
+        .iter()
+        .find_map(|directory| find(&home.join(directory), suffix))
+}
+
 fn stop_codex_server(server: &CodexServer) {
     let Ok(mut server) = server.0.lock() else {
         return;
@@ -9231,6 +9314,7 @@ pub fn run() {
             record_codex_session,
             record_antigravity_session,
             fork_source,
+            carry_codex_thread,
             write_session,
             watch_shell_agent,
             agent_shells,

@@ -223,6 +223,8 @@ function accountList(
   return { rows, selected: rows.find((row) => row.name === picked) ?? rows[0], hidden };
 }
 
+export type AccountRow = ReturnType<typeof accountList>["rows"][number];
+
 export function useAccounts(auth?: ProviderAuth[], remote = false) {
   const stored = useSyncExternalStore(subscribeAccounts, () => accounts);
   return (id: string) => accountList(id, auth, id === "claude" || id === "codex" ? stored[id] : undefined, remote);
@@ -290,7 +292,7 @@ export async function finishSignIn(agent: AccountAgent, account?: string) {
     title: row.name === account ? "Account added" : "Account already added",
     description: row.status.identity && identityText(row.status.identity),
   });
-  return auth;
+  return { auth, row };
 }
 
 // The vendor a provider belongs to. A Codex provider is named by types.ts, which owns every ModelProvider

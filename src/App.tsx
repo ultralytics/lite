@@ -106,7 +106,7 @@ import { Toaster, toast } from "@/components/ui/toast";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
 import { clearInspectorCache, Inspector, rememberGitHubReferences, SearchInput, unsavedFile } from "@/inspector";
 import { including, without } from "@/lib/utils";
-import { CODEX_CHOICES, DEFAULT_CHOICES, NewSessionDialog } from "@/new-session-dialog";
+import { AccountMenu, CODEX_CHOICES, DEFAULT_CHOICES, NewSessionDialog } from "@/new-session-dialog";
 import {
   appendOutput,
   clearOutput,
@@ -117,7 +117,15 @@ import {
   syncTerminalTheme,
   writeSession,
 } from "@/output-store";
-import { finishSignIn, type ProviderAuth, providerName } from "@/provider-auth";
+import {
+  type AccountRow,
+  finishSignIn,
+  newAccount,
+  type ProviderAuth,
+  providerName,
+  readProviderAuth,
+  useAccounts,
+} from "@/provider-auth";
 import { SettingsDialog } from "@/settings-dialog";
 import {
   eventCombo,
@@ -1888,6 +1896,12 @@ function App() {
   const inspectorSignIn = useCallback((target: SignInTarget) => signInRef.current(target), []);
   const openRef = useRef<(session: Session) => void>(() => {});
   const recoverRef = useRef<(session: Session) => Promise<void>>(() => Promise.resolve());
+  // A sign-in started from a session's account menu moves that session once it completes.
+  const movingAfterSignIn = useRef(new Map<string, string>());
+  const switchAccountRef = useRef<(session: Session, row: AccountRow) => Promise<void>>(() => Promise.resolve());
+  // Who each account is signed in as, read when a session's account menu opens.
+  const [accountAuth, setAccountAuth] = useState<ProviderAuth[]>();
+  const accounts = useAccounts(accountAuth);
   // Stable handlers, so the inspector — which reads nothing of the per-chunk working and attention
   // state — is not redrawn, file tree and all, on every burst of output.
   const expandInspector = useCallback(
@@ -2435,12 +2449,18 @@ function App() {
         if (!session) return;
         endRun(session.id);
         if (isAccountLogin(session)) {
+          const moving = movingAfterSignIn.current.get(session.id);
+          movingAfterSignIn.current.delete(session.id);
           void finishSignIn(session.agent, session.account)
             .catch((reason) => {
               toast.add({ title: "Could not verify sign-in", description: String(reason), type: "error" });
               return undefined;
             })
-            .then((auth) => removeLogin(session.id, auth));
+            .then((signedIn) => {
+              removeLogin(session.id, signedIn?.auth);
+              const target = sessionsRef.current.find((item) => item.id === moving);
+              if (target && signedIn) void switchAccountRef.current(target, signedIn.row);
+            });
         } else {
           setSessions((current) =>
             current.map((item) => (item.id === session.id ? { ...item, running: false } : item)),
@@ -2679,6 +2699,24 @@ function App() {
     return recovery;
   }
   recoverRef.current = recoverSession;
+  switchAccountRef.current = switchAccount;
+
+  // Another account's sign-in takes over this session alone: its conversation resumes there, and other
+  // sessions keep the sign-ins they started with. Claude accounts already share conversations.
+  async function switchAccount(session: Session, { name, group, label }: AccountRow) {
+    if (group.includes(session.account ?? "")) return;
+    try {
+      if (session.agent === "codex")
+        await invoke("carry_codex_thread", { sessionId: session.id, from: session.account ?? null, to: name || null });
+      await restartSession({
+        ...session,
+        account: name || undefined,
+        accountLabel: label && label !== name ? label : undefined,
+      });
+    } catch (reason) {
+      setError(`Could not switch accounts: ${String(reason)}`);
+    }
+  }
 
   // Opening the app, or coming back to an idle session, brings its provider process back on its own.
   useEffect(() => {
@@ -2698,7 +2736,7 @@ function App() {
       .catch(() => {});
   }, [rootId]);
 
-  async function signIn({ agent, account }: SignInTarget) {
+  async function signIn({ agent, account }: SignInTarget, moving?: string) {
     try {
       // Settings can start sign-in before New Session has checked for the CLI.
       const accountLogin = agent === "claude" || agent === "codex";
@@ -2729,6 +2767,7 @@ function App() {
         if (!ready) return;
       }
       const id = crypto.randomUUID();
+      if (moving) movingAfterSignIn.current.set(id, moving);
       if (fromDraft) setDraft({ ...draft, login: id });
       if (settingsOpen === true) {
         if (accountLogin) setSettingsTab("accounts");
@@ -3746,6 +3785,31 @@ function App() {
                         className="absolute top-2 right-2 z-20 hidden items-center gap-0.5 rounded-lg bg-background/90 p-0.5 text-muted-foreground shadow-sm group-hover/terminal:inline-flex group-focus-within/terminal:inline-flex"
                         onMouseDown={(event) => event.preventDefault()}
                       >
+                        {!selected.host &&
+                        !selected.mode &&
+                        (selected.agent === "claude" ||
+                          (selected.agent === "codex" && (selected.provider ?? "openai") === "openai")) ? (
+                          <AccountMenu
+                            agent={selected.agent}
+                            rows={accounts(selected.agent).rows}
+                            value={
+                              accounts(selected.agent).rows.find((row) => row.group.includes(selected.account ?? ""))
+                                ?.name ?? ""
+                            }
+                            auth={accountAuth}
+                            variant="ghost"
+                            disabled={selectedStarting}
+                            onOpenChange={(open) => {
+                              if (open) void readProviderAuth().then(setAccountAuth, () => {});
+                            }}
+                            onPick={(account) => {
+                              const row = accounts(selected.agent).rows.find((item) => item.name === account);
+                              if (row) void switchAccount(selected, row);
+                            }}
+                            onAdd={() => void signIn(newAccount(selected.agent as "claude" | "codex"), selected.id)}
+                            onManage={openAccounts}
+                          />
+                        ) : null}
                         <ActionIconButton
                           size="icon-sm"
                           tooltip="Find in terminal"
