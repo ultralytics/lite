@@ -118,7 +118,6 @@ import {
   writeSession,
 } from "@/output-store";
 import {
-  type AccountRow,
   finishSignIn,
   newAccount,
   type ProviderAuth,
@@ -1896,12 +1895,13 @@ function App() {
   const inspectorSignIn = useCallback((target: SignInTarget) => signInRef.current(target), []);
   const openRef = useRef<(session: Session) => void>(() => {});
   const recoverRef = useRef<(session: Session) => Promise<void>>(() => Promise.resolve());
-  // A sign-in started from a session's account menu moves that session once it completes.
-  const movingAfterSignIn = useRef(new Map<string, string>());
-  const switchAccountRef = useRef<(session: Session, row: AccountRow) => Promise<void>>(() => Promise.resolve());
-  // Who each account is signed in as, read when a session's account menu opens.
+  const switchAccountRef = useRef<(session: Session, account: string, label?: string) => Promise<void>>(() =>
+    Promise.resolve(),
+  );
+  // Who each local account is signed in as, read when a session's account menu opens. SSH hosts own theirs.
   const [accountAuth, setAccountAuth] = useState<ProviderAuth[]>();
-  const accounts = useAccounts(accountAuth);
+  const localAccounts = useAccounts(accountAuth);
+  const remoteAccounts = useAccounts(undefined, true);
   // Stable handlers, so the inspector — which reads nothing of the per-chunk working and attention
   // state — is not redrawn, file tree and all, on every burst of output.
   const expandInspector = useCallback(
@@ -1936,6 +1936,13 @@ function App() {
   const selected = useMemo(() => sessions.find((session) => session.id === selectedId), [sessions, selectedId]);
   const active = useMemo(() => sessions.filter((session) => !session.archivedAt), [sessions]);
   const selectedStarting = selected ? startingIds.has(selected.id) : false;
+  const accountAgent =
+    selected &&
+    !selected.mode &&
+    (selected.agent === "claude" || (selected.agent === "codex" && (selected.provider ?? "openai") === "openai"))
+      ? selected.agent
+      : undefined;
+  const accountRows = accountAgent ? (selected?.host ? remoteAccounts : localAccounts)(accountAgent).rows : [];
   // A session is found by what names it: the subject it was given and the folder it works in.
   const visible = useMemo(() => {
     const needle = query.trim().toLowerCase();
@@ -2449,8 +2456,6 @@ function App() {
         if (!session) return;
         endRun(session.id);
         if (isAccountLogin(session)) {
-          const moving = movingAfterSignIn.current.get(session.id);
-          movingAfterSignIn.current.delete(session.id);
           void finishSignIn(session.agent, session.account)
             .catch((reason) => {
               toast.add({ title: "Could not verify sign-in", description: String(reason), type: "error" });
@@ -2458,8 +2463,9 @@ function App() {
             })
             .then((signedIn) => {
               removeLogin(session.id, signedIn?.auth);
-              const target = sessionsRef.current.find((item) => item.id === moving);
-              if (target && signedIn) void switchAccountRef.current(target, signedIn.row);
+              const target = sessionsRef.current.find((item) => item.id === session.switching && !item.archivedAt);
+              if (target && signedIn && !signedIn.row.group.includes(target.account ?? ""))
+                void switchAccountRef.current(target, signedIn.row.name, signedIn.row.label);
             });
         } else {
           setSessions((current) =>
@@ -2703,19 +2709,39 @@ function App() {
 
   // Another account's sign-in takes over this session alone: its conversation resumes there, and other
   // sessions keep the sign-ins they started with. Claude accounts already share conversations.
-  async function switchAccount(session: Session, { name, group, label }: AccountRow) {
-    if (group.includes(session.account ?? "")) return;
+  // The move runs while the session reads as starting, so nothing else takes it over midway.
+  async function switchAccount(session: Session, account: string, label?: string) {
+    const { id } = session;
+    if (startingIds.has(id) || closingIds.current.has(id) || (session.account ?? "") === account) return;
+    setStartingIds((current) => including(current, id));
     try {
-      if (session.agent === "codex")
-        await invoke("carry_codex_thread", { sessionId: session.id, from: session.account ?? null, to: name || null });
-      await restartSession({
-        ...session,
-        account: name || undefined,
-        accountLabel: label && label !== name ? label : undefined,
+      await invoke("carry_conversation", {
+        sessionId: id,
+        agent: session.agent,
+        rootId: session.rootId,
+        from: session.account ?? null,
+        to: account || null,
       });
     } catch (reason) {
+      setStartingIds((current) => without(current, id));
       setError(`Could not switch accounts: ${String(reason)}`);
+      return;
     }
+    const accountLabel = label && label !== account ? label : undefined;
+    flushSync(() =>
+      setSessions((current) =>
+        current.map((item) =>
+          item.id === id && !item.archivedAt ? { ...item, account: account || undefined, accountLabel } : item,
+        ),
+      ),
+    );
+    const moved = sessionsRef.current.find((item) => item.id === id);
+    if (!moved || moved.archivedAt || closingIds.current.has(id)) {
+      setStartingIds((current) => without(current, id));
+      return;
+    }
+    // Already starting: the restart takes over the start this move began.
+    await restartSession(moved, true, true);
   }
 
   // Opening the app, or coming back to an idle session, brings its provider process back on its own.
@@ -2736,7 +2762,7 @@ function App() {
       .catch(() => {});
   }, [rootId]);
 
-  async function signIn({ agent, account }: SignInTarget, moving?: string) {
+  async function signIn({ agent, account }: SignInTarget, switching?: string) {
     try {
       // Settings can start sign-in before New Session has checked for the CLI.
       const accountLogin = agent === "claude" || agent === "codex";
@@ -2767,7 +2793,6 @@ function App() {
         if (!ready) return;
       }
       const id = crypto.randomUUID();
-      if (moving) movingAfterSignIn.current.set(id, moving);
       if (fromDraft) setDraft({ ...draft, login: id });
       if (settingsOpen === true) {
         if (accountLogin) setSettingsTab("accounts");
@@ -2777,6 +2802,7 @@ function App() {
         id,
         agent,
         account,
+        switching,
         mode: "login",
         cwd: "",
         rootId: "",
@@ -3785,28 +3811,33 @@ function App() {
                         className="absolute top-2 right-2 z-20 hidden items-center gap-0.5 rounded-lg bg-background/90 p-0.5 text-muted-foreground shadow-sm group-hover/terminal:inline-flex group-focus-within/terminal:inline-flex"
                         onMouseDown={(event) => event.preventDefault()}
                       >
-                        {!selected.host &&
-                        !selected.mode &&
-                        (selected.agent === "claude" ||
-                          (selected.agent === "codex" && (selected.provider ?? "openai") === "openai")) ? (
+                        {accountAgent ? (
                           <AccountMenu
-                            agent={selected.agent}
-                            rows={accounts(selected.agent).rows}
+                            agent={accountAgent}
+                            rows={accountRows}
+                            // A session on an account removed from Lite matches no row, so none is checked.
                             value={
-                              accounts(selected.agent).rows.find((row) => row.group.includes(selected.account ?? ""))
-                                ?.name ?? ""
+                              accountRows.find((row) => row.group.includes(selected.account ?? ""))?.name ??
+                              selected.account ??
+                              ""
                             }
                             auth={accountAuth}
+                            remote={!!selected.host}
                             variant="ghost"
                             disabled={selectedStarting}
                             onOpenChange={(open) => {
-                              if (open) void readProviderAuth().then(setAccountAuth, () => {});
+                              if (open && !selected.host) void readProviderAuth().then(setAccountAuth, () => {});
                             }}
                             onPick={(account) => {
-                              const row = accounts(selected.agent).rows.find((item) => item.name === account);
-                              if (row) void switchAccount(selected, row);
+                              const row = accountRows.find((item) => item.name === account);
+                              if (row) void switchAccount(selected, row.name, row.label);
                             }}
-                            onAdd={() => void signIn(newAccount(selected.agent as "claude" | "codex"), selected.id)}
+                            onAdd={() => {
+                              // An SSH host signs in inside the session itself, as a new session there does.
+                              const target = newAccount(accountAgent, !!selected.host);
+                              if (selected.host) void switchAccount(selected, target.account);
+                              else void signIn(target, selected.id);
+                            }}
                             onManage={openAccounts}
                           />
                         ) : null}

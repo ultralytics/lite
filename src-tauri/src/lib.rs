@@ -4076,64 +4076,121 @@ async fn fork_source<R: Runtime>(
     .map_err(|error| error.to_string())?
 }
 
-// A session moving to another OpenAI account keeps its conversation. Codex finds a thread by ID in its own
-// home, and a fork or an undo continues an earlier rollout named by the first record's history base, so
-// each file is hard-linked to the same place in the new home and both accounts append to one conversation.
+// A session moving to another account keeps its conversation. Claude accounts share projects, but the
+// conversation a session last resumed is reported per account, so it is recorded before the move. Codex
+// finds a thread by ID in its own home, and a fork or an undo continues an earlier rollout named by the
+// first record's history base, so each is hard-linked to the same place in the new home and both
+// accounts append to one conversation. Only the thread's own file replaces a copy already there.
 #[tauri::command]
-async fn carry_codex_thread<R: Runtime>(
+async fn carry_conversation<R: Runtime>(
     app: AppHandle<R>,
     session_id: String,
+    agent: String,
+    root_id: String,
     from: Option<String>,
     to: Option<String>,
 ) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || {
-        let Some(thread) = app.state::<ProviderSessions>().get(&session_id)? else {
-            return Ok(());
-        };
-        let Some(mut path) = codex_thread(&app, from.as_deref(), &thread)?
-            .and_then(|thread| thread["path"].as_str().map(PathBuf::from))
-        else {
-            return Ok(());
-        };
-        let source = provider_home(&app, "codex", from.as_deref())?
-            .canonicalize()
-            .map_err(|error| error.to_string())?;
-        let target = match to.as_deref() {
-            Some(account) => prepare_account_home(&app, "codex", account)?,
-            None => provider_home(&app, "codex", None)?,
-        };
-        loop {
-            let canonical = path.canonicalize().map_err(|error| error.to_string())?;
-            let relative = canonical
-                .strip_prefix(&source)
-                .map_err(|_| "The conversation is outside its Codex home")?;
-            let link = target.join(relative);
-            let parent = link.parent().ok_or("Invalid Codex conversation path")?;
-            fs::create_dir_all(parent).map_err(|error| error.to_string())?;
-            // The moving session wrote last, so its file replaces any earlier copy in the new home.
-            let temporary = parent.join(format!(".lite-{}", uuid::Uuid::new_v4()));
-            fs::hard_link(&canonical, &temporary)
-                .or_else(|_| fs::copy(&canonical, &temporary).map(drop))
-                .and_then(|()| fs::rename(&temporary, &link))
-                .map_err(|error| error.to_string())?;
-            let _ = fs::remove_file(&temporary);
-            let mut first = String::new();
-            BufReader::new(fs::File::open(&canonical).map_err(|error| error.to_string())?)
-                .take(MAX_FILE_BYTES)
-                .read_line(&mut first)
-                .map_err(|error| error.to_string())?;
-            let Some(base) = serde_json::from_str::<serde_json::Value>(&first)
-                .ok()
-                .and_then(|record| {
-                    record["payload"]["history_base"]["thread_id"]
-                        .as_str()
-                        .map(|id| format!("-{id}.jsonl"))
-                })
-            else {
-                return Ok(());
-            };
-            path = codex_rollout(&source, &base)
-                .ok_or("An earlier part of this Codex conversation is missing")?;
+        let provider_sessions = app.state::<ProviderSessions>();
+        let known = provider_sessions.get(&session_id)?;
+        let remote = ssh_root(&app.state::<Roots>(), &root_id)?;
+        match (agent.as_str(), remote) {
+            ("claude", None) => {
+                let (id, saved) =
+                    claude_launch_id(&app, from.as_deref(), &session_id, known.as_deref(), |_| true);
+                if saved {
+                    update_provider_session(&app, &provider_sessions, &session_id, Some(id))?;
+                }
+                Ok(())
+            }
+            ("claude", Some(_)) => Ok(()),
+            ("codex", Some(root)) => {
+                let Some(thread) = known.filter(|id| is_provider_session_id(id)) else {
+                    return Ok(());
+                };
+                let source = ssh_provider_home("codex", from.as_deref())?;
+                let target = ssh_provider_home("codex", to.as_deref())?;
+                ssh_text(
+                    &root,
+                    &format!(
+                        r#"{source}; s="$home"; {target}; t="$home"; id={thread}; first=1
+while [ -n "$id" ]; do
+    f=$(find "$s/sessions" "$s/archived_sessions" -type f -name "rollout-*-$id.jsonl" -print -quit 2>/dev/null)
+    if [ -z "$f" ]; then [ "$first" = 1 ] && exit 0; echo "An earlier part of this Codex conversation is missing" >&2; exit 1; fi
+    d="$t/${{f#"$s/"}}"; mkdir -p "${{d%/*}}" || exit 1
+    if [ "$first" = 1 ] || [ ! -e "$d" ]; then
+        tmp="${{d%/*}}/.lite-$$"; {{ ln -f "$f" "$tmp" 2>/dev/null || cp "$f" "$tmp"; }} && mv -f "$tmp" "$d" || exit 1; rm -f "$tmp"
+    fi
+    id=$(head -n 1 "$f" | sed -n {base}); first=0
+done"#,
+                        thread = posix_quote(&thread),
+                        base = posix_quote(
+                            r#"s/.*"history_base":{"thread_id":"\([0-9a-fA-F-]\{36\}\)".*/\1/p"#
+                        ),
+                    ),
+                )
+                .map(drop)
+            }
+            ("codex", None) => {
+                let Some(thread) = known else {
+                    return Ok(());
+                };
+                let Some(mut path) = codex_thread(&app, from.as_deref(), &thread)?
+                    .and_then(|thread| thread["path"].as_str().map(PathBuf::from))
+                else {
+                    return Ok(());
+                };
+                let source = provider_home(&app, "codex", from.as_deref())?
+                    .canonicalize()
+                    .map_err(|error| error.to_string())?;
+                let target = match to.as_deref() {
+                    Some(account) => prepare_account_home(&app, "codex", account)?,
+                    None => provider_home(&app, "codex", None)?,
+                };
+                let mut first = true;
+                loop {
+                    let canonical = path.canonicalize().map_err(|error| error.to_string())?;
+                    let relative = canonical
+                        .strip_prefix(&source)
+                        .ok()
+                        .filter(|relative| {
+                            relative.starts_with("sessions")
+                                || relative.starts_with("archived_sessions")
+                        })
+                        .filter(|_| fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_file()))
+                        .ok_or("The conversation is not a rollout in its Codex home")?;
+                    let link = target.join(relative);
+                    let parent = link.parent().ok_or("Invalid Codex conversation path")?;
+                    fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+                    if first || fs::symlink_metadata(&link).is_err() {
+                        let temporary = parent.join(format!(".lite-{}", uuid::Uuid::new_v4()));
+                        fs::hard_link(&canonical, &temporary)
+                            .or_else(|_| fs::copy(&canonical, &temporary).map(drop))
+                            .and_then(|()| fs::rename(&temporary, &link))
+                            .map_err(|error| error.to_string())?;
+                        let _ = fs::remove_file(&temporary);
+                    }
+                    let mut line = String::new();
+                    BufReader::new(fs::File::open(&canonical).map_err(|error| error.to_string())?)
+                        .take(MAX_FILE_BYTES)
+                        .read_line(&mut line)
+                        .map_err(|error| error.to_string())?;
+                    let Some(base) = serde_json::from_str::<serde_json::Value>(&line)
+                        .ok()
+                        .and_then(|record| {
+                            record["payload"]["history_base"]["thread_id"]
+                                .as_str()
+                                .map(|id| format!("-{id}.jsonl"))
+                        })
+                    else {
+                        return Ok(());
+                    };
+                    path = codex_rollout(&source, &base)
+                        .ok_or("An earlier part of this Codex conversation is missing")?;
+                    first = false;
+                }
+            }
+            _ => Err("This session's CLI has no accounts to switch".into()),
         }
     })
     .await
@@ -4147,10 +4204,12 @@ fn codex_rollout(home: &Path, suffix: &str) -> Option<PathBuf> {
             let path = entry.path();
             let name = entry.file_name();
             let name = name.to_string_lossy();
-            if entry.file_type().ok()?.is_dir() {
+            let kind = entry.file_type().ok()?;
+            if kind.is_dir() {
                 find(&path, suffix)
             } else {
-                (name.starts_with("rollout-") && name.ends_with(suffix)).then_some(path)
+                (kind.is_file() && name.starts_with("rollout-") && name.ends_with(suffix))
+                    .then_some(path)
             }
         })
     }
@@ -9314,7 +9373,7 @@ pub fn run() {
             record_codex_session,
             record_antigravity_session,
             fork_source,
-            carry_codex_thread,
+            carry_conversation,
             write_session,
             watch_shell_agent,
             agent_shells,
