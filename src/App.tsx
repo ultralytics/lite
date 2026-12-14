@@ -2003,9 +2003,9 @@ function App() {
     setShut((current) => (current[side] === next ? current : { ...current, [side]: next }));
   }, []);
 
-  // The inspector panel goes away with the last session and comes back at its default width, so what
+  // The inspector panel goes away without a workspace and comes back at its default width, so what
   // the sides remember about it is reset with it rather than corrected by the first measurement.
-  const hasSelection = Boolean(selected);
+  const hasWorkspace = Boolean(selected?.rootId);
   // The workspace starts hidden behind the splash. A committed App is ready to replace it, while
   // restored sessions and the update check remain deliberately non-blocking.
   useEffect(() => {
@@ -2013,8 +2013,8 @@ function App() {
   }, []);
 
   useEffect(() => {
-    if (!hasSelection) setShut((current) => (current.inspector ? { ...current, inspector: false } : current));
-  }, [hasSelection]);
+    if (!hasWorkspace) setShut((current) => (current.inspector ? { ...current, inspector: false } : current));
+  }, [hasWorkspace]);
 
   // A side dragged under the width where it can only be a rail is a side being closed, so it closes
   // the rest of the way once the pointer lets go of it rather than sitting at whatever width the hand
@@ -2679,17 +2679,13 @@ function App() {
         });
         if (!ready) return;
       }
-      const grant =
-        (await invoke<{ id: string; path: string } | null>("default_directory", { path: null })) ??
-        (await invoke<{ id: string; path: string } | null>("choose_directory"));
-      if (!grant) return;
       createSession({
         id: crypto.randomUUID(),
         agent,
         account,
         mode: "login",
-        cwd: grant.path,
-        rootId: grant.id,
+        cwd: "",
+        rootId: "",
         // A shell sign-in is the GitHub CLI's, which the new-session dialog lists repositories through.
         name: `Sign in · ${agent === "shell" ? "GitHub" : sessionLabel({ agent })}`,
         running: false,
@@ -2925,7 +2921,7 @@ function App() {
       error ||= String(reason);
     }
     try {
-      await invoke("revoke_directory", { rootId: session.rootId });
+      if (session.rootId) await invoke("revoke_directory", { rootId: session.rootId });
     } catch (reason) {
       error ||= String(reason);
     }
@@ -3324,23 +3320,25 @@ function App() {
                     </TooltipTrigger>
                     <TooltipContent>Switch session · {shortcutText("switchSession")}</TooltipContent>
                   </Tooltip>
-                  <Tooltip>
-                    <TooltipTrigger
-                      render={
-                        <button
-                          type="button"
-                          className="min-w-0 max-w-full overflow-hidden rounded-sm text-left font-mono text-[11px] text-muted-foreground enabled:hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
-                          aria-label={selected.host ? undefined : `Open ${selected.cwd} in file browser`}
-                          disabled={Boolean(selected.host)}
-                          title={selected.host ? hostPath(selected, selected.cwd) : undefined}
-                          onClick={() => void invoke("open_directory", { rootId: selected.rootId })}
-                        />
-                      }
-                    >
-                      <span className="block w-fit max-w-full truncate">{hostPath(selected, selected.cwd)}</span>
-                    </TooltipTrigger>
-                    {selected.host ? null : <TooltipContent>Open {selected.cwd} in file browser</TooltipContent>}
-                  </Tooltip>
+                  {selected.rootId && (
+                    <Tooltip>
+                      <TooltipTrigger
+                        render={
+                          <button
+                            type="button"
+                            className="min-w-0 max-w-full overflow-hidden rounded-sm text-left font-mono text-[11px] text-muted-foreground enabled:hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
+                            aria-label={selected.host ? undefined : `Open ${selected.cwd} in file browser`}
+                            disabled={Boolean(selected.host)}
+                            title={selected.host ? hostPath(selected, selected.cwd) : undefined}
+                            onClick={() => void invoke("open_directory", { rootId: selected.rootId })}
+                          />
+                        }
+                      >
+                        <span className="block w-fit max-w-full truncate">{hostPath(selected, selected.cwd)}</span>
+                      </TooltipTrigger>
+                      {selected.host ? null : <TooltipContent>Open {selected.cwd} in file browser</TooltipContent>}
+                    </Tooltip>
+                  )}
                 </>
               ) : (
                 <span className="text-sm font-semibold">Lite</span>
@@ -3780,7 +3778,7 @@ function App() {
                 ) : null}
               </section>
             </ResizablePanel>
-            {selected ? (
+            {selected?.rootId ? (
               <>
                 <ResizableHandle withHandle aria-label="Resize inspector" />
                 <ResizablePanel
