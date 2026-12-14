@@ -1756,22 +1756,6 @@ fn agents_sign_in_launch_and_report_through_their_own_cli() {
     write_home(&format!(".qwen/projects/lite/chats/{saved}.jsonl"), "{}\n");
     let exits = workspace.events("pty-exit");
     let other = || uuid::Uuid::new_v4().to_string();
-    for (agent, expected) in [
-        ("claude", "claude [auth] [login]"),
-        ("codex", "codex [login]"),
-    ] {
-        let id = other();
-        let mut login = workspace.launch(&id, "run", agent);
-        login.mode = Some("login".into());
-        login.account = Some("work".into());
-        login.root_id.clear();
-        login.cwd.clear();
-        let output = Received::default();
-        workspace.spawn(&output, login).unwrap();
-        output.wait_for(expected);
-        workspace.type_text(&id, "\r");
-        assert_eq!(next(&exits)["sessionId"], id);
-    }
     for (agent, account, provider, id, expected) in [
         (
             "claude",

@@ -6214,41 +6214,23 @@ async fn spawn_session<R: Runtime>(
     // A provider login runs locally without a project or a folder grant.
     let signing_in = mode.as_deref() == Some("login");
     let (ssh, cwd) = if signing_in {
-        (
-            None,
-            app.path().home_dir().map_err(|error| error.to_string())?,
-        )
+        let home = app.path().home_dir().map_err(|error| error.to_string())?;
+        (None, home)
     } else {
-        let root = roots
+        let known = roots
             .0
             .lock()
             .map_err(|error| error.to_string())?
-            .get(&root_id)
-            .cloned();
-        let root_exists = root.is_some();
-        let mut ssh = match (root, host.as_deref()) {
-            (Some(WorkspaceRoot::Ssh(root)), Some(host)) if root.host == host => Some(root),
-            (Some(WorkspaceRoot::Local(_)), None) | (None, _) => None,
-            _ => return Err("The remote workspace permission is no longer available".into()),
-        };
-        if !root_exists {
+            .contains_key(&root_id);
+        if !known {
             uuid::Uuid::parse_str(&root_id).map_err(|_| "Invalid folder permission")?;
-            if let Some(host) = host {
+            if let Some(host) = &host {
                 if !cwd.starts_with('/') {
                     return Err("The remote workspace permission is no longer available".into());
                 }
-                let grant = grant_ssh_directory(
-                    &app,
-                    &roots,
-                    host,
-                    format!("realpath -- {}", posix_quote(&cwd)),
-                    Some(root_id.clone()),
-                )
-                .await?;
-                ssh = Some(SshRoot {
-                    host: grant.host.expect("SSH grants have a host"),
-                    path: grant.path,
-                });
+                let script = format!("realpath -- {}", posix_quote(&cwd));
+                grant_ssh_directory(&app, &roots, host.clone(), script, Some(root_id.clone()))
+                    .await?;
             } else {
                 let path = fs::canonicalize(&cwd).map_err(|_| MISSING_DIRECTORY)?;
                 update_roots(&app, &roots, |roots| {
@@ -6256,10 +6238,13 @@ async fn spawn_session<R: Runtime>(
                 })?;
             }
         }
-        let cwd = if let Some(root) = ssh.as_ref() {
-            PathBuf::from(&root.path)
-        } else {
-            root_path(&roots, &root_id)?
+        let ssh = ssh_root(&roots, &root_id)?;
+        if ssh.as_ref().map(|root| &root.host) != host.as_ref() {
+            return Err("The remote workspace permission is no longer available".into());
+        }
+        let cwd = match &ssh {
+            Some(root) => PathBuf::from(&root.path),
+            None => root_path(&roots, &root_id)?,
         };
         (ssh, cwd)
     };
