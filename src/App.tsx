@@ -1896,6 +1896,7 @@ function App() {
   const inspectorSignIn = useCallback((target: SignInTarget) => signInRef.current(target), []);
   const openRef = useRef<(session: Session) => void>(() => {});
   const recoverRef = useRef<(session: Session) => Promise<void>>(() => Promise.resolve());
+  const switchAccountRef = useRef<(session: Session, row: AccountRow) => Promise<void>>(() => Promise.resolve());
   // Who each account is signed in as, read when a session's account menu opens.
   const [accountAuth, setAccountAuth] = useState<ProviderAuth[]>();
   const accounts = useAccounts(accountAuth);
@@ -2451,7 +2452,12 @@ function App() {
               toast.add({ title: "Could not verify sign-in", description: String(reason), type: "error" });
               return undefined;
             })
-            .then((auth) => removeLogin(session.id, auth));
+            .then((signedIn) => {
+              removeLogin(session.id, signedIn?.auth);
+              const target = sessionsRef.current.find((item) => item.id === session.switching);
+              if (target && signedIn && !signedIn.row.group.includes(target.account ?? ""))
+                void switchAccountRef.current(target, signedIn.row);
+            });
         } else {
           setSessions((current) =>
             current.map((item) => (item.id === session.id ? { ...item, running: false } : item)),
@@ -2690,6 +2696,7 @@ function App() {
     return recovery;
   }
   recoverRef.current = recoverSession;
+  switchAccountRef.current = switchAccount;
 
   // Another account takes over this session alone, and the others keep theirs. The conversation moves once
   // the old process stops writing it; if it cannot, the session resumes on its own account.
@@ -2735,7 +2742,7 @@ function App() {
       .catch(() => {});
   }, [rootId]);
 
-  async function signIn({ agent, account }: SignInTarget) {
+  async function signIn({ agent, account, switching }: SignInTarget) {
     try {
       // Settings can start sign-in before New Session has checked for the CLI.
       const accountLogin = agent === "claude" || agent === "codex";
@@ -2775,6 +2782,7 @@ function App() {
         id,
         agent,
         account,
+        switching,
         mode: "login",
         cwd: "",
         rootId: "",
@@ -3810,7 +3818,12 @@ function App() {
                               const row = accounts(selected.agent).rows.find((item) => item.name === account);
                               if (row) void switchAccount(selected, row);
                             }}
-                            onAdd={() => void signIn(newAccount(selected.agent as "claude" | "codex"))}
+                            onAdd={() =>
+                              void signIn({
+                                ...newAccount(selected.agent as "claude" | "codex"),
+                                switching: selected.id,
+                              })
+                            }
                             onManage={openAccounts}
                           />
                         ) : null}

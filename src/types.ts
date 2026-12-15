@@ -16,6 +16,8 @@ export interface Session {
   account?: string;
   // The identity shown when this session started. Only account selects the CLI folder.
   accountLabel?: string;
+  // On a sign-in started from a session's account menu: the session that moves to the account once it completes.
+  switching?: string;
   // Provider model chosen when the session was created; absent for providers that own model choice.
   model?: string;
   reasoningEffort?: string;
@@ -44,7 +46,7 @@ export interface Session {
 }
 
 // Whose sign-in to run: a harness, and for Claude Code or OpenAI the named account, if any.
-export type SignInTarget = Pick<Session, "agent" | "account">;
+export type SignInTarget = Pick<Session, "agent" | "account" | "switching">;
 
 const agentLabels: Record<Agent, string> = {
   claude: "Claude Code",
