@@ -230,12 +230,6 @@ export function useAccounts(auth?: ProviderAuth[], remote = false) {
   return (id: string) => accountList(id, auth, id === "claude" || id === "codex" ? stored[id] : undefined, remote);
 }
 
-// Adds an account to the list without making it the one new sessions start on.
-export function addAccount(agent: AccountAgent, name: string) {
-  const { names } = accounts[agent];
-  if (name && !names.includes(name)) updateAccounts(agent, { names: [...names, name] });
-}
-
 export function pickAccount(agent: AccountAgent, picked: string) {
   const { names } = accounts[agent];
   updateAccounts(agent, { picked, names: picked && !names.includes(picked) ? [...names, picked] : undefined });
@@ -279,7 +273,7 @@ export function readProviderAuth({ claude, codex } = accounts) {
   return invoke<ProviderAuth[]>("provider_auth", { accounts: { claude: claude.names, codex: codex.names } });
 }
 
-export async function finishSignIn(agent: AccountAgent, account?: string, select = true) {
+export async function finishSignIn(agent: AccountAgent, account?: string) {
   const current = accounts[agent];
   if (!account || current.names.includes(account)) return;
   const profile = { ...current, names: [...current.names, account] };
@@ -293,13 +287,12 @@ export async function finishSignIn(agent: AccountAgent, account?: string, select
     });
     return;
   }
-  if (select) pickAccount(agent, row.name);
-  else addAccount(agent, row.name);
+  pickAccount(agent, row.name);
   toast.add({
     title: row.name === account ? "Account added" : "Account already added",
     description: row.status.identity && identityText(row.status.identity),
   });
-  return { auth, row };
+  return auth;
 }
 
 // The vendor a provider belongs to. A Codex provider is named by types.ts, which owns every ModelProvider

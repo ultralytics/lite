@@ -12,12 +12,10 @@ export interface Session {
   agent: Agent;
   provider?: ModelProvider;
   // The named Claude Code or OpenAI account the session signs in with, which keeps its own config folder; absent
-  // for the default account. Switching accounts carries the conversation to the new account's folder.
+  // for the default account. Fixed at creation, since the conversation lives in that account's folder.
   account?: string;
   // The identity shown when this session started. Only account selects the CLI folder.
   accountLabel?: string;
-  // On a sign-in started from a session's account menu: the session that moves to the account once it completes.
-  switching?: string;
   // Provider model chosen when the session was created; absent for providers that own model choice.
   model?: string;
   reasoningEffort?: string;

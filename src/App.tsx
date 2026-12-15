@@ -118,12 +118,13 @@ import {
   writeSession,
 } from "@/output-store";
 import {
-  addAccount,
+  type AccountRow,
   finishSignIn,
   newAccount,
   type ProviderAuth,
   providerName,
   readProviderAuth,
+  useAccounts,
 } from "@/provider-auth";
 import { SettingsDialog } from "@/settings-dialog";
 import {
@@ -1862,9 +1863,7 @@ function App() {
   const [updateProgress, setUpdateProgress] = useState<number | null>(null);
   const [updateError, setUpdateError] = useState("");
   const updateDialog = useRef<HTMLDivElement>(null);
-  const runs = useRef(
-    new Map<string, { id: string; fit: (size: ITerminalDimensions) => void; discovery?: Promise<void> }>(),
-  );
+  const runs = useRef(new Map<string, { id: string; fit: (size: ITerminalDimensions) => void }>());
   // What a launch's output channel calls; the listener effect fills it in.
   const receiveOutput = useRef<(sessionId: string, runId: string, data: Uint8Array) => void>(() => {});
   const recoveries = useRef(new Map<string, Promise<void>>());
@@ -1897,9 +1896,9 @@ function App() {
   const inspectorSignIn = useCallback((target: SignInTarget) => signInRef.current(target), []);
   const openRef = useRef<(session: Session) => void>(() => {});
   const recoverRef = useRef<(session: Session) => Promise<void>>(() => Promise.resolve());
-  const switchAccountRef = useRef<(session: Session, account: string, label?: string) => Promise<void>>(() =>
-    Promise.resolve(),
-  );
+  // Who each account is signed in as, read when a session's account menu opens.
+  const [accountAuth, setAccountAuth] = useState<ProviderAuth[]>();
+  const accounts = useAccounts(accountAuth);
   // Stable handlers, so the inspector — which reads nothing of the per-chunk working and attention
   // state — is not redrawn, file tree and all, on every burst of output.
   const expandInspector = useCallback(
@@ -1934,12 +1933,6 @@ function App() {
   const selected = useMemo(() => sessions.find((session) => session.id === selectedId), [sessions, selectedId]);
   const active = useMemo(() => sessions.filter((session) => !session.archivedAt), [sessions]);
   const selectedStarting = selected ? startingIds.has(selected.id) : false;
-  const accountAgent =
-    selected &&
-    !selected.mode &&
-    (selected.agent === "claude" || (selected.agent === "codex" && (selected.provider ?? "openai") === "openai"))
-      ? selected.agent
-      : undefined;
   // A session is found by what names it: the subject it was given and the folder it works in.
   const visible = useMemo(() => {
     const needle = query.trim().toLowerCase();
@@ -2395,8 +2388,7 @@ function App() {
     // Output reaches Lite through a channel each launch opens, as raw bytes: an event would carry every
     // byte as a JSON number and hand back an array to copy again, on the busiest path there is.
     receiveOutput.current = (sessionId, runId, data) => {
-      const run = runs.current.get(sessionId);
-      if (run?.id !== runId) return;
+      if (runs.current.get(sessionId)?.id !== runId) return;
       const { title, path, activity, activityChanged, backgroundActivity, notification, rebuildFinished } =
         appendOutput(sessionId, data);
       if (rebuildFinished)
@@ -2413,18 +2405,13 @@ function App() {
           const tier = name[name.length - 1]?.match(/^(Standard|Fast(?: on| off)?|Priority|Ultrafast|Flex)$/i)?.[0];
           recordCodexTier(sessionId, tier);
           if (/^[\da-f-]{20,36}(?:\.\.\.)?$/i.test(identity)) {
-            // Resolve titles in order so a slow lookup cannot overwrite a later /resume.
-            run.discovery = (run.discovery ?? Promise.resolve())
-              .then(() =>
-                invoke<void>("record_codex_session", {
-                  sessionId,
-                  runId,
-                  rootId: session.rootId,
-                  account: session.account,
-                  title,
-                }),
-              )
-              .catch((reason) => setError(String(reason)));
+            void invoke("record_codex_session", {
+              sessionId,
+              runId,
+              rootId: session.rootId,
+              account: session.account,
+              title,
+            }).catch((reason) => setError(String(reason)));
             if (tier) name.pop();
             name.pop(); // The status follows the thread even when the speed is absent.
             if (name.length && !name[0].startsWith(identity.replace("...", ""))) markTitle(sessionId, name.join(" | "));
@@ -2459,17 +2446,12 @@ function App() {
         if (!session) return;
         endRun(session.id);
         if (isAccountLogin(session)) {
-          void finishSignIn(session.agent, session.account, !session.switching)
+          void finishSignIn(session.agent, session.account)
             .catch((reason) => {
               toast.add({ title: "Could not verify sign-in", description: String(reason), type: "error" });
               return undefined;
             })
-            .then((signedIn) => {
-              removeLogin(session.id, signedIn?.auth);
-              const target = sessionsRef.current.find((item) => item.id === session.switching && !item.archivedAt);
-              if (target && signedIn && !signedIn.row.group.includes(target.account ?? ""))
-                void switchAccountRef.current(target, signedIn.row.name, signedIn.row.label);
-            });
+            .then((auth) => removeLogin(session.id, auth));
         } else {
           setSessions((current) =>
             current.map((item) => (item.id === session.id ? { ...item, running: false } : item)),
@@ -2708,37 +2690,30 @@ function App() {
     return recovery;
   }
   recoverRef.current = recoverSession;
-  switchAccountRef.current = switchAccount;
 
-  // Another account's sign-in takes over this session alone: its conversation resumes there, and other
-  // sessions keep the sign-ins they started with.
-  // The conversation moves once the old process has stopped writing it, while the session reads as starting.
-  // If it cannot move, the session resumes on its own account.
-  function switchAccount(session: Session, account: string, label?: string) {
-    if ((session.account ?? "") === account) return Promise.resolve();
-    return restartSession(session, false, false, async (stopped) => {
-      let conversation: string | null;
+  // Another account takes over this session alone, and the others keep theirs. The conversation moves once
+  // the old process stops writing it; if it cannot, the session resumes on its own account.
+  function switchAccount(session: Session, { name, label }: AccountRow) {
+    return restartSession(session, true, false, async (stopped) => {
       try {
-        conversation = await invoke<string | null>("carry_conversation", {
+        const conversation = await invoke<string | null>("carry_conversation", {
           sessionId: stopped.id,
           agent: stopped.agent,
-          rootId: stopped.rootId,
           from: stopped.account ?? null,
-          to: account || null,
+          to: name || null,
         });
+        const accountLabel = label && label !== name ? label : undefined;
+        return {
+          ...stopped,
+          account: name || undefined,
+          accountLabel,
+          providerSessionId: conversation ?? stopped.providerSessionId,
+        };
       } catch (reason) {
         // A toast outlasts the relaunch, which clears the error line.
         toast.add({ title: "Could not switch accounts", description: String(reason), type: "error" });
         return stopped;
       }
-      const current = sessionsRef.current.find((item) => item.id === stopped.id);
-      if (!current || current.archivedAt || closingIds.current.has(stopped.id)) return undefined;
-      return {
-        ...stopped,
-        account: account || undefined,
-        accountLabel: label && label !== account ? label : undefined,
-        providerSessionId: conversation ?? stopped.providerSessionId,
-      };
     });
   }
 
@@ -2760,7 +2735,7 @@ function App() {
       .catch(() => {});
   }, [rootId]);
 
-  async function signIn({ agent, account }: SignInTarget, switching?: string) {
+  async function signIn({ agent, account }: SignInTarget) {
     try {
       // Settings can start sign-in before New Session has checked for the CLI.
       const accountLogin = agent === "claude" || agent === "codex";
@@ -2800,7 +2775,6 @@ function App() {
         id,
         agent,
         account,
-        switching,
         mode: "login",
         cwd: "",
         rootId: "",
@@ -2934,12 +2908,12 @@ function App() {
 
   // Restarting replaces the provider process and resumes the same conversation, so changed settings and
   // an updated CLI take effect without the session losing its place.
-  // prepare runs once the old process has stopped and returns the session to launch, or nothing to stay stopped.
+  // prepare receives the stopped session once its process exits and returns the session to launch.
   async function restartSession(
     session: Session,
     select = true,
     recovered = false,
-    prepare?: (stopped: Session) => Promise<Session | undefined>,
+    prepare = (stopped: Session) => Promise.resolve(stopped),
   ) {
     // A close in flight owns this session's fate: restarting now would inherit a worktree the
     // close dialog is about to take away.
@@ -2955,7 +2929,6 @@ function App() {
     if ((!recovered && startingIds.has(session.id)) || closingIds.current.has(session.id)) return;
     recoveryFailures.current.delete(session.id);
     clearAttention(session.id);
-    const discovery = runs.current.get(session.id)?.discovery;
     runs.current.delete(session.id);
     forgetShellAgent(session.id);
     setStartingIds((current) => including(current, session.id));
@@ -2964,7 +2937,6 @@ function App() {
       resumed.current = session.id;
     }
     try {
-      await discovery;
       await invoke("stop_session", { sessionId: session.id });
     } catch (reason) {
       // The old process is still running, so launching again reattaches to it.
@@ -2977,11 +2949,7 @@ function App() {
     setWorking((current) => without(current, session.id));
     // The resumed process draws its conversation again, so the old output is not replayed above it.
     resetOutput(session.id);
-    const stopped = await (prepare ?? ((next) => Promise.resolve(next)))({ ...session, running: false });
-    if (!stopped) {
-      setStartingIds((current) => without(current, session.id));
-      return;
-    }
+    const stopped = await prepare({ ...session, running: false });
     flushSync(() => setSessions((current) => current.map((item) => (item.id === session.id ? stopped : item))));
     await launch(stopped, true);
   }
@@ -3821,23 +3789,28 @@ function App() {
                         className="absolute top-2 right-2 z-20 hidden items-center gap-0.5 rounded-lg bg-background/90 p-0.5 text-muted-foreground shadow-sm group-hover/terminal:inline-flex group-focus-within/terminal:inline-flex"
                         onMouseDown={(event) => event.preventDefault()}
                       >
-                        {accountAgent ? (
+                        {!selected.host &&
+                        !selected.mode &&
+                        (selected.agent === "claude" ||
+                          (selected.agent === "codex" && (selected.provider ?? "openai") === "openai")) ? (
                           <AccountMenu
-                            key={selected.id}
-                            agent={accountAgent}
-                            value={selected.account ?? ""}
-                            loadAuth={selected.host ? undefined : readProviderAuth}
-                            remote={!!selected.host}
+                            agent={selected.agent}
+                            rows={accounts(selected.agent).rows}
+                            value={
+                              accounts(selected.agent).rows.find((row) => row.group.includes(selected.account ?? ""))
+                                ?.name ?? ""
+                            }
+                            auth={accountAuth}
                             variant="ghost"
                             disabled={selectedStarting}
-                            onPick={(row) => void switchAccount(selected, row.name, row.label)}
-                            onAdd={() => {
-                              // An SSH host signs in inside the session itself, as a new session there does.
-                              const target = newAccount(accountAgent);
-                              if (!selected.host) return void signIn(target, selected.id);
-                              addAccount(accountAgent, target.account);
-                              void switchAccount(selected, target.account);
+                            onOpenChange={(open) => {
+                              if (open) void readProviderAuth().then(setAccountAuth, () => {});
                             }}
+                            onPick={(account) => {
+                              const row = accounts(selected.agent).rows.find((item) => item.name === account);
+                              if (row) void switchAccount(selected, row);
+                            }}
+                            onAdd={() => void signIn(newAccount(selected.agent as "claude" | "codex"))}
                             onManage={openAccounts}
                           />
                         ) : null}
