@@ -1558,6 +1558,15 @@ fn load_provider_sessions<R: Runtime>(app: &AppHandle<R>) -> ProviderSessions {
     ProviderSessions(Mutex::new(sessions))
 }
 
+// A login profile may set the provider home. Inspect and launch sessions in the same shell.
+fn ssh_login(root: &SshRoot, script: &str) -> String {
+    format!(
+        "cd {} && exec \"${{SHELL:-/bin/sh}}\" -lc {}",
+        posix_quote(&root.path),
+        posix_quote(script)
+    )
+}
+
 fn ssh_provider_home(agent: &str, account: Option<&str>) -> Result<String, String> {
     let (variable, fallback) = provider_home_parts(agent).ok_or("Unknown session type")?;
     Ok(match account {
@@ -1592,9 +1601,12 @@ fn ssh_provider_session_ids(
     let home_agent = agent.strip_suffix("-current").unwrap_or(agent);
     let home = ssh_provider_home(home_agent, account)?;
     let script = match agent {
-        "codex" => format!(
-            "{home}; test -d \"$home/sessions\" || exit 0; find \"$home/sessions\" -type f -name 'rollout-*.jsonl' | sed -n {}",
-            posix_quote(r"s/.*-\([0-9a-fA-F-]\{36\}\)\.jsonl$/\1/p"),
+        "codex" => ssh_login(
+            root,
+            &format!(
+                "{home}; test -d \"$home/sessions\" || exit 0; find \"$home/sessions\" -type f -name 'rollout-*.jsonl' | sed -n {}",
+                posix_quote(r"s/.*-\([0-9a-fA-F-]\{36\}\)\.jsonl$/\1/p"),
+            ),
         ),
         "kimi" | "kimi-current" => {
             let newest = if agent == "kimi-current" {
@@ -1634,18 +1646,24 @@ fn ssh_native_session_state(
     }
     let home = ssh_provider_home(agent, account)?;
     let script = match agent {
-        "claude" => format!(
-            "{home}; file=$(find -H \"$home/projects\" -type f -name {} -print -quit 2>/dev/null); if test -z \"$file\"; then printf 0; elif grep -m 1 -E -q -- '\"type\"[[:space:]]*:[[:space:]]*\"(user|assistant|system)\"' \"$file\"; then printf 2; else printf 1; fi",
-            posix_quote(&format!("{id}.jsonl")),
+        "claude" => ssh_login(
+            root,
+            &format!(
+                "{home}; file=$(find -H \"$home/projects\" -type f -name {} -print -quit 2>/dev/null); if test -z \"$file\"; then printf 0; elif grep -m 1 -E -q -- '\"type\"[[:space:]]*:[[:space:]]*\"(user|assistant|system)\"' \"$file\"; then printf 2; else printf 1; fi",
+                posix_quote(&format!("{id}.jsonl")),
+            ),
         ),
         "qwen" => format!(
             "{home}; find \"$home/projects\" -type f -path {} -print -quit 2>/dev/null | grep -q . && printf 1 || printf 0",
             posix_quote(&format!("*/chats/{id}.jsonl")),
         ),
         // A rollout holds a conversation once a turn starts, or in older ones, once the assistant replies.
-        "codex" => format!(
-            "{home}; file=$(find \"$home/sessions\" -type f -name {} -print -quit 2>/dev/null); test -n \"$file\" && grep -m 1 -E -q '\"type\":\"turn_context\"|\"role\":\"assistant\"' \"$file\" && printf 1 || printf 0",
-            posix_quote(&format!("rollout-*-{id}.jsonl")),
+        "codex" => ssh_login(
+            root,
+            &format!(
+                "{home}; file=$(find \"$home/sessions\" -type f -name {} -print -quit 2>/dev/null); test -n \"$file\" && grep -m 1 -E -q '\"type\":\"turn_context\"|\"role\":\"assistant\"' \"$file\" && printf 1 || printf 0",
+                posix_quote(&format!("rollout-*-{id}.jsonl")),
+            ),
         ),
         _ => return Ok(RemoteSessionState::Missing),
     };
@@ -4094,11 +4112,9 @@ async fn fork_source<R: Runtime>(
 }
 
 // A session moving to another account keeps its conversation, and the conversation it resumes is returned.
-// Claude accounts share projects, but the conversation a session last resumed is reported per account, so
-// the source account resolves it and the destination's older report is dropped. Codex finds a thread by
-// ID in its own home, and a fork or an undo continues an earlier rollout named by the first record's
-// history base, so the whole chain is found first and then hard-linked to the same place in the new home,
-// where both accounts append to one conversation. Only the thread's own file replaces a copy there.
+// Claude reports the last conversation per account. Check that the destination sees it before dropping
+// that account's older report. Codex finds a thread by ID in its own home. A fork or undo continues an
+// earlier rollout, so link the whole chain into the new home. Only the thread itself replaces a copy there.
 #[tauri::command]
 async fn carry_conversation<R: Runtime>(
     app: AppHandle<R>,
@@ -4111,6 +4127,7 @@ async fn carry_conversation<R: Runtime>(
     tauri::async_runtime::spawn_blocking(move || {
         let known = app.state::<ProviderSessions>().get(&session_id)?;
         let remote = ssh_root(&app.state::<Roots>(), &root_id)?;
+        let inaccessible = "The new account cannot resume this Claude conversation";
         match (agent.as_str(), remote) {
             ("claude", None) => {
                 if let Some(account) = to.as_deref() {
@@ -4118,6 +4135,9 @@ async fn carry_conversation<R: Runtime>(
                 }
                 let (id, saved) =
                     claude_launch_id(&app, from.as_deref(), &session_id, known.as_deref(), |_| true);
+                if saved && !claude_launch_id(&app, to.as_deref(), &session_id, Some(&id), |_| false).1 {
+                    return Err(inaccessible.into());
+                }
                 let report = usage_directory(&app, to.as_deref())?.join(format!("usage-{session_id}.json"));
                 if let Err(error) = fs::remove_file(report)
                     && error.kind() != std::io::ErrorKind::NotFound
@@ -4128,7 +4148,13 @@ async fn carry_conversation<R: Runtime>(
             }
             ("claude", Some(root)) => {
                 if let Some(account) = to.as_deref() {
-                    ssh_text(&root, &ssh_account_home("claude", account)?)?;
+                    ssh_text(&root, &ssh_login(&root, &ssh_account_home("claude", account)?))?;
+                }
+                let id = known.as_deref().unwrap_or(&session_id);
+                let ready = |account| ssh_native_session_state(&root, "claude", account, id)
+                    .map(|state| matches!(state, RemoteSessionState::Ready));
+                if ready(from.as_deref())? && !ready(to.as_deref())? {
+                    return Err(inaccessible.into());
                 }
                 Ok(None)
             }
@@ -4138,39 +4164,44 @@ async fn carry_conversation<R: Runtime>(
                 };
                 let source = ssh_provider_home("codex", from.as_deref())?;
                 let target = ssh_provider_home("codex", to.as_deref())?;
-                ssh_text(
-                    &root,
-                    &format!(
-                        r#"{source}; s="$home"; {target}; t="$home"; id={thread}
-rollout() {{ find "$s/sessions" "$s/archived_sessions" -type f -name "rollout-*-$1.jsonl" -print -quit 2>/dev/null; }}
-f=$(rollout "$id"); [ -n "$f" ] || exit 0; files=
-while :; do
-    files="$files$f
-"
-    id=$(head -n 1 "$f" | sed -n {base}); [ -n "$id" ] || break
-    f=$(rollout "$id"); [ -n "$f" ] || {{ echo "An earlier part of this Codex conversation is missing" >&2; exit 1; }}
-done
-first=1
-printf '%s' "$files" | while IFS= read -r f; do
-    d="$t/${{f#"$s/"}}"; mkdir -p "${{d%/*}}" || exit 1
+                let files = codex_rollout_chain(thread, |id| {
+                    let script = format!(
+                        r#"{source}; cd "$home" || exit 1
+f=$(find sessions archived_sessions -type f -name 'rollout-*-{id}.jsonl' -print -quit 2>/dev/null)
+[ -n "$f" ] || exit 0
+printf '%s\0' "$f"; head -c {} "$f" | head -n 1"#,
+                        MAX_FILE_BYTES + 1
+                    );
+                    let output = ssh_output(&root, &ssh_login(&root, &script))?;
+                    if output.is_empty() {
+                        return Ok(None);
+                    }
+                    let (file, line) = std::str::from_utf8(&output)
+                        .map_err(|error| error.to_string())?
+                        .split_once('\0').ok_or("Invalid remote Codex rollout")?;
+                    Ok(Some((posix_quote(file), line.to_owned())))
+                })?;
+                if !files.is_empty() {
+                    let script = format!(
+                        r#"{source}; s="$home"; {target}; first=1
+for file in {}; do
+    f="$s/$file"; d="$home/$file"; mkdir -p "${{d%/*}}" || exit 1
     if [ "$first" = 1 ] || [ ! -e "$d" ]; then
         tmp="${{d%/*}}/.lite-$$"; {{ ln -f "$f" "$tmp" 2>/dev/null || cp "$f" "$tmp"; }} && mv -f "$tmp" "$d" || exit 1; rm -f "$tmp"
     fi
     first=0
-done || exit 1"#,
-                        thread = posix_quote(&thread),
-                        base = posix_quote(
-                            r#"s/.*"history_base":{"thread_id":"\([0-9a-fA-F-]\{36\}\)".*/\1/p"#
-                        ),
-                    ),
-                )?;
+done"#,
+                        files.join(" ")
+                    );
+                    ssh_text(&root, &ssh_login(&root, &script))?;
+                }
                 Ok(None)
             }
             ("codex", None) => {
                 let Some(thread) = known else {
                     return Ok(None);
                 };
-                let Some(mut path) = codex_thread(&app, from.as_deref(), &thread)?
+                let Some(path) = codex_thread(&app, from.as_deref(), &thread)?
                     .and_then(|thread| thread["path"].as_str().map(PathBuf::from))
                 else {
                     return Ok(None);
@@ -4178,8 +4209,11 @@ done || exit 1"#,
                 let source = provider_home(&app, "codex", from.as_deref())?
                     .canonicalize()
                     .map_err(|error| error.to_string())?;
-                let mut chain = Vec::new();
-                loop {
+                let mut first = Some(path);
+                let chain = codex_rollout_chain(thread, |id| {
+                    let Some(path) = first.take().or_else(|| codex_rollout(&source, &format!("-{id}.jsonl"))) else {
+                        return Ok(None);
+                    };
                     let canonical = path.canonicalize().map_err(|error| error.to_string())?;
                     let relative = canonical
                         .strip_prefix(&source)
@@ -4193,23 +4227,11 @@ done || exit 1"#,
                         .to_owned();
                     let mut line = String::new();
                     BufReader::new(fs::File::open(&canonical).map_err(|error| error.to_string())?)
-                        .take(MAX_FILE_BYTES)
+                        .take(MAX_FILE_BYTES + 1)
                         .read_line(&mut line)
                         .map_err(|error| error.to_string())?;
-                    chain.push((canonical, relative));
-                    let Some(base) = serde_json::from_str::<serde_json::Value>(&line)
-                        .ok()
-                        .and_then(|record| {
-                            record["payload"]["history_base"]["thread_id"]
-                                .as_str()
-                                .map(|id| format!("-{id}.jsonl"))
-                        })
-                    else {
-                        break;
-                    };
-                    path = codex_rollout(&source, &base)
-                        .ok_or("An earlier part of this Codex conversation is missing")?;
-                }
+                    Ok(Some(((canonical, relative), line)))
+                })?;
                 let target = match to.as_deref() {
                     Some(account) => prepare_account_home(&app, "codex", account)?,
                     None => provider_home(&app, "codex", None)?,
@@ -4234,6 +4256,43 @@ done || exit 1"#,
     })
     .await
     .map_err(|error| error.to_string())?
+}
+
+// Read the entire ancestry before installing any links, locally or over SSH.
+fn codex_rollout_chain<T>(
+    mut id: String,
+    mut read: impl FnMut(&str) -> Result<Option<(T, String)>, String>,
+) -> Result<Vec<T>, String> {
+    let mut seen = HashSet::new();
+    let mut chain = Vec::new();
+    loop {
+        if !seen.insert(id.clone()) {
+            return Err("The Codex conversation history contains a cycle".into());
+        }
+        let Some((file, line)) = read(&id)? else {
+            if chain.is_empty() {
+                return Ok(chain);
+            }
+            return Err("An earlier part of this Codex conversation is missing".into());
+        };
+        if line.len() > MAX_FILE_BYTES as usize {
+            return Err("The Codex conversation metadata is too large".into());
+        }
+        let record: serde_json::Value =
+            serde_json::from_str(&line).map_err(|error| error.to_string())?;
+        let payload = record["payload"]
+            .as_object()
+            .ok_or("Invalid Codex conversation metadata")?;
+        chain.push(file);
+        let Some(base) = payload.get("history_base").filter(|base| !base.is_null()) else {
+            return Ok(chain);
+        };
+        id = base["thread_id"]
+            .as_str()
+            .filter(|id| is_provider_session_id(id))
+            .ok_or("Invalid Codex history base")?
+            .to_owned();
+    }
 }
 
 // Codex files rollouts under sessions/ by date, and archived ones under archived_sessions/.
@@ -6299,11 +6358,7 @@ done
             command.insert(1, "\"$@\"".into());
             setup.push_str(&format!("set --; [ -L \"${{CODEX_HOME:-$HOME/.codex}}/{ACCOUNT_PROFILE_FILE}\" ] && set -- --profile {ACCOUNT_PROFILE}; "));
         }
-        format!(
-            "cd {} && exec \"${{SHELL:-/bin/sh}}\" -lc {}",
-            posix_quote(&root.path),
-            posix_quote(&format!("{setup}exec {}", command.join(" ")))
-        )
+        ssh_login(root, &format!("{setup}exec {}", command.join(" ")))
     };
     // SSH does not forward the local PTY environment to the remote shell.
     let remote = ssh_script(&format!(

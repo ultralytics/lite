@@ -19,7 +19,7 @@ import {
   UserRound,
   X,
 } from "lucide-react";
-import { type FormEvent, type KeyboardEvent, type ReactNode, useEffect, useRef, useState } from "react";
+import { type FormEvent, type KeyboardEvent, type ReactNode, Suspense, use, useEffect, useRef, useState } from "react";
 
 import { GitHubLogomark, GitLogomark, ProviderIcon } from "@/brand-icons";
 import { ActionIconButton, Button } from "@/components/ui/button";
@@ -935,7 +935,7 @@ export function NewSessionDialog({
     const unsupported = remoteUnsupported(remote, choice);
     const panel = pickers.find((picker) => picker.id === choice.id);
     const authProvider = "signIn" in choice ? choice : undefined;
-    const { rows, selected } = accounts(choice.id);
+    const { selected } = accounts(choice.id);
     const account = selected?.name;
     // A named account falls back to its label; the default account's label is the email the second line shows.
     const workspace = account ? selected.workspace || selected.label : selected?.workspace;
@@ -1069,13 +1069,12 @@ export function NewSessionDialog({
         {(agent === "codex" && choice.id === "codex") || agent === "claude" ? (
           <AccountMenu
             agent={agent}
-            rows={rows}
             value={account ?? ""}
             auth={auth}
             remote={remote}
             disabled={busy || (!remote && !state?.available)}
-            onPick={(value) => {
-              pickAccount(agent, value);
+            onPick={({ name }) => {
+              pickAccount(agent, name);
               setDefaultAgent(agent);
             }}
             onAdd={() => {
@@ -1775,40 +1774,49 @@ export function NewSessionDialog({
 
 // The accounts a Claude Code or OpenAI sign-in can use, the one in use checked. New Session picks the account
 // new sessions start on; a session's toolbar moves that session to another.
+interface AccountChoices {
+  agent: "claude" | "codex";
+  auth?: ProviderAuth[];
+  value: string;
+  remote?: boolean;
+  onPick: (account: AccountRow) => void;
+}
+
 export function AccountMenu({
-  agent,
-  rows,
-  value,
-  auth,
-  remote = false,
+  loadAuth,
   disabled,
   variant = "outline",
-  onOpenChange,
-  onPick,
   onAdd,
   onManage,
-}: {
-  agent: "claude" | "codex";
-  rows: AccountRow[];
-  value: string;
-  auth?: ProviderAuth[];
-  remote?: boolean;
+  ...choices
+}: AccountChoices & {
+  loadAuth?: () => Promise<ProviderAuth[]>;
   disabled?: boolean;
   variant?: "outline" | "ghost";
-  onOpenChange?: (open: boolean) => void;
-  onPick: (account: string) => void;
   onAdd: () => void;
   onManage: () => void;
 }) {
+  // New Session already checked its accounts. The toolbar owns one request per opening.
+  const [request, setRequest] = useState<Promise<ProviderAuth[]>>();
   return (
-    <DropdownMenu onOpenChange={onOpenChange}>
+    <DropdownMenu
+      onOpenChange={(open) => {
+        if (!open || !loadAuth) return setRequest(undefined);
+        setRequest(
+          loadAuth().catch((reason) => {
+            toast.add({ title: "Could not check accounts", description: String(reason), type: "error" });
+            return [];
+          }),
+        );
+      }}
+    >
       <DropdownMenuTrigger
         render={
           <Button
             type="button"
             variant={variant}
             size="icon-sm"
-            aria-label={`${agentLabel(agent)} account`}
+            aria-label={`${agentLabel(choices.agent)} account`}
             title="Switch account"
             disabled={disabled}
           >
@@ -1819,31 +1827,9 @@ export function AccountMenu({
       <DropdownMenuContent align="end" className="w-72">
         <DropdownMenuGroup>
           <DropdownMenuLabel>Account</DropdownMenuLabel>
-          <DropdownMenuRadioGroup value={value} onValueChange={(account) => onPick(account as string)}>
-            {rows.map(({ name, status, label, workspace }) => (
-              // An account is chosen by who it is, so a local one waits until its sign-in is known.
-              <DropdownMenuRadioItem key={name} value={name} closeOnClick disabled={!remote && !auth}>
-                <span className="flex min-w-0 flex-1 flex-col">
-                  <span className="truncate">{label || (!remote && !auth ? "Checking…" : "Default")}</span>
-                  {workspace ? (
-                    <span className="break-words text-xs text-muted-foreground">{workspace}</span>
-                  ) : remote || (status?.identity && !status.keyHint) ? null : (
-                    <span className="truncate text-xs text-muted-foreground">
-                      <ProviderAuthDescription provider={AUTH_PROVIDERS[agent]} status={status} />
-                    </span>
-                  )}
-                  {status?.week ? (
-                    <span className="mt-1.5 flex items-center gap-2">
-                      <Meter label={`${label} week used`} value={status.week.usedPercent} className="flex-1" />
-                      <span className="text-xs text-muted-foreground tabular-nums">
-                        Week {Math.round(status.week.usedPercent)}%
-                      </span>
-                    </span>
-                  ) : null}
-                </span>
-              </DropdownMenuRadioItem>
-            ))}
-          </DropdownMenuRadioGroup>
+          <Suspense fallback={<DropdownMenuItem disabled>Checking…</DropdownMenuItem>}>
+            <AccountOptions {...choices} request={request} />
+          </Suspense>
         </DropdownMenuGroup>
         <DropdownMenuSeparator />
         <DropdownMenuItem onClick={onAdd}>
@@ -1855,5 +1841,50 @@ export function AccountMenu({
         </DropdownMenuItem>
       </DropdownMenuContent>
     </DropdownMenu>
+  );
+}
+
+function AccountOptions({
+  agent,
+  value,
+  remote,
+  onPick,
+  auth: checked,
+  request,
+}: AccountChoices & { request?: Promise<ProviderAuth[]> }) {
+  const auth = request ? use(request) : checked;
+  const { rows } = useAccounts(auth, remote)(agent);
+  return (
+    <DropdownMenuRadioGroup
+      value={rows.find((row) => row.group.includes(value))?.name ?? value}
+      onValueChange={(account) => {
+        const row = rows.find((item) => item.name === account);
+        if (row) onPick(row);
+      }}
+    >
+      {rows.map(({ name, status, label, workspace }) => (
+        // An account is chosen by who it is, so a local one waits until its sign-in is known.
+        <DropdownMenuRadioItem key={name} value={name} closeOnClick disabled={!remote && !auth}>
+          <span className="flex min-w-0 flex-1 flex-col">
+            <span className="truncate">{label || (!remote && !auth ? "Checking…" : "Default")}</span>
+            {workspace ? (
+              <span className="break-words text-xs text-muted-foreground">{workspace}</span>
+            ) : remote || (status?.identity && !status.keyHint) ? null : (
+              <span className="truncate text-xs text-muted-foreground">
+                <ProviderAuthDescription provider={AUTH_PROVIDERS[agent]} status={status} />
+              </span>
+            )}
+            {status?.week ? (
+              <span className="mt-1.5 flex items-center gap-2">
+                <Meter label={`${label} week used`} value={status.week.usedPercent} className="flex-1" />
+                <span className="text-xs text-muted-foreground tabular-nums">
+                  Week {Math.round(status.week.usedPercent)}%
+                </span>
+              </span>
+            ) : null}
+          </span>
+        </DropdownMenuRadioItem>
+      ))}
+    </DropdownMenuRadioGroup>
   );
 }
