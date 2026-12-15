@@ -292,7 +292,7 @@ export async function finishSignIn(agent: AccountAgent, account?: string) {
     title: row.name === account ? "Account added" : "Account already added",
     description: row.status.identity && identityText(row.status.identity),
   });
-  return auth;
+  return { auth, row };
 }
 
 // The vendor a provider belongs to. A Codex provider is named by types.ts, which owns every ModelProvider
