@@ -118,6 +118,7 @@ import {
   writeSession,
 } from "@/output-store";
 import {
+  addAccount,
   finishSignIn,
   newAccount,
   type ProviderAuth,
@@ -2709,39 +2710,34 @@ function App() {
 
   // Another account's sign-in takes over this session alone: its conversation resumes there, and other
   // sessions keep the sign-ins they started with. Claude accounts already share conversations.
-  // The move runs while the session reads as starting, so nothing else takes it over midway.
-  async function switchAccount(session: Session, account: string, label?: string) {
-    const { id } = session;
-    if (startingIds.has(id) || closingIds.current.has(id) || (session.account ?? "") === account) return;
-    setStartingIds((current) => including(current, id));
-    try {
-      await invoke("carry_conversation", {
-        sessionId: id,
-        agent: session.agent,
-        rootId: session.rootId,
-        from: session.account ?? null,
-        to: account || null,
-      });
-    } catch (reason) {
-      setStartingIds((current) => without(current, id));
-      setError(`Could not switch accounts: ${String(reason)}`);
-      return;
-    }
-    const accountLabel = label && label !== account ? label : undefined;
-    flushSync(() =>
-      setSessions((current) =>
-        current.map((item) =>
-          item.id === id && !item.archivedAt ? { ...item, account: account || undefined, accountLabel } : item,
-        ),
-      ),
-    );
-    const moved = sessionsRef.current.find((item) => item.id === id);
-    if (!moved || moved.archivedAt || closingIds.current.has(id)) {
-      setStartingIds((current) => without(current, id));
-      return;
-    }
-    // Already starting: the restart takes over the start this move began.
-    await restartSession(moved, true, true);
+  // The conversation moves once the old process has stopped writing it, while the session reads as starting.
+  // If it cannot move, the session resumes on its own account.
+  function switchAccount(session: Session, account: string, label?: string) {
+    if ((session.account ?? "") === account) return Promise.resolve();
+    return restartSession(session, true, false, async (stopped) => {
+      let conversation: string | null;
+      try {
+        conversation = await invoke<string | null>("carry_conversation", {
+          sessionId: stopped.id,
+          agent: stopped.agent,
+          rootId: stopped.rootId,
+          from: stopped.account ?? null,
+          to: account || null,
+        });
+      } catch (reason) {
+        // A toast outlasts the relaunch, which clears the error line.
+        toast.add({ title: "Could not switch accounts", description: String(reason), type: "error" });
+        return stopped;
+      }
+      const current = sessionsRef.current.find((item) => item.id === stopped.id);
+      if (!current || current.archivedAt || closingIds.current.has(stopped.id)) return undefined;
+      return {
+        ...stopped,
+        account: account || undefined,
+        accountLabel: label && label !== account ? label : undefined,
+        providerSessionId: conversation ?? stopped.providerSessionId,
+      };
+    });
   }
 
   // Opening the app, or coming back to an idle session, brings its provider process back on its own.
@@ -2936,14 +2932,20 @@ function App() {
 
   // Restarting replaces the provider process and resumes the same conversation, so changed settings and
   // an updated CLI take effect without the session losing its place.
-  async function restartSession(session: Session, select = true, recovered = false) {
+  // prepare runs once the old process has stopped and returns the session to launch, or nothing to stay stopped.
+  async function restartSession(
+    session: Session,
+    select = true,
+    recovered = false,
+    prepare?: (stopped: Session) => Promise<Session | undefined>,
+  ) {
     // A close in flight owns this session's fate: restarting now would inherit a worktree the
     // close dialog is about to take away.
     const recovering = recoveries.current.get(session.id);
     if (recovering) {
       const restart = () => {
         const current = sessionsRef.current.find((item) => item.id === session.id);
-        if (current) void restartSession(current, select, true);
+        if (current) void restartSession(current, select, true, prepare);
       };
       void recovering.then(restart, restart);
       return;
@@ -2971,7 +2973,11 @@ function App() {
     setWorking((current) => without(current, session.id));
     // The resumed process draws its conversation again, so the old output is not replayed above it.
     resetOutput(session.id);
-    const stopped = { ...session, running: false };
+    const stopped = await (prepare ?? ((next) => Promise.resolve(next)))({ ...session, running: false });
+    if (!stopped) {
+      setStartingIds((current) => without(current, session.id));
+      return;
+    }
     flushSync(() => setSessions((current) => current.map((item) => (item.id === session.id ? stopped : item))));
     await launch(stopped, true);
   }
@@ -3826,7 +3832,16 @@ function App() {
                             variant="ghost"
                             disabled={selectedStarting}
                             onOpenChange={(open) => {
-                              if (open && !selected.host) void readProviderAuth().then(setAccountAuth, () => {});
+                              if (open && !selected.host)
+                                void readProviderAuth().then(setAccountAuth, (reason) => {
+                                  // Rows fall back to their folder names, so each stays recognizable.
+                                  setAccountAuth([]);
+                                  toast.add({
+                                    title: "Could not check accounts",
+                                    description: String(reason),
+                                    type: "error",
+                                  });
+                                });
                             }}
                             onPick={(account) => {
                               const row = accountRows.find((item) => item.name === account);
@@ -3834,9 +3849,10 @@ function App() {
                             }}
                             onAdd={() => {
                               // An SSH host signs in inside the session itself, as a new session there does.
-                              const target = newAccount(accountAgent, !!selected.host);
-                              if (selected.host) void switchAccount(selected, target.account);
-                              else void signIn(target, selected.id);
+                              const target = newAccount(accountAgent);
+                              if (!selected.host) return void signIn(target, selected.id);
+                              addAccount(accountAgent, target.account);
+                              void switchAccount(selected, target.account);
                             }}
                             onManage={openAccounts}
                           />

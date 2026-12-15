@@ -230,6 +230,12 @@ export function useAccounts(auth?: ProviderAuth[], remote = false) {
   return (id: string) => accountList(id, auth, id === "claude" || id === "codex" ? stored[id] : undefined, remote);
 }
 
+// Adds an account to the list without making it the one new sessions start on.
+export function addAccount(agent: AccountAgent, name: string) {
+  const { names } = accounts[agent];
+  if (!names.includes(name)) updateAccounts(agent, { names: [...names, name] });
+}
+
 export function pickAccount(agent: AccountAgent, picked: string) {
   const { names } = accounts[agent];
   updateAccounts(agent, { picked, names: picked && !names.includes(picked) ? [...names, picked] : undefined });

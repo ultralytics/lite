@@ -1566,6 +1566,23 @@ fn ssh_provider_home(agent: &str, account: Option<&str>) -> Result<String, Strin
     })
 }
 
+// Creates a named account's home on an SSH host after its login profile ran, as $a beside the default $d.
+// Claude's shared entries are linked here so a resume check already finds the shared conversations.
+fn ssh_account_home(agent: &str, account: &str) -> Result<String, String> {
+    let folder = account_folder(agent, account)?;
+    let (variable, fallback) = provider_home_parts(agent).ok_or("Unknown session type")?;
+    let mut setup = format!(
+        "d=\"${{{variable}:-$HOME/{fallback}}}\"; a=\"$HOME/{folder}\"; mkdir -p \"$a\" || exit 1; "
+    );
+    if agent == "claude" {
+        setup.push_str(&format!(
+            "for n in {}; do [ -e \"$d/$n\" ] && ! [ -e \"$a/$n\" ] && ! [ -L \"$a/$n\" ] && ln -s \"$d/$n\" \"$a/$n\" || :; done; ",
+            shared_entries(agent).join(" ")
+        ));
+    }
+    Ok(setup)
+}
+
 fn ssh_provider_session_ids(
     root: &SshRoot,
     agent: &str,
@@ -4076,11 +4093,12 @@ async fn fork_source<R: Runtime>(
     .map_err(|error| error.to_string())?
 }
 
-// A session moving to another account keeps its conversation. Claude accounts share projects, but the
-// conversation a session last resumed is reported per account, so it is recorded before the move. Codex
-// finds a thread by ID in its own home, and a fork or an undo continues an earlier rollout named by the
-// first record's history base, so each is hard-linked to the same place in the new home and both
-// accounts append to one conversation. Only the thread's own file replaces a copy already there.
+// A session moving to another account keeps its conversation, and the conversation it resumes is returned.
+// Claude accounts share projects, but the conversation a session last resumed is reported per account, so
+// the source account resolves it and the destination's older report is dropped. Codex finds a thread by
+// ID in its own home, and a fork or an undo continues an earlier rollout named by the first record's
+// history base, so the whole chain is found first and then hard-linked to the same place in the new home,
+// where both accounts append to one conversation. Only the thread's own file replaces a copy there.
 #[tauri::command]
 async fn carry_conversation<R: Runtime>(
     app: AppHandle<R>,
@@ -4089,65 +4107,78 @@ async fn carry_conversation<R: Runtime>(
     root_id: String,
     from: Option<String>,
     to: Option<String>,
-) -> Result<(), String> {
+) -> Result<Option<String>, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        let provider_sessions = app.state::<ProviderSessions>();
-        let known = provider_sessions.get(&session_id)?;
+        let known = app.state::<ProviderSessions>().get(&session_id)?;
         let remote = ssh_root(&app.state::<Roots>(), &root_id)?;
         match (agent.as_str(), remote) {
             ("claude", None) => {
+                if let Some(account) = to.as_deref() {
+                    prepare_account_home(&app, "claude", account)?;
+                }
                 let (id, saved) =
                     claude_launch_id(&app, from.as_deref(), &session_id, known.as_deref(), |_| true);
-                if saved {
-                    update_provider_session(&app, &provider_sessions, &session_id, Some(id))?;
+                let report = usage_directory(&app, to.as_deref())?.join(format!("usage-{session_id}.json"));
+                if let Err(error) = fs::remove_file(report)
+                    && error.kind() != std::io::ErrorKind::NotFound
+                {
+                    return Err(error.to_string());
                 }
-                Ok(())
+                Ok(saved.then_some(id))
             }
-            ("claude", Some(_)) => Ok(()),
+            ("claude", Some(root)) => {
+                if let Some(account) = to.as_deref() {
+                    ssh_text(&root, &ssh_account_home("claude", account)?)?;
+                }
+                Ok(None)
+            }
             ("codex", Some(root)) => {
                 let Some(thread) = known.filter(|id| is_provider_session_id(id)) else {
-                    return Ok(());
+                    return Ok(None);
                 };
                 let source = ssh_provider_home("codex", from.as_deref())?;
                 let target = ssh_provider_home("codex", to.as_deref())?;
                 ssh_text(
                     &root,
                     &format!(
-                        r#"{source}; s="$home"; {target}; t="$home"; id={thread}; first=1
-while [ -n "$id" ]; do
-    f=$(find "$s/sessions" "$s/archived_sessions" -type f -name "rollout-*-$id.jsonl" -print -quit 2>/dev/null)
-    if [ -z "$f" ]; then [ "$first" = 1 ] && exit 0; echo "An earlier part of this Codex conversation is missing" >&2; exit 1; fi
+                        r#"{source}; s="$home"; {target}; t="$home"; id={thread}
+rollout() {{ find "$s/sessions" "$s/archived_sessions" -type f -name "rollout-*-$1.jsonl" -print -quit 2>/dev/null; }}
+f=$(rollout "$id"); [ -n "$f" ] || exit 0; files=
+while :; do
+    files="$files$f
+"
+    id=$(head -n 1 "$f" | sed -n {base}); [ -n "$id" ] || break
+    f=$(rollout "$id"); [ -n "$f" ] || {{ echo "An earlier part of this Codex conversation is missing" >&2; exit 1; }}
+done
+first=1
+printf '%s' "$files" | while IFS= read -r f; do
     d="$t/${{f#"$s/"}}"; mkdir -p "${{d%/*}}" || exit 1
     if [ "$first" = 1 ] || [ ! -e "$d" ]; then
         tmp="${{d%/*}}/.lite-$$"; {{ ln -f "$f" "$tmp" 2>/dev/null || cp "$f" "$tmp"; }} && mv -f "$tmp" "$d" || exit 1; rm -f "$tmp"
     fi
-    id=$(head -n 1 "$f" | sed -n {base}); first=0
-done"#,
+    first=0
+done || exit 1"#,
                         thread = posix_quote(&thread),
                         base = posix_quote(
                             r#"s/.*"history_base":{"thread_id":"\([0-9a-fA-F-]\{36\}\)".*/\1/p"#
                         ),
                     ),
-                )
-                .map(drop)
+                )?;
+                Ok(None)
             }
             ("codex", None) => {
                 let Some(thread) = known else {
-                    return Ok(());
+                    return Ok(None);
                 };
                 let Some(mut path) = codex_thread(&app, from.as_deref(), &thread)?
                     .and_then(|thread| thread["path"].as_str().map(PathBuf::from))
                 else {
-                    return Ok(());
+                    return Ok(None);
                 };
                 let source = provider_home(&app, "codex", from.as_deref())?
                     .canonicalize()
                     .map_err(|error| error.to_string())?;
-                let target = match to.as_deref() {
-                    Some(account) => prepare_account_home(&app, "codex", account)?,
-                    None => provider_home(&app, "codex", None)?,
-                };
-                let mut first = true;
+                let mut chain = Vec::new();
                 loop {
                     let canonical = path.canonicalize().map_err(|error| error.to_string())?;
                     let relative = canonical
@@ -4158,23 +4189,14 @@ done"#,
                                 || relative.starts_with("archived_sessions")
                         })
                         .filter(|_| fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_file()))
-                        .ok_or("The conversation is not a rollout in its Codex home")?;
-                    let link = target.join(relative);
-                    let parent = link.parent().ok_or("Invalid Codex conversation path")?;
-                    fs::create_dir_all(parent).map_err(|error| error.to_string())?;
-                    if first || fs::symlink_metadata(&link).is_err() {
-                        let temporary = parent.join(format!(".lite-{}", uuid::Uuid::new_v4()));
-                        fs::hard_link(&canonical, &temporary)
-                            .or_else(|_| fs::copy(&canonical, &temporary).map(drop))
-                            .and_then(|()| fs::rename(&temporary, &link))
-                            .map_err(|error| error.to_string())?;
-                        let _ = fs::remove_file(&temporary);
-                    }
+                        .ok_or("The conversation is not a rollout in its Codex home")?
+                        .to_owned();
                     let mut line = String::new();
                     BufReader::new(fs::File::open(&canonical).map_err(|error| error.to_string())?)
                         .take(MAX_FILE_BYTES)
                         .read_line(&mut line)
                         .map_err(|error| error.to_string())?;
+                    chain.push((canonical, relative));
                     let Some(base) = serde_json::from_str::<serde_json::Value>(&line)
                         .ok()
                         .and_then(|record| {
@@ -4183,12 +4205,29 @@ done"#,
                                 .map(|id| format!("-{id}.jsonl"))
                         })
                     else {
-                        return Ok(());
+                        break;
                     };
                     path = codex_rollout(&source, &base)
                         .ok_or("An earlier part of this Codex conversation is missing")?;
-                    first = false;
                 }
+                let target = match to.as_deref() {
+                    Some(account) => prepare_account_home(&app, "codex", account)?,
+                    None => provider_home(&app, "codex", None)?,
+                };
+                for (index, (canonical, relative)) in chain.iter().enumerate() {
+                    let link = target.join(relative);
+                    let parent = link.parent().ok_or("Invalid Codex conversation path")?;
+                    fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+                    if index == 0 || fs::symlink_metadata(&link).is_err() {
+                        let temporary = parent.join(format!(".lite-{}", uuid::Uuid::new_v4()));
+                        fs::hard_link(canonical, &temporary)
+                            .or_else(|_| fs::copy(canonical, &temporary).map(drop))
+                            .and_then(|()| fs::rename(&temporary, &link))
+                            .map_err(|error| error.to_string())?;
+                        let _ = fs::remove_file(&temporary);
+                    }
+                }
+                Ok(None)
             }
             _ => Err("This session's CLI has no accounts to switch".into()),
         }
@@ -6189,11 +6228,8 @@ fn ssh_session_command(
         let mut setup = String::new();
         if let Some(account) = launch.account {
             let agent = launch.agent;
-            let folder = account_folder(agent, account)?;
-            let (variable, fallback) = provider_home_parts(agent).ok_or("Unknown session type")?;
-            setup = format!(
-                "d=\"${{{variable}:-$HOME/{fallback}}}\"; a=\"$HOME/{folder}\"; mkdir -p \"$a\" || exit 1; "
-            );
+            let (variable, _) = provider_home_parts(agent).ok_or("Unknown session type")?;
+            setup = ssh_account_home(agent, account)?;
             if agent == "codex" {
                 let bindings = posix_quote(&format!(
                     r#"^[[:space:]]*(['"]?({})['"]?|"[a-z_]*\\[uU][^"]*")[[:space:]]*="#,
@@ -6254,10 +6290,6 @@ PYCODEX
 done
 "#, entries = shared_entries(agent).join(" "), profile = ACCOUNT_PROFILE_FILE, binding_keys = ACCOUNT_BINDINGS.join(" "), permissions = CODEX_PERMISSIONS.join(" "), memory_models = MEMORY_MODEL_KEYS.join(" "), limit = MAX_FILE_BYTES));
             } else {
-                setup.push_str(&format!(
-                    "for n in {}; do [ -e \"$d/$n\" ] && ! [ -e \"$a/$n\" ] && ! [ -L \"$a/$n\" ] && ln -s \"$d/$n\" \"$a/$n\"; done; ",
-                    shared_entries(agent).join(" ")
-                ));
                 command.insert(1, "\"$@\"".into());
                 setup.push_str("g=\"${CLAUDE_CONFIG_DIR:-$HOME}/.claude.json\"; set --; grep -q '^  \"mcpServers\": {' \"$g\" 2>/dev/null && set -- --mcp-config \"$g\"; ");
             }

@@ -1821,7 +1821,8 @@ export function AccountMenu({
           <DropdownMenuLabel>Account</DropdownMenuLabel>
           <DropdownMenuRadioGroup value={value} onValueChange={(account) => onPick(account as string)}>
             {rows.map(({ name, status, label, workspace }) => (
-              <DropdownMenuRadioItem key={name} value={name} closeOnClick>
+              // An account is chosen by who it is, so a local one waits until its sign-in is known.
+              <DropdownMenuRadioItem key={name} value={name} closeOnClick disabled={!remote && !auth}>
                 <span className="flex min-w-0 flex-1 flex-col">
                   <span className="truncate">{label || (!remote && !auth ? "Checking…" : "Default")}</span>
                   {workspace ? (
