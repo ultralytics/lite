@@ -223,6 +223,8 @@ function accountList(
   return { rows, selected: rows.find((row) => row.name === picked) ?? rows[0], hidden };
 }
 
+export type AccountRow = ReturnType<typeof accountList>["rows"][number];
+
 export function useAccounts(auth?: ProviderAuth[], remote = false) {
   const stored = useSyncExternalStore(subscribeAccounts, () => accounts);
   return (id: string) => accountList(id, auth, id === "claude" || id === "codex" ? stored[id] : undefined, remote);

@@ -45,6 +45,7 @@ import { toast } from "@/components/ui/toast";
 import { Meter, relativeAge, SearchInput } from "@/inspector";
 import { cn } from "@/lib/utils";
 import {
+  type AccountRow,
   ApiKeyDialog,
   AUTH_PROVIDERS,
   type KeyProvider,
@@ -1066,76 +1067,27 @@ export function NewSessionDialog({
           </ActionIconButton>
         ) : null}
         {(agent === "codex" && choice.id === "codex") || agent === "claude" ? (
-          <DropdownMenu>
-            <DropdownMenuTrigger
-              render={
-                <Button
-                  type="button"
-                  variant="outline"
-                  size="icon-sm"
-                  aria-label={`${agentLabel(agent)} account`}
-                  title="Switch account"
-                  disabled={busy || (!remote && !state?.available)}
-                >
-                  <UserRound />
-                </Button>
-              }
-            />
-            <DropdownMenuContent align="end" className="w-72">
-              <DropdownMenuGroup>
-                <DropdownMenuLabel>Account</DropdownMenuLabel>
-                <DropdownMenuRadioGroup
-                  value={account ?? ""}
-                  onValueChange={(value) => {
-                    pickAccount(agent, value as string);
-                    setDefaultAgent(agent);
-                  }}
-                >
-                  {rows.map(({ name, status, label, workspace }) => (
-                    <DropdownMenuRadioItem key={name} value={name} closeOnClick>
-                      <span className="flex min-w-0 flex-1 flex-col">
-                        <span className="truncate">{label || (!remote && !auth ? "Checking…" : "Default")}</span>
-                        {workspace ? (
-                          <span className="break-words text-xs text-muted-foreground">{workspace}</span>
-                        ) : remote || (status?.identity && !status.keyHint) ? null : (
-                          <span className="truncate text-xs text-muted-foreground">
-                            <ProviderAuthDescription provider={AUTH_PROVIDERS[agent]} status={status} />
-                          </span>
-                        )}
-                        {status?.week ? (
-                          <span className="mt-1.5 flex items-center gap-2">
-                            <Meter label={`${label} week used`} value={status.week.usedPercent} className="flex-1" />
-                            <span className="text-xs text-muted-foreground tabular-nums">
-                              Week {Math.round(status.week.usedPercent)}%
-                            </span>
-                          </span>
-                        ) : null}
-                      </span>
-                    </DropdownMenuRadioItem>
-                  ))}
-                </DropdownMenuRadioGroup>
-              </DropdownMenuGroup>
-              <DropdownMenuSeparator />
-              <DropdownMenuItem
-                onClick={() => {
-                  setDefaultAgent(agent);
-                  const target = newAccount(agent, remote);
-                  if (!remote) onSignIn(target);
-                }}
-              >
-                <Plus aria-hidden="true" />
-                Add account
-              </DropdownMenuItem>
-              <DropdownMenuItem
-                onClick={() => {
-                  changeOpen(false);
-                  onAccounts();
-                }}
-              >
-                <Settings /> Manage accounts
-              </DropdownMenuItem>
-            </DropdownMenuContent>
-          </DropdownMenu>
+          <AccountMenu
+            agent={agent}
+            rows={rows}
+            value={account ?? ""}
+            auth={auth}
+            remote={remote}
+            disabled={busy || (!remote && !state?.available)}
+            onPick={(value) => {
+              pickAccount(agent, value);
+              setDefaultAgent(agent);
+            }}
+            onAdd={() => {
+              setDefaultAgent(agent);
+              const target = newAccount(agent, remote);
+              if (!remote) onSignIn(target);
+            }}
+            onManage={() => {
+              changeOpen(false);
+              onAccounts();
+            }}
+          />
         ) : null}
         {agent === "codex" ? (
           <DropdownMenu>
@@ -1818,5 +1770,89 @@ export function NewSessionDialog({
         />
       </DialogContent>
     </Dialog>
+  );
+}
+
+// The accounts a Claude Code or OpenAI sign-in can use, the one in use checked. New Session picks the account
+// new sessions start on; a session's toolbar moves that session to another.
+export function AccountMenu({
+  agent,
+  rows,
+  value,
+  auth,
+  remote = false,
+  disabled,
+  variant = "outline",
+  onOpenChange,
+  onPick,
+  onAdd,
+  onManage,
+}: {
+  agent: "claude" | "codex";
+  rows: AccountRow[];
+  value: string;
+  auth?: ProviderAuth[];
+  remote?: boolean;
+  disabled?: boolean;
+  variant?: "outline" | "ghost";
+  onOpenChange?: (open: boolean) => void;
+  onPick: (account: string) => void;
+  onAdd: () => void;
+  onManage: () => void;
+}) {
+  return (
+    <DropdownMenu onOpenChange={onOpenChange}>
+      <DropdownMenuTrigger
+        render={
+          <Button
+            type="button"
+            variant={variant}
+            size="icon-sm"
+            aria-label={`${agentLabel(agent)} account`}
+            title="Switch account"
+            disabled={disabled}
+          >
+            <UserRound />
+          </Button>
+        }
+      />
+      <DropdownMenuContent align="end" className="w-72">
+        <DropdownMenuGroup>
+          <DropdownMenuLabel>Account</DropdownMenuLabel>
+          <DropdownMenuRadioGroup value={value} onValueChange={(account) => onPick(account as string)}>
+            {rows.map(({ name, status, label, workspace }) => (
+              <DropdownMenuRadioItem key={name} value={name} closeOnClick>
+                <span className="flex min-w-0 flex-1 flex-col">
+                  <span className="truncate">{label || (!remote && !auth ? "Checking…" : "Default")}</span>
+                  {workspace ? (
+                    <span className="break-words text-xs text-muted-foreground">{workspace}</span>
+                  ) : remote || (status?.identity && !status.keyHint) ? null : (
+                    <span className="truncate text-xs text-muted-foreground">
+                      <ProviderAuthDescription provider={AUTH_PROVIDERS[agent]} status={status} />
+                    </span>
+                  )}
+                  {status?.week ? (
+                    <span className="mt-1.5 flex items-center gap-2">
+                      <Meter label={`${label} week used`} value={status.week.usedPercent} className="flex-1" />
+                      <span className="text-xs text-muted-foreground tabular-nums">
+                        Week {Math.round(status.week.usedPercent)}%
+                      </span>
+                    </span>
+                  ) : null}
+                </span>
+              </DropdownMenuRadioItem>
+            ))}
+          </DropdownMenuRadioGroup>
+        </DropdownMenuGroup>
+        <DropdownMenuSeparator />
+        <DropdownMenuItem onClick={onAdd}>
+          <Plus aria-hidden="true" />
+          Add account
+        </DropdownMenuItem>
+        <DropdownMenuItem onClick={onManage}>
+          <Settings /> Manage accounts
+        </DropdownMenuItem>
+      </DropdownMenuContent>
+    </DropdownMenu>
   );
 }

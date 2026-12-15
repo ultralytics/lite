@@ -4076,6 +4076,107 @@ async fn fork_source<R: Runtime>(
     .map_err(|error| error.to_string())?
 }
 
+// A session moving to another account resumes its conversation there, returned for Claude. Claude accounts
+// share projects, but the conversation a tab last resumed is reported per account. Codex finds a thread by
+// ID in its own home, and a fork or an undo continues the earlier rollout its first record names, so each
+// is hard-linked to the same place in the new home and both accounts append to one conversation.
+#[tauri::command]
+async fn carry_conversation<R: Runtime>(
+    app: AppHandle<R>,
+    session_id: String,
+    agent: String,
+    from: Option<String>,
+    to: Option<String>,
+) -> Result<Option<String>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let known = app.state::<ProviderSessions>().get(&session_id)?;
+        if agent == "claude" {
+            let (id, saved) =
+                claude_launch_id(&app, from.as_deref(), &session_id, known.as_deref(), |_| {
+                    true
+                });
+            let stale =
+                usage_directory(&app, to.as_deref())?.join(format!("usage-{session_id}.json"));
+            let _ = fs::remove_file(stale);
+            return Ok(saved.then_some(id));
+        }
+        let Some(mut path) = known
+            .map(|thread| codex_thread(&app, from.as_deref(), &thread))
+            .transpose()?
+            .flatten()
+            .and_then(|thread| thread["path"].as_str().map(PathBuf::from))
+        else {
+            return Ok(None);
+        };
+        let source = provider_home(&app, "codex", from.as_deref())?
+            .canonicalize()
+            .map_err(|error| error.to_string())?;
+        let target = match to.as_deref() {
+            Some(account) => prepare_account_home(&app, "codex", account)?,
+            None => provider_home(&app, "codex", None)?,
+        };
+        let mut first = true;
+        loop {
+            path = path.canonicalize().map_err(|error| error.to_string())?;
+            let link = target.join(
+                path.strip_prefix(&source)
+                    .map_err(|_| "The conversation is outside its Codex home")?,
+            );
+            let parent = link.parent().ok_or("Invalid Codex conversation path")?;
+            fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+            // The thread's own file replaces an older copy; an earlier rollout already there is the same file.
+            if first || !link.exists() {
+                let temporary = parent.join(format!(".lite-{}", uuid::Uuid::new_v4()));
+                fs::hard_link(&path, &temporary)
+                    .and_then(|()| fs::rename(&temporary, &link))
+                    .map_err(|error| {
+                        format!("Could not link the conversation into the other account: {error}")
+                    })?;
+                let _ = fs::remove_file(&temporary);
+            }
+            let mut line = String::new();
+            BufReader::new(fs::File::open(&path).map_err(|error| error.to_string())?)
+                .take(MAX_FILE_BYTES)
+                .read_line(&mut line)
+                .map_err(|error| error.to_string())?;
+            let Some(base) = serde_json::from_str::<serde_json::Value>(&line)
+                .ok()
+                .and_then(|record| {
+                    record["payload"]["history_base"]["thread_id"]
+                        .as_str()
+                        .map(|id| format!("-{id}.jsonl"))
+                })
+            else {
+                return Ok(None);
+            };
+            path = codex_rollout(&source, &base)
+                .ok_or("An earlier part of this Codex conversation is missing")?;
+            first = false;
+        }
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+// Codex files rollouts under sessions/ by date, and archived ones under archived_sessions/.
+fn codex_rollout(home: &Path, suffix: &str) -> Option<PathBuf> {
+    fn find(directory: &Path, suffix: &str) -> Option<PathBuf> {
+        fs::read_dir(directory).ok()?.flatten().find_map(|entry| {
+            let path = entry.path();
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if entry.file_type().ok()?.is_dir() {
+                find(&path, suffix)
+            } else {
+                (name.starts_with("rollout-") && name.ends_with(suffix)).then_some(path)
+            }
+        })
+    }
+    ["sessions", "archived_sessions"]
+        .iter()
+        .find_map(|directory| find(&home.join(directory), suffix))
+}
+
 fn stop_codex_server(server: &CodexServer) {
     let Ok(mut server) = server.0.lock() else {
         return;
@@ -9231,6 +9332,7 @@ pub fn run() {
             record_codex_session,
             record_antigravity_session,
             fork_source,
+            carry_conversation,
             write_session,
             watch_shell_agent,
             agent_shells,

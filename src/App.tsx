@@ -106,7 +106,7 @@ import { Toaster, toast } from "@/components/ui/toast";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
 import { clearInspectorCache, Inspector, rememberGitHubReferences, SearchInput, unsavedFile } from "@/inspector";
 import { including, without } from "@/lib/utils";
-import { CODEX_CHOICES, DEFAULT_CHOICES, NewSessionDialog } from "@/new-session-dialog";
+import { AccountMenu, CODEX_CHOICES, DEFAULT_CHOICES, NewSessionDialog } from "@/new-session-dialog";
 import {
   appendOutput,
   clearOutput,
@@ -117,7 +117,15 @@ import {
   syncTerminalTheme,
   writeSession,
 } from "@/output-store";
-import { finishSignIn, type ProviderAuth, providerName } from "@/provider-auth";
+import {
+  type AccountRow,
+  finishSignIn,
+  newAccount,
+  type ProviderAuth,
+  providerName,
+  readProviderAuth,
+  useAccounts,
+} from "@/provider-auth";
 import { SettingsDialog } from "@/settings-dialog";
 import {
   eventCombo,
@@ -1888,6 +1896,9 @@ function App() {
   const inspectorSignIn = useCallback((target: SignInTarget) => signInRef.current(target), []);
   const openRef = useRef<(session: Session) => void>(() => {});
   const recoverRef = useRef<(session: Session) => Promise<void>>(() => Promise.resolve());
+  // Who each account is signed in as, read when a session's account menu opens.
+  const [accountAuth, setAccountAuth] = useState<ProviderAuth[]>();
+  const accounts = useAccounts(accountAuth);
   // Stable handlers, so the inspector — which reads nothing of the per-chunk working and attention
   // state — is not redrawn, file tree and all, on every burst of output.
   const expandInspector = useCallback(
@@ -2680,6 +2691,32 @@ function App() {
   }
   recoverRef.current = recoverSession;
 
+  // Another account takes over this session alone, and the others keep theirs. The conversation moves once
+  // the old process stops writing it; if it cannot, the session resumes on its own account.
+  function switchAccount(session: Session, { name, label }: AccountRow) {
+    return restartSession(session, true, false, async (stopped) => {
+      try {
+        const conversation = await invoke<string | null>("carry_conversation", {
+          sessionId: stopped.id,
+          agent: stopped.agent,
+          from: stopped.account ?? null,
+          to: name || null,
+        });
+        const accountLabel = label && label !== name ? label : undefined;
+        return {
+          ...stopped,
+          account: name || undefined,
+          accountLabel,
+          providerSessionId: conversation ?? stopped.providerSessionId,
+        };
+      } catch (reason) {
+        // A toast outlasts the relaunch, which clears the error line.
+        toast.add({ title: "Could not switch accounts", description: String(reason), type: "error" });
+        return stopped;
+      }
+    });
+  }
+
   // Opening the app, or coming back to an idle session, brings its provider process back on its own.
   useEffect(() => {
     if (!selected || selected.mode || selected.running || selectedStarting || resumed.current === selected.id) return;
@@ -2871,14 +2908,20 @@ function App() {
 
   // Restarting replaces the provider process and resumes the same conversation, so changed settings and
   // an updated CLI take effect without the session losing its place.
-  async function restartSession(session: Session, select = true, recovered = false) {
+  // prepare receives the stopped session once its process exits and returns the session to launch.
+  async function restartSession(
+    session: Session,
+    select = true,
+    recovered = false,
+    prepare = (stopped: Session) => Promise.resolve(stopped),
+  ) {
     // A close in flight owns this session's fate: restarting now would inherit a worktree the
     // close dialog is about to take away.
     const recovering = recoveries.current.get(session.id);
     if (recovering) {
       const restart = () => {
         const current = sessionsRef.current.find((item) => item.id === session.id);
-        if (current) void restartSession(current, select, true);
+        if (current) void restartSession(current, select, true, prepare);
       };
       void recovering.then(restart, restart);
       return;
@@ -2906,7 +2949,7 @@ function App() {
     setWorking((current) => without(current, session.id));
     // The resumed process draws its conversation again, so the old output is not replayed above it.
     resetOutput(session.id);
-    const stopped = { ...session, running: false };
+    const stopped = await prepare({ ...session, running: false });
     flushSync(() => setSessions((current) => current.map((item) => (item.id === session.id ? stopped : item))));
     await launch(stopped, true);
   }
@@ -3746,6 +3789,31 @@ function App() {
                         className="absolute top-2 right-2 z-20 hidden items-center gap-0.5 rounded-lg bg-background/90 p-0.5 text-muted-foreground shadow-sm group-hover/terminal:inline-flex group-focus-within/terminal:inline-flex"
                         onMouseDown={(event) => event.preventDefault()}
                       >
+                        {!selected.host &&
+                        !selected.mode &&
+                        (selected.agent === "claude" ||
+                          (selected.agent === "codex" && (selected.provider ?? "openai") === "openai")) ? (
+                          <AccountMenu
+                            agent={selected.agent}
+                            rows={accounts(selected.agent).rows}
+                            value={
+                              accounts(selected.agent).rows.find((row) => row.group.includes(selected.account ?? ""))
+                                ?.name ?? ""
+                            }
+                            auth={accountAuth}
+                            variant="ghost"
+                            disabled={selectedStarting}
+                            onOpenChange={(open) => {
+                              if (open) void readProviderAuth().then(setAccountAuth, () => {});
+                            }}
+                            onPick={(account) => {
+                              const row = accounts(selected.agent).rows.find((item) => item.name === account);
+                              if (row) void switchAccount(selected, row);
+                            }}
+                            onAdd={() => void signIn(newAccount(selected.agent as "claude" | "codex"))}
+                            onManage={openAccounts}
+                          />
+                        ) : null}
                         <ActionIconButton
                           size="icon-sm"
                           tooltip="Find in terminal"
