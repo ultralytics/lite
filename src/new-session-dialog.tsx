@@ -325,7 +325,7 @@ export function NewSessionDialog({
   const [selectedName, setSelectedName] = useState("");
   // The provider whose missing API key the user is supplying.
   const [keyFor, setKeyFor] = useState<KeyProvider>();
-  const searchRef = useRef<HTMLInputElement>(null);
+  const placeRef = useRef<HTMLInputElement>(null);
   // The folders Lite's local sessions ran in, recently or now, which GitHub's list is matched against for
   // existing clones.
   const knownRef = useRef<string[]>([]);
@@ -335,7 +335,6 @@ export function NewSessionDialog({
       ...sessions.flatMap((session) => (session.host || session.mode ? [] : [session.repo ?? session.cwd])),
     ]),
   ];
-  const folderRef = useRef<HTMLInputElement>(null);
   const [folderProbes, setFolderProbes] = useState<Record<string, DirectoryProbe | null>>({});
   const codexChoice = CODEX_CHOICES.find((option) => option.id === codexId) ?? CODEX_CHOICES[0];
   const harnessChoice = (agent: Agent) =>
@@ -882,12 +881,12 @@ export function NewSessionDialog({
   // A picked folder fills the field, which keeps the focus so the arrow keys and Enter still work there.
   function pickFolder(place: string) {
     setPath(place);
-    folderRef.current?.focus({ preventScroll: true });
+    placeRef.current?.focus({ preventScroll: true });
   }
 
   function removeRecent(place: string) {
     onRemoveRecent(place);
-    (source === "github" ? searchRef : folderRef).current?.focus({ preventScroll: true });
+    placeRef.current?.focus({ preventScroll: true });
   }
 
   const worktreeHere = worktreeOn && (source === "github" || (source === "local" && Boolean(repo)));
@@ -1071,6 +1070,7 @@ export function NewSessionDialog({
             agent={agent}
             rows={rows}
             value={account ?? ""}
+            finalFocus={placeRef}
             auth={auth}
             remote={remote}
             disabled={busy || (!remote && !state?.available)}
@@ -1212,7 +1212,7 @@ export function NewSessionDialog({
   return (
     <Dialog open={isOpen && !signingIn} onOpenChange={changeOpen}>
       <DialogContent
-        initialFocus={() => searchRef.current ?? folderRef.current ?? true}
+        initialFocus={() => placeRef.current ?? true}
         // A successful launch hands focus to the terminal. Only cancellation returns it to the opener.
         finalFocus={!launching || Boolean(launching.error)}
         showCloseButton={!card || Boolean(launching?.error)}
@@ -1285,7 +1285,7 @@ export function NewSessionDialog({
                   <>
                     <SearchInput
                       className="px-3 pb-1"
-                      inputRef={searchRef}
+                      inputRef={placeRef}
                       value={query}
                       placeholder="Search your repositories and GitHub…"
                       onKeyDown={moveSelection}
@@ -1320,7 +1320,7 @@ export function NewSessionDialog({
                                     disabled={busy}
                                     onClick={() => {
                                       setSelectedName(fullName(repository));
-                                      searchRef.current?.focus();
+                                      placeRef.current?.focus();
                                     }}
                                     className={cn(pickRow(active, confirmed), group.label === "Recent" && "pr-11")}
                                   >
@@ -1425,7 +1425,7 @@ export function NewSessionDialog({
                     <div className="flex gap-2">
                       <div className="relative min-w-0 flex-1">
                         <Input
-                          ref={folderRef}
+                          ref={placeRef}
                           id="project-folder"
                           value={path}
                           className={`pr-8 font-mono ${folder === "directory" ? "border-success focus-visible:border-success focus-visible:ring-success/20" : folder === "missing" ? "border-amber-500 focus-visible:border-amber-500 focus-visible:ring-amber-500/20" : ""}`}
@@ -1783,6 +1783,7 @@ export function AccountMenu({
   remote = false,
   disabled,
   variant = "outline",
+  finalFocus,
   onOpenChange,
   onPick,
   onAdd,
@@ -1795,6 +1796,7 @@ export function AccountMenu({
   remote?: boolean;
   disabled?: boolean;
   variant?: "outline" | "ghost";
+  finalFocus: React.ComponentProps<typeof DropdownMenuContent>["finalFocus"];
   onOpenChange?: (open: boolean) => void;
   onPick: (account: string) => void;
   onAdd: () => void;
@@ -1804,19 +1806,18 @@ export function AccountMenu({
     <DropdownMenu onOpenChange={onOpenChange}>
       <DropdownMenuTrigger
         render={
-          <Button
-            type="button"
+          <ActionIconButton
+            tooltip="Switch account"
             variant={variant}
             size="icon-sm"
             aria-label={`${agentLabel(agent)} account`}
-            title="Switch account"
             disabled={disabled}
           >
             <UserRound />
-          </Button>
+          </ActionIconButton>
         }
       />
-      <DropdownMenuContent align="end" className="w-72">
+      <DropdownMenuContent align="end" className="w-72" finalFocus={finalFocus}>
         <DropdownMenuGroup>
           <DropdownMenuLabel>Account</DropdownMenuLabel>
           <DropdownMenuRadioGroup value={value} onValueChange={(account) => onPick(account as string)}>

@@ -452,9 +452,10 @@ function menuContext(target: EventTarget | null, terminalMenu: TerminalMenu | nu
   if (revert) return { ...EMPTY_MENU_CONTEXT, revert };
   // The terminal and the file viewer each zoom their own type, so the menu offers whichever owns the click.
   const zoom = target.closest<HTMLElement>("[data-context-zoom], [data-zoom-panel]");
-  const pane = !editable && zoom?.hasAttribute("data-context-zoom") ? terminalMenu?.() : undefined;
-  const selectedText = pane
-    ? pane.selection.text
+  const pane = !editable && zoom?.hasAttribute("data-context-zoom") ? terminalMenu : null;
+  const selection = pane?.selection();
+  const selectedText = selection
+    ? selection.text
     : editable instanceof HTMLInputElement || editable instanceof HTMLTextAreaElement
       ? inputSelection(editable)
       : (window.getSelection()?.toString() ?? "");
@@ -473,7 +474,7 @@ function menuContext(target: EventTarget | null, terminalMenu: TerminalMenu | nu
     terminal: pane?.terminal ?? null,
     refresh: surface?.querySelector<HTMLButtonElement>("[data-context-refresh]") ?? null,
     revert: null,
-    selectedHtml: pane?.selection.html,
+    selectedHtml: selection?.html,
     selectedText,
     sessionId: session?.dataset.contextSession ?? "",
     url: link instanceof HTMLAnchorElement ? link.href : (link?.dataset.contextUrl ?? ""),
@@ -3794,7 +3795,7 @@ function App() {
                     {selected.running || selectedStarting ? (
                       <fieldset
                         aria-label="Session actions"
-                        className="absolute top-2 right-2 z-20 hidden items-center gap-0.5 rounded-lg bg-background/90 p-0.5 text-muted-foreground shadow-sm group-hover/terminal:inline-flex group-focus-within/terminal:inline-flex"
+                        className="absolute top-2 right-2 z-20 hidden items-center gap-0.5 rounded-lg bg-background/90 p-0.5 text-muted-foreground shadow-sm group-hover/terminal:inline-flex group-focus-within/terminal:inline-flex has-aria-expanded:inline-flex"
                         onMouseDown={(event) => event.preventDefault()}
                       >
                         {!selected.host &&
@@ -3809,6 +3810,7 @@ function App() {
                                 ?.name ?? ""
                             }
                             auth={accountAuth}
+                            finalFocus={settingsOpen ? false : () => terminalMenu.current?.terminal.textarea}
                             variant="ghost"
                             disabled={selectedStarting}
                             onOpenChange={(open) => {

@@ -518,7 +518,7 @@ export function terminalSelection(terminal: Terminal, agent: Agent): { text: str
 
 const FONT_FAMILY = "ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace";
 
-export type TerminalMenu = () => { terminal: Terminal; selection: ReturnType<typeof terminalSelection> };
+export type TerminalMenu = { terminal: Terminal; selection: () => ReturnType<typeof terminalSelection> };
 
 export function TerminalView({
   menu,
@@ -817,7 +817,7 @@ export function TerminalView({
     if (!active || !terminal) return;
     terminal.focus();
     // Snapshot the selection when the menu opens, before a live program can redraw it.
-    menu.current = () => ({ terminal, selection: terminalSelection(terminal, agentRef.current) });
+    menu.current = { terminal, selection: () => terminalSelection(terminal, agentRef.current) };
 
     // Panel and app shortcuts run first. Moving focus on keydown lets the webview deliver the
     // original text input to xterm, including the first character and keyboard composition.
