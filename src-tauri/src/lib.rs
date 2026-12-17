@@ -5939,7 +5939,7 @@ async fn open_setup_docs(agent: String, provider: Option<String>) -> Result<(), 
     open_external(url)
 }
 
-// Only clicks resolve paths. Files return to Lite's editor; directories and URLs open externally.
+// Only SSH paths return to Lite's editor. The system opens local files, directories and web links.
 #[tauri::command]
 async fn open_url(
     url: String,
@@ -5983,19 +5983,6 @@ async fn open_url(
             fs::canonicalize(path).map_err(|error| format!("Could not open the path: {error}"))?;
         if !path.is_file() && !path.is_dir() {
             return Err("The link must name a file or directory".into());
-        }
-        // Only text the sidebar shows opens there; pages and other files open in their own app.
-        let mut bytes = Vec::new();
-        if path.is_file()
-            && !path.extension().is_some_and(|extension| {
-                extension.eq_ignore_ascii_case("html") || extension.eq_ignore_ascii_case("htm")
-            })
-            && fs::File::open(&path)
-                .and_then(|file| file.take(MAX_FILE_BYTES + 1).read_to_end(&mut bytes))
-                .is_ok()
-            && file_text(bytes).is_ok()
-        {
-            return Ok(Some(path_text(&path)));
         }
         // Pass paths directly to Explorer on Windows, never through cmd.exe.
         #[cfg(target_os = "windows")]
