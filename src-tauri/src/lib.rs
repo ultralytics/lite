@@ -5234,6 +5234,8 @@ fn agent_command<R: Runtime>(
             // Codex otherwise suppresses notifications while its terminal is focused and its automatic
             // method falls back to BEL for Lite's generic TERM. Keep the override local to this launch.
             command.args(CODEX_NOTIFICATION_ARGS);
+            // Show local link targets to the terminal instead of hiding them behind Codex sidebar previews.
+            command.args(["-c", "features.tui_workspace=false"]);
             // Providers are selected per launch so the user's default Codex provider stays untouched.
             if let Some(provider) = codex_provider(provider) {
                 let key = saved_api_key(app, agent, Some(provider.id)).is_some();

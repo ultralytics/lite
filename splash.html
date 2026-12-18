@@ -27,9 +27,8 @@
         display: grid;
         overflow: hidden;
         background:
-          radial-gradient(circle at 20% 50%, rgb(255 255 255 / 22%), transparent 32%),
-          linear-gradient(90deg, transparent, rgb(255 255 255 / 14%), transparent),
-          linear-gradient(105deg, #111f68 0%, #042aff 45%, #76ffd6 100%);
+          radial-gradient(ellipse 75% 125% at 108% 106%, #62f4db, transparent 73%),
+          linear-gradient(118deg, #111f68, #082fec 62%, #137fe5);
         color: white;
         font-family: "Geist Variable", sans-serif;
         user-select: none;
@@ -37,50 +36,37 @@
       main {
         display: flex;
         flex-direction: column;
-        justify-content: space-between;
-        padding: 32px 36px 28px;
+        padding: 27px 30px 24px;
       }
-      .logotype {
-        width: 174px;
-        height: auto;
+      img {
         filter: brightness(0) invert(1);
       }
       .content {
-        display: flex;
-        flex: 1;
-        flex-direction: column;
-        align-items: center;
-        justify-content: center;
-        text-align: center;
+        margin-block: auto;
       }
       h1 {
-        margin: 0 0 8px;
-        font-size: 38px;
+        margin: 0 0 11px -4px;
+        font-size: 73px;
+        font-weight: 285;
         line-height: 1;
-        letter-spacing: -0.035em;
+        letter-spacing: -0.042em;
       }
-      .description {
+      p {
         margin: 0;
-        color: rgb(255 255 255 / 78%);
+        color: rgb(255 255 255 / 94%);
         font-size: 14px;
+        font-weight: 380;
         line-height: 1.4;
       }
       .status {
         display: flex;
         align-items: center;
-        gap: 14px;
-        padding: 10px 12px;
-        border: 1px solid rgb(255 255 255 / 20%);
-        border-radius: 10px;
-        background: rgb(255 255 255 / 10%);
-        color: rgb(255 255 255 / 82%);
+        gap: 18px;
         font-size: 11px;
-        box-shadow: 0 8px 30px rgb(17 31 104 / 18%);
-        white-space: nowrap;
       }
       .track {
         flex: 1;
-        height: 3px;
+        height: 2px;
         overflow: hidden;
         border-radius: 999px;
         background: rgb(255 255 255 / 18%);
@@ -110,10 +96,10 @@
   </head>
   <body>
     <main role="status" aria-label="Lite is starting">
-      <img class="logotype" src="./src/assets/ultralytics-logotype.svg" alt="Ultralytics" />
+      <img width="128" height="23" src="./src/assets/ultralytics-logotype.svg" alt="Ultralytics" />
       <div class="content">
         <h1>Lite</h1>
-        <p class="description">A fast, local workspace for AI coding agents.</p>
+        <p>A fast, local workspace for AI coding agents.</p>
       </div>
       <div class="status">
         <span>Starting workspace…</span>

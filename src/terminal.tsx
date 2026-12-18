@@ -126,7 +126,7 @@ const SEQUENCES = /\x1b(?:[\]P][\s\S]*?(?:\x07|\x1b\\)|\[[\x30-\x3f]*[ -/]*[@-~]
 // biome-ignore lint/suspicious/noControlCharactersInRegex: a control sequence is defined by them
 const PARTIAL = /\x1b(?:[\]P](?:(?!\x07|\x1b\\)[\s\S])*|\[[\x30-\x3f]*[ -/]*|O)$/;
 
-// Paths need a separator or :line so names such as Node.js stay prose. Quoting permits spaces;
+// Paths need a separator, :line or an underlined filename so Node.js stays prose. Quoting permits spaces;
 // unquoted paths stop at prose punctuation. Never start inside a URL or a longer path. A lowercase
 // host such as example.com/page starts a web address, which keeps its query and fragment.
 const FILE_PATH =
@@ -207,12 +207,15 @@ function terminalLinks(
       const value = quoted ?? plain.replace(/\.+$/, "");
       const [path, embeddedLine] = value.split(/:(\d+)(?::\d+)?$/);
       const line = suffix ?? embeddedLine;
-      if (
-        (!/[\\/]/.test(path) && !(line && /(?<!\.)\.[A-Za-z]\w*$/.test(path))) ||
-        /^(?!file:)[a-z][a-z\d+.-]*:\/\//i.test(path)
-      )
-        continue;
       const start = index + (quote ? 1 : 0);
+      if (/^(?!file:)[a-z][a-z\d+.-]*:\/\//i.test(path)) continue;
+      if (!/[\\/]/.test(path)) {
+        if (!/(?<!\.)\.[A-Za-z]\w*$/.test(path)) continue;
+        if (!line) {
+          const { x, y } = point(base + start, false);
+          if (!rows[y - first - 1].line.getCell(x - 1, cell)?.isUnderline()) continue;
+        }
+      }
       const label = suffix ? part.slice(start, index + link.length) : value;
       add(
         base + start,
@@ -602,6 +605,7 @@ export function TerminalView({
     setScrolledUp(false);
 
     const openLink = (event: MouseEvent, url: string, line?: number) => {
+      if (event.button !== 0 && agentRef.current === "codex") return;
       event.preventDefault();
       void invoke<string | null>("open_url", { url, rootId: rootIdRef.current })
         .then((path) => {
@@ -638,6 +642,20 @@ export function TerminalView({
       provideLinks: (y, callback) => callback(terminalLinks(terminal, y, openLink)),
     });
     terminal.open(container);
+    // xterm activates links on the screen, then reports the same click to Codex at the terminal root.
+    const screen = terminal.element?.querySelector<HTMLElement>(".xterm-screen");
+    screen?.addEventListener("mousedown", (event) => {
+      if (
+        agentRef.current === "codex" &&
+        terminal.modes.mouseTrackingMode !== "none" &&
+        event.button === 0 &&
+        screen.classList.contains("xterm-cursor-pointer")
+      ) {
+        event.preventDefault();
+        event.stopPropagation();
+        terminal.focus();
+      }
+    });
     const scroll = terminal.onScroll((viewportY) => setScrolledUp(viewportY < terminal.buffer.active.baseY));
     const disconnectTerminalOutput = connectTerminalOutput(sessionId, () => renderedOutput(terminal));
     // The addon waits for output to go quiet before rebuilding its result map, which a live TUI may
