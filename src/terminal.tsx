@@ -452,7 +452,7 @@ function codexTable(terminal: Terminal, grid: Line[]) {
 // Paragraphs, nested lists, tables and links in the HTML that Slack and other rich editors paste.
 export function terminalSelection(terminal: Terminal, agent: Agent): { text: string; html?: string } {
   const text = terminal.getSelection();
-  if (!text || (agent !== "claude" && agent !== "codex" && agent !== "gemini")) return { text };
+  if (!text || agent === "shell") return { text };
   const lines = selectedLines(terminal, text);
   if (!lines.length) return { text };
   let html = "";

@@ -1757,8 +1757,6 @@ function RepositorySection({
 // What each session's panels last read, so a panel opens on it while it is read again.
 const usageCache = new Map<string, UsageSnapshot | null>();
 const gitStatusCache = new Map<string, { rootId: string; status: GitStatus | null }>();
-// Who each Claude account last said it is signed in as.
-const claudeIdentities = new Map<string | undefined, AccountIdentity | null>();
 
 export function clearInspectorCache(sessionId: string) {
   usageCache.delete(sessionId);
@@ -2114,26 +2112,7 @@ function UsagePanel({
   const [codexTier, setCodexTier] = useState<string>();
   const tier = session.agent === "codex" ? codexTier : usage?.serviceTier;
   const showTier = session.running && tier && !/^(standard|default|auto|fast off)$/i.test(tier);
-  // Who the account a Claude session's limits belong to is signed in as, asked each time the panel shows.
-  // The account's last answer stays up while the next is asked. A shell's own Claude may run on any
-  // account, so only a Claude session is asked.
-  const [known, setKnown] = useState(() => claudeIdentities.get(session.account));
-  const asksIdentity = session.agent === "claude" && !fromShell && !session.host;
-  const identity = asksIdentity && known !== undefined ? known : usage?.identity;
-  useEffect(() => {
-    if (!active || !asksIdentity) return;
-    let disposed = false;
-    const account = session.account;
-    void invoke<AccountIdentity | null>("claude_account", { account })
-      .then((next) => {
-        claudeIdentities.set(account, next);
-        if (!disposed) setKnown(next);
-      })
-      .catch(() => {});
-    return () => {
-      disposed = true;
-    };
-  }, [active, asksIdentity, session.account]);
+  const identity = usage?.identity;
 
   // Usage is read while it is visible, and again as the session works. A working agent redraws several
   // times a second, so a read follows the first output it has not covered by a fixed wait instead of waiting

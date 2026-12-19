@@ -55,6 +55,7 @@ const CODEX_NOTIFICATION_ARGS: [&str; 7] = [
     "-c",
     r#"tui.terminal_title=["session-id","thread","status","fast-mode"]"#,
 ];
+const AGENTS: [&str; 5] = ["claude", "codex", "gemini", "kimi", "qwen"];
 const SUPPORTED_KEYS: [&str; 8] = [
     "claude",
     "codex",
@@ -1001,6 +1002,19 @@ pub struct UsageSnapshot {
     windows: Vec<UsageWindow>,
     // The Claude conversation the snapshot came from, kept for `claude_launch_id`.
     conversation: Option<String>,
+}
+
+impl UsageSnapshot {
+    fn has_data(&self) -> bool {
+        self.model.is_some()
+            || self.service_tier.is_some()
+            || self.context_used_percent.is_some()
+            || self.context_tokens.is_some_and(|tokens| tokens > 0)
+            || self.cost_usd.is_some_and(|cost| cost > 0.0)
+            || self.lifetime_tokens.is_some()
+            || self.banked_resets.is_some()
+            || !self.windows.is_empty()
+    }
 }
 
 fn path_text(path: &Path) -> String {
@@ -3533,21 +3547,6 @@ fn ensure_codex_server(server: &CodexServer) -> Result<(), String> {
 
     #[cfg(windows)]
     {
-        let mut login = Command::new(codex_executable()?);
-        login.args(["login", "status"]);
-        if let Some(home) = &server.home {
-            login.env("CODEX_HOME", home);
-        }
-        if let Some(path) = user_path() {
-            login.env("PATH", path);
-        }
-        if !login
-            .status()
-            .map_err(|error| format!("Could not check Codex login: {error}"))?
-            .success()
-        {
-            return Err("Sign in once with `codex login`, then reopen this tab".into());
-        }
         let listener =
             std::net::TcpListener::bind("127.0.0.1:0").map_err(|error| error.to_string())?;
         server.endpoint = format!(
@@ -3796,11 +3795,7 @@ fn codex_usage<R: Runtime>(
 ) -> Result<UsageSnapshot, String> {
     let mut requests = Vec::new();
     if openai {
-        requests.extend([
-            (1, "account/rateLimits/read", serde_json::json!({})),
-            (2, "account/usage/read", serde_json::json!({})),
-            (4, "account/read", serde_json::json!({})),
-        ]);
+        requests.push((4, "account/read", serde_json::json!({})));
     }
     if let Some(thread_id) = thread_id {
         requests.push((
@@ -3810,7 +3805,22 @@ fn codex_usage<R: Runtime>(
         ));
     }
     let responses = with_codex_server(app, account, openai, |server| {
-        codex_requests(server, &requests)
+        let mut responses = codex_requests(server, &requests)?;
+        // Only a ChatGPT sign-in has plan limits; an API key still reads local thread context.
+        let has_plan = openai
+            && responses.get(&4).is_some_and(|response| {
+                matches!(codex_identity(response).0, Some(CliAuthMethod::Provider))
+            });
+        if has_plan {
+            responses.extend(codex_requests(
+                server,
+                &[
+                    (1, "account/rateLimits/read", serde_json::json!({})),
+                    (2, "account/usage/read", serde_json::json!({})),
+                ],
+            )?);
+        }
+        Ok(responses)
     })?;
     let rates = responses.get(&1);
     let summary = responses.get(&2);
@@ -4401,12 +4411,8 @@ fn refresh_user_path() {
 // returns None and leaves the warning in place, because a catalog Codex cannot parse would stop it from
 // starting.
 fn codex_catalog<R: Runtime>(app: &AppHandle<R>, provider: &CodexProvider) -> Option<PathBuf> {
-    let mut probe = Command::new(resolve_executable("codex")?);
+    let mut probe = agent_cli(app, "codex", None)?;
     probe.args(["debug", "models", "--bundled"]);
-    // The CLI is a Node launcher, so without the user PATH its shebang cannot find Node.
-    if let Some(path) = user_path() {
-        probe.env("PATH", path);
-    }
     let output = probe
         .output()
         .ok()
@@ -4779,19 +4785,6 @@ fn antigravity_limits<R: Runtime>(
     windows
 }
 
-// The usage panel names the account a session's limits belong to.
-#[tauri::command]
-async fn claude_account(
-    app: AppHandle,
-    account: Option<String>,
-) -> Result<Option<AccountIdentity>, String> {
-    tauri::async_runtime::spawn_blocking(move || {
-        claude_identity(&app, account.as_deref()).flatten()
-    })
-    .await
-    .map_err(|error| error.to_string())
-}
-
 #[derive(Clone, Copy, Serialize)]
 #[serde(rename_all = "camelCase")]
 enum CliAuthMethod {
@@ -4809,7 +4802,7 @@ fn key_hint(key: &str) -> String {
 }
 
 fn kimi_auth<R: Runtime>(app: &AppHandle<R>) -> Option<CliAuthMethod> {
-    let home = kimi_home(app).ok()?;
+    let home = provider_home(app, "kimi", None).ok()?;
     // Check only whether Kimi has stored its sign-in.
     if home.join("credentials/kimi-code.json").is_file() {
         return Some(CliAuthMethod::Provider);
@@ -4818,10 +4811,8 @@ fn kimi_auth<R: Runtime>(app: &AppHandle<R>) -> Option<CliAuthMethod> {
         return None;
     }
     // Ask the CLI for its public summary; its configuration and credentials stay its own.
-    let output = Command::new(resolve_executable("kimi")?)
+    let output = agent_cli(app, "kimi", None)?
         .args(["provider", "list"])
-        .env("PATH", user_path()?)
-        .stderr(Stdio::null())
         .output()
         .ok()?;
     (output.status.success()
@@ -4831,16 +4822,18 @@ fn kimi_auth<R: Runtime>(app: &AppHandle<R>) -> Option<CliAuthMethod> {
     .then_some(CliAuthMethod::Provider)
 }
 
+fn codex_provider_configured<R: Runtime>(app: &AppHandle<R>, provider: &CodexProvider) -> bool {
+    codex_profile_exists(app, provider.codex_key)
+        || codex_declares_provider(app, provider.codex_key)
+}
+
 fn cli_auth<R: Runtime>(app: &AppHandle<R>, name: &str) -> Option<CliAuthMethod> {
+    if let Some(provider) = codex_provider(Some(name)) {
+        return codex_provider_configured(app, &provider).then_some(CliAuthMethod::ApiKey);
+    }
     match name {
-        name if CODEX_PROVIDERS.iter().any(|provider| provider.id == name) => {
-            let provider = codex_provider(Some(name))?;
-            (codex_profile_exists(app, provider.codex_key)
-                || codex_declares_provider(app, provider.codex_key))
-            .then_some(CliAuthMethod::ApiKey)
-        }
         "kimi" => kimi_auth(app),
-        "qwen" => qwen_home(app)
+        "qwen" => provider_home(app, "qwen", None)
             .is_ok_and(|home| home.join("oauth_creds.json").is_file())
             .then_some(CliAuthMethod::Provider),
         _ => None,
@@ -5098,8 +5091,7 @@ fn session_arguments(launch: &SessionCommand<'_>) -> Result<Vec<String>, String>
 
 // Flags the user typed for a session, split as a shell would. A flag that takes control of which
 // conversation starts or resumes, or replaces the settings and title Lite reads usage and resume from,
-// is refused. Only Claude Code, Codex, and Antigravity CLI have those flags protected, so other agents
-// take none; a shell ignores the field.
+// is refused; a shell ignores the field.
 fn session_flags(agent: &str, flags: Option<&str>) -> Result<Vec<String>, String> {
     let Some(flags) = flags.filter(|_| agent != "shell") else {
         return Ok(Vec::new());
@@ -5112,9 +5104,9 @@ fn session_flags(agent: &str, flags: Option<&str>) -> Result<Vec<String>, String
         )
     };
     let refused = match agent {
-        "claude" | "gemini" => {
-            let (blocked, shorts): (&[&str], &[char]) = if agent == "claude" {
-                (
+        "claude" | "gemini" | "kimi" | "qwen" => {
+            let (blocked, shorts): (&[&str], &[char]) = match agent {
+                "claude" => (
                     &[
                         "--resume",
                         "-r",
@@ -5134,9 +5126,8 @@ fn session_flags(agent: &str, flags: Option<&str>) -> Result<Vec<String>, String
                         "--environment",
                     ],
                     &['c', 'r', 'w'],
-                )
-            } else {
-                (
+                ),
+                "gemini" => (
                     &[
                         "--conversation",
                         "--resume",
@@ -5147,7 +5138,22 @@ fn session_flags(agent: &str, flags: Option<&str>) -> Result<Vec<String>, String
                         "--gemini_dir",
                     ],
                     &['c', 'r'],
-                )
+                ),
+                "kimi" => (
+                    &[
+                        "--session",
+                        "-S",
+                        "--continue",
+                        "-c",
+                        "--agent",
+                        "--agent-file",
+                    ],
+                    &['S', 'c'],
+                ),
+                _ => (
+                    &["--resume", "-r", "--continue", "-c", "--session-id"],
+                    &['c', 'r'],
+                ),
             };
             flags.iter().find_map(|flag| {
                 if blocked.contains(&flag.split('=').next().unwrap_or_default()) {
@@ -5199,11 +5205,7 @@ fn session_flags(agent: &str, flags: Option<&str>) -> Result<Vec<String>, String
                 .map(conflict)
         }
         _ if flags.is_empty() => None,
-        _ => {
-            return Err(
-                "Flags are available for Claude Code, Codex, and Antigravity CLI only.".into(),
-            );
-        }
+        _ => return Err("Unknown session type".into()),
     };
     refused.map_or(Ok(flags), Err)
 }
@@ -5213,10 +5215,6 @@ fn session_flags(agent: &str, flags: Option<&str>) -> Result<Vec<String>, String
 #[tauri::command]
 fn check_session_flags(agent: String, flags: String) -> Result<(), String> {
     session_flags(&agent, Some(&flags)).map(drop)
-}
-
-fn codex_home<R: Runtime>(app: &AppHandle<R>) -> Result<PathBuf, String> {
-    provider_home(app, "codex", None)
 }
 
 // Whether Codex's own configuration states something, asked line by line so the file is never parsed
@@ -5233,7 +5231,7 @@ fn codex_config_states(path: &Path, stated: impl Fn(&str) -> bool) -> bool {
 }
 
 fn codex_declares_provider<R: Runtime>(app: &AppHandle<R>, provider: &str) -> bool {
-    let Ok(home) = codex_home(app) else {
+    let Ok(home) = provider_home(app, "codex", None) else {
         return false;
     };
     let header = format!("[model_providers.{provider}]");
@@ -5243,7 +5241,7 @@ fn codex_declares_provider<R: Runtime>(app: &AppHandle<R>, provider: &str) -> bo
 // A catalog is a replacement rather than a merge, so one the user configured is left to win. A profile
 // carries its catalog only for a launch that names it, so its file is asked only then.
 fn codex_declares_catalog<R: Runtime>(app: &AppHandle<R>, provider: &str, profile: bool) -> bool {
-    let Ok(home) = codex_home(app) else {
+    let Ok(home) = provider_home(app, "codex", None) else {
         return false;
     };
     std::iter::once(home.join("config.toml"))
@@ -5256,15 +5254,12 @@ fn codex_declares_catalog<R: Runtime>(app: &AppHandle<R>, provider: &str, profil
 }
 
 fn codex_profile_exists<R: Runtime>(app: &AppHandle<R>, provider: &str) -> bool {
-    codex_home(app).is_ok_and(|home| home.join(format!("{provider}.config.toml")).is_file())
-}
-
-fn qwen_home<R: Runtime>(app: &AppHandle<R>) -> Result<PathBuf, String> {
-    provider_home(app, "qwen", None)
+    provider_home(app, "codex", None)
+        .is_ok_and(|home| home.join(format!("{provider}.config.toml")).is_file())
 }
 
 fn qwen_session_path<R: Runtime>(app: &AppHandle<R>, session_id: &str) -> Option<PathBuf> {
-    let projects = qwen_home(app)
+    let projects = provider_home(app, "qwen", None)
         .and_then(|home| fs::read_dir(home.join("projects")).map_err(|error| error.to_string()))
         .ok()?;
     let expected = format!("{session_id}.jsonl");
@@ -5274,12 +5269,8 @@ fn qwen_session_path<R: Runtime>(app: &AppHandle<R>, session_id: &str) -> Option
     })
 }
 
-fn kimi_home<R: Runtime>(app: &AppHandle<R>) -> Result<PathBuf, String> {
-    provider_home(app, "kimi", None)
-}
-
 fn kimi_context<R: Runtime>(app: &AppHandle<R>, session_id: &str) -> Option<UsageSnapshot> {
-    let sessions = fs::read_dir(kimi_home(app).ok()?.join("sessions")).ok()?;
+    let sessions = fs::read_dir(provider_home(app, "kimi", None).ok()?.join("sessions")).ok()?;
     let path = sessions
         .flatten()
         .take(512)
@@ -5338,7 +5329,12 @@ fn kimi_context<R: Runtime>(app: &AppHandle<R>, session_id: &str) -> Option<Usag
 
 // Kimi groups sessions under an opaque per-directory key that its workspace index maps back to a path.
 fn kimi_workspace_key<R: Runtime>(app: &AppHandle<R>, cwd: &Path) -> Option<String> {
-    let bytes = fs::read(kimi_home(app).ok()?.join("workspaces.json")).ok()?;
+    let bytes = fs::read(
+        provider_home(app, "kimi", None)
+            .ok()?
+            .join("workspaces.json"),
+    )
+    .ok()?;
     let index: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
     index
         .get("workspaces")?
@@ -5360,7 +5356,7 @@ fn kimi_workspace_key<R: Runtime>(app: &AppHandle<R>, cwd: &Path) -> Option<Stri
 // it. A second tab there attaches to the same session until `/new` gives it one of its own to claim.
 fn kimi_current_session<R: Runtime>(app: &AppHandle<R>, cwd: &Path) -> Option<String> {
     let key = kimi_workspace_key(app, cwd)?;
-    let home = kimi_home(app).ok()?;
+    let home = provider_home(app, "kimi", None).ok()?;
     fs::read_dir(home.join("sessions").join(key))
         .ok()?
         .flatten()
@@ -5381,7 +5377,7 @@ fn kimi_session_ids<R: Runtime>(app: &AppHandle<R>, cwd: &Path) -> HashSet<Strin
     let Some(key) = kimi_workspace_key(app, cwd) else {
         return ids;
     };
-    let Ok(home) = kimi_home(app) else {
+    let Ok(home) = provider_home(app, "kimi", None) else {
         return ids;
     };
     let Ok(sessions) = fs::read_dir(home.join("sessions").join(key)) else {
@@ -5519,10 +5515,12 @@ fn agent_command<R: Runtime>(
                         .replace('\\', "\\\\")
                         .replace('"', "\\\"")
                 });
+                // Resuming a saved thread keeps any model or effort switched in-session.
+                let resuming = launch.resume && launch.provider_session_id.is_some();
                 if profile {
                     // A model chosen for this session overrides the profile's default without changing it.
                     command.args(["--profile", provider.codex_key]);
-                    if model_selected {
+                    if model_selected && !resuming {
                         command.args(["-c", &format!("model=\"{model}\"")]);
                     }
                 } else {
@@ -5551,12 +5549,14 @@ fn agent_command<R: Runtime>(
                         }
                     }
                     command.args(["-c", &format!("model_provider=\"{}\"", provider.codex_key)]);
-                    command.args(["-c", &format!("model=\"{model}\"")]);
+                    if !resuming {
+                        command.args(["-c", &format!("model=\"{model}\"")]);
+                    }
                 }
                 if let Some(catalog) = catalog {
                     command.args(["-c", &format!("model_catalog_json=\"{catalog}\"")]);
                 }
-                if let Some(reasoning_effort) = reasoning_effort {
+                if !resuming && let Some(reasoning_effort) = reasoning_effort {
                     command.args([
                         "-c",
                         &format!("model_reasoning_effort=\"{reasoning_effort}\""),
@@ -5683,8 +5683,7 @@ async fn agent_availability<R: Runtime>(
         && let Some(codex_provider) = codex_provider(provider.as_deref())
     {
         let configured = saved_api_key(&app, &agent, provider.as_deref()).is_some()
-            || codex_profile_exists(&app, codex_provider.codex_key)
-            || codex_declares_provider(&app, codex_provider.codex_key);
+            || codex_provider_configured(&app, &codex_provider);
         return Ok(Availability {
             available: configured,
             installable: false,
@@ -6991,7 +6990,7 @@ async fn spawn_session<R: Runtime>(
 }
 
 fn is_agent_process(process: &sysinfo::Process, agent: &str) -> bool {
-    let executable_name = if agent == "gemini" { "agy" } else { agent };
+    let executable_name = agent_executable(agent).unwrap_or(agent);
     let name = process.name().to_string_lossy().to_ascii_lowercase();
     if name.strip_suffix(".exe").unwrap_or(&name) == executable_name {
         return true;
@@ -7071,9 +7070,7 @@ async fn agent_shells(sessions: State<'_, Sessions>, session_id: String) -> Resu
                 .parent()
                 .and_then(|parent| system.process(parent))
                 .is_some_and(|parent| {
-                    ["claude", "codex", "gemini", "kimi", "qwen"]
-                        .iter()
-                        .any(|agent| is_agent_process(parent, agent))
+                    AGENTS.iter().any(|agent| is_agent_process(parent, agent))
                         && std::iter::successors(Some(parent.pid()), |pid| {
                             system.process(*pid)?.parent()
                         })
@@ -7093,10 +7090,7 @@ fn watch_shell_agent<R: Runtime>(
     session_id: String,
     agent: String,
 ) -> Result<(), String> {
-    if !matches!(
-        agent.as_str(),
-        "claude" | "codex" | "gemini" | "kimi" | "qwen"
-    ) {
+    if !AGENTS.contains(&agent.as_str()) {
         return Err("Unknown agent".into());
     }
     let (root, alive, agent_watch, agent_processes) = {
@@ -9132,34 +9126,37 @@ async fn read_usage<R: Runtime>(
         None
     };
     tauri::async_runtime::spawn_blocking(move || {
+        // A Lite-saved API key on the default account replaces subscription sign-in for usage and identity.
+        let uses_account = account.is_some() || saved_api_key(&app, &agent, None).is_none();
         match agent.as_str() {
             "claude" | "gemini" => {
                 // Asking Claude can take a second, so it comes before this session's snapshot is read:
                 // a read that waited then never returns older numbers than one that answered before it.
-                if agent == "claude" {
+                if agent == "claude" && uses_account {
                     refresh_claude_usage(&app, account.as_deref());
                 }
                 let directory = usage_directory(&app, &agent, account.as_deref())?;
                 let path = directory.join(format!("usage-{session_id}.json"));
+                let shell_pids = shell_agent
+                    .as_ref()
+                    .and_then(|processes| processes.lock().ok().map(|pids| pids.clone()))
+                    .unwrap_or_default();
                 let mut usage = match fs::read(path) {
                     Ok(bytes) => {
                         serde_json::from_slice(&bytes).map_err(|error| error.to_string())?
                     }
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => shell_agent
-                        .and_then(|processes| {
-                            let processes = processes.lock().ok()?.clone();
-                            claude_shell_context(&app, &processes)
-                        })
-                        .unwrap_or_default(),
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                        claude_shell_context(&app, &shell_pids).unwrap_or_default()
+                    }
                     Err(error) => return Err(error.to_string()),
                 };
                 // Account limits are account-wide, while context and cost belong to this session.
-                if agent == "claude" {
+                if agent == "claude" && uses_account {
                     usage.windows = claude_limits(&app, account.as_deref());
-                } else if agent == "gemini"
-                    && usage.windows.is_empty()
-                    && (account.is_some() || saved_api_key(&app, "gemini", None).is_none())
-                {
+                    if shell_pids.is_empty() && usage.identity.is_none() {
+                        usage.identity = claude_identity(&app, account.as_deref()).flatten();
+                    }
+                } else if agent == "gemini" && usage.windows.is_empty() && uses_account {
                     usage.windows = antigravity_limits(&app, account.as_deref(), false);
                 }
                 let now = SystemTime::now()
@@ -9168,28 +9165,21 @@ async fn read_usage<R: Runtime>(
                 usage
                     .windows
                     .retain(|window| window.resets_at.is_none_or(|reset| reset > now));
-                Ok((usage.model.is_some()
-                    || usage.service_tier.is_some()
-                    || usage.context_used_percent.is_some()
-                    || usage.context_tokens.is_some_and(|tokens| tokens > 0)
-                    || usage.cost_usd.is_some_and(|cost| cost > 0.0)
-                    || !usage.windows.is_empty())
-                .then_some(usage))
+                Ok(usage.has_data().then_some(usage))
             }
             "codex" => {
-                // Custom providers have local thread context but do not bill OpenAI, so omit only the
-                // account requests rather than omitting the whole session.
-                let openai = codex_provider(provider.as_deref()).is_none();
+                // Custom providers and API-key sessions have local thread context without OpenAI plan limits.
+                let openai = codex_provider(provider.as_deref()).is_none() && uses_account;
                 if !openai && provider_session_id.is_none() {
                     return Ok(None);
                 }
-                codex_usage(
+                let usage = codex_usage(
                     &app,
                     provider_session_id.as_deref(),
                     openai,
                     account.as_deref(),
-                )
-                .map(Some)
+                )?;
+                Ok(usage.has_data().then_some(usage))
             }
             "qwen" => Ok(qwen_session_path(&app, &session_id).and_then(|path| qwen_context(&path))),
             "kimi" => Ok(provider_session_id
@@ -9624,7 +9614,6 @@ pub fn run() {
             open_directory,
             reveal_entry,
             provider_auth,
-            claude_account,
             save_api_key,
             delete_api_key,
             notifications_supported,
