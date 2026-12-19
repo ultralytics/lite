@@ -2391,14 +2391,19 @@ fn wait_with_timeout(
     }
 }
 
-fn refresh_claude_usage<R: Runtime>(app: &AppHandle<R>, account: Option<&str>) -> Option<()> {
+fn refresh_claude_usage<R: Runtime>(
+    app: &AppHandle<R>,
+    account: Option<&str>,
+    fresh: bool,
+) -> Option<()> {
     static ASKED: Mutex<BTreeMap<Option<String>, Instant>> = Mutex::new(BTreeMap::new());
     {
         let mut asked = ASKED.lock().ok()?;
         let account = account.map(str::to_owned);
-        if asked
-            .get(&account)
-            .is_some_and(|asked| asked.elapsed() < Duration::from_secs(60))
+        if !fresh
+            && asked
+                .get(&account)
+                .is_some_and(|asked| asked.elapsed() < Duration::from_secs(60))
         {
             return None;
         }
@@ -4627,7 +4632,7 @@ fn write_api_keys<R: Runtime>(
 }
 
 // One email can sign in to several workspaces.
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct AccountIdentity {
     email: Option<String>,
@@ -4665,13 +4670,24 @@ fn agent_cli<R: Runtime>(
 fn claude_identity<R: Runtime>(
     app: &AppHandle<R>,
     account: Option<&str>,
+    fresh: bool,
 ) -> Option<Option<AccountIdentity>> {
+    static CACHE: Mutex<BTreeMap<Option<String>, (Instant, Option<Option<AccountIdentity>>)>> =
+        Mutex::new(BTreeMap::new());
+    let key = account.map(str::to_owned);
+    if !fresh
+        && let Ok(cache) = CACHE.lock()
+        && let Some((at, cached)) = cache.get(&key)
+        && at.elapsed() < Duration::from_secs(60)
+    {
+        return cached.clone();
+    }
     let mut command = agent_cli(app, "claude", account)?;
     command.args(["auth", "status", "--json"]);
     // Signed out exits with an error, still printing the same summary.
     let status: serde_json::Value = serde_json::from_slice(&command.output().ok()?.stdout).ok()?;
     let text = |key: &str| status[key].as_str().map(str::to_owned);
-    (status["loggedIn"] == true).then(|| {
+    let identity = (status["loggedIn"] == true).then(|| {
         let plan = text("subscriptionType");
         // On a personal Claude plan orgName repeats the user's name.
         let organization = match plan.as_deref() {
@@ -4683,7 +4699,11 @@ fn claude_identity<R: Runtime>(
             organization,
             plan,
         })
-    })
+    });
+    if let Ok(mut cache) = CACHE.lock() {
+        cache.insert(key, (Instant::now(), identity.clone()));
+    }
+    identity
 }
 
 fn codex_identity(
@@ -4740,19 +4760,30 @@ fn antigravity_limits<R: Runtime>(
     app: &AppHandle<R>,
     account: Option<&str>,
     fresh: bool,
+    newer_than: Option<SystemTime>,
 ) -> Vec<UsageWindow> {
-    static CACHE: Mutex<BTreeMap<Option<String>, (Instant, Vec<UsageWindow>)>> =
+    static CACHE: Mutex<BTreeMap<Option<String>, (Instant, SystemTime, Vec<UsageWindow>)>> =
         Mutex::new(BTreeMap::new());
     let key = account.map(str::to_owned);
     if let Ok(mut cache) = CACHE.lock() {
+        if let Some(since) = newer_than {
+            return cache
+                .get(&key)
+                .filter(|(_, fetched, _)| *fetched > since)
+                .map(|(_, _, w)| w.clone())
+                .unwrap_or_default();
+        }
         if !fresh
-            && let Some((at, w)) = cache.get(&key)
+            && let Some((at, _, w)) = cache.get(&key)
             && at.elapsed() < Duration::from_secs(60)
         {
             return w.clone();
         }
-        let existing = cache.get(&key).map(|(_, w)| w.clone()).unwrap_or_default();
-        cache.insert(key.clone(), (Instant::now(), existing));
+        let existing = cache
+            .get(&key)
+            .map(|(_, fetched, w)| (*fetched, w.clone()))
+            .unwrap_or((SystemTime::UNIX_EPOCH, Vec::new()));
+        cache.insert(key.clone(), (Instant::now(), existing.0, existing.1));
     }
     let Some(mut child) = agent_cli(app, "gemini", account).and_then(|mut c| {
         c.args(["usage", "--json"])
@@ -4779,8 +4810,10 @@ fn antigravity_limits<R: Runtime>(
             antigravity_quota_window(b["id"].as_str()?, &b, resets_at)
         })
         .collect::<Vec<_>>();
-    if let Ok(mut cache) = CACHE.lock() {
-        cache.insert(key, (Instant::now(), windows.clone()));
+    if !windows.is_empty()
+        && let Ok(mut cache) = CACHE.lock()
+    {
+        cache.insert(key, (Instant::now(), SystemTime::now(), windows.clone()));
     }
     windows
 }
@@ -4871,7 +4904,7 @@ async fn provider_auth<R: Runtime>(
                 .filter(|_| account.is_none())
                 .map(|key| key_hint(key));
             let ((cli_auth_method, identity), week) = if name == "claude" {
-                let identity = claude_identity(&app, account.as_deref());
+                let identity = claude_identity(&app, account.as_deref(), true);
                 (
                     (
                         identity.is_some().then_some(CliAuthMethod::Provider),
@@ -4911,7 +4944,7 @@ async fn provider_auth<R: Runtime>(
                 let identity = antigravity_identity(&app, account.as_deref());
                 let week = (hint.is_none() && identity.is_some())
                     .then(|| {
-                        let windows = antigravity_limits(&app, account.as_deref(), true);
+                        let windows = antigravity_limits(&app, account.as_deref(), true, None);
                         windows
                             .iter()
                             .find(|window| window.label == "Gemini · Week")
@@ -5143,12 +5176,17 @@ fn session_flags(agent: &str, flags: Option<&str>) -> Result<Vec<String>, String
                     &[
                         "--session",
                         "-S",
+                        "--resume",
+                        "-r",
                         "--continue",
                         "-c",
+                        "-C",
+                        "--work-dir",
+                        "-w",
                         "--agent",
                         "--agent-file",
                     ],
-                    &['S', 'c'],
+                    &['S', 'c', 'C', 'r', 'w'],
                 ),
                 _ => (
                     &["--resume", "-r", "--continue", "-c", "--session-id"],
@@ -5515,8 +5553,10 @@ fn agent_command<R: Runtime>(
                         .replace('\\', "\\\\")
                         .replace('"', "\\\"")
                 });
-                // Resuming a saved thread keeps any model or effort switched in-session.
-                let resuming = launch.resume && launch.provider_session_id.is_some();
+                // Resuming, picking, or forking a saved thread keeps any model or effort switched in-session.
+                let resuming = (launch.resume && launch.provider_session_id.is_some())
+                    || launch.pick
+                    || launch.fork.is_some();
                 if profile {
                     // A model chosen for this session overrides the profile's default without changing it.
                     command.args(["--profile", provider.codex_key]);
@@ -9105,10 +9145,12 @@ async fn read_usage<R: Runtime>(
     account: Option<String>,
     session_id: String,
     host: Option<String>,
+    fresh: Option<bool>,
 ) -> Result<Option<UsageSnapshot>, String> {
     if host.is_some() {
         return Ok(None);
     }
+    let fresh = fresh.unwrap_or(false);
     let provider_session_id = if agent == "codex" || agent == "kimi" {
         provider_sessions.get(&session_id)?
     } else {
@@ -9133,7 +9175,7 @@ async fn read_usage<R: Runtime>(
                 // Asking Claude can take a second, so it comes before this session's snapshot is read:
                 // a read that waited then never returns older numbers than one that answered before it.
                 if agent == "claude" && uses_account {
-                    refresh_claude_usage(&app, account.as_deref());
+                    refresh_claude_usage(&app, account.as_deref(), fresh);
                 }
                 let directory = usage_directory(&app, &agent, account.as_deref())?;
                 let path = directory.join(format!("usage-{session_id}.json"));
@@ -9141,7 +9183,7 @@ async fn read_usage<R: Runtime>(
                     .as_ref()
                     .and_then(|processes| processes.lock().ok().map(|pids| pids.clone()))
                     .unwrap_or_default();
-                let mut usage = match fs::read(path) {
+                let mut usage = match fs::read(&path) {
                     Ok(bytes) => {
                         serde_json::from_slice(&bytes).map_err(|error| error.to_string())?
                     }
@@ -9150,14 +9192,24 @@ async fn read_usage<R: Runtime>(
                     }
                     Err(error) => return Err(error.to_string()),
                 };
-                // Account limits are account-wide, while context and cost belong to this session.
-                if agent == "claude" && uses_account {
+                if !uses_account {
+                    // Drop any subscription limits or identity cached before an API key was saved.
+                    usage.identity = None;
+                    usage.windows.clear();
+                } else if agent == "claude" {
+                    // Account limits are account-wide, while context and cost belong to this session.
                     usage.windows = claude_limits(&app, account.as_deref());
                     if shell_pids.is_empty() && usage.identity.is_none() {
-                        usage.identity = claude_identity(&app, account.as_deref()).flatten();
+                        usage.identity = claude_identity(&app, account.as_deref(), fresh).flatten();
                     }
-                } else if agent == "gemini" && usage.windows.is_empty() && uses_account {
-                    usage.windows = antigravity_limits(&app, account.as_deref(), false);
+                } else if agent == "gemini" {
+                    let newer_than = (!fresh && !usage.windows.is_empty())
+                        .then(|| fs::metadata(&path).ok()?.modified().ok())
+                        .flatten();
+                    let windows = antigravity_limits(&app, account.as_deref(), fresh, newer_than);
+                    if !windows.is_empty() {
+                        usage.windows = windows;
+                    }
                 }
                 let now = SystemTime::now()
                     .duration_since(SystemTime::UNIX_EPOCH)

@@ -1176,6 +1176,7 @@ fn usage_reports_reach_the_page_and_are_deleted_with_the_session() {
             Some(account.clone()),
             id.into(),
             None,
+            None,
         );
         block_on(report)
     };
@@ -1336,6 +1337,7 @@ fn usage_reports_reach_the_page_and_are_deleted_with_the_session() {
         None,
         id.clone(),
         Some("host".into()),
+        None,
     );
     assert!(block_on(remote).unwrap().is_none());
     assert!(usage("unknown", &id).is_err());
@@ -1743,6 +1745,8 @@ fn every_agent_starts_resumes_and_forks_its_own_conversation() {
         ("codex", "-C /elsewhere"),
         ("kimi", "--session abc"),
         ("kimi", "-Sc"),
+        ("kimi", "-C"),
+        ("kimi", "--work-dir /tmp"),
         ("qwen", "--resume abc"),
         ("qwen", "-rc"),
         ("claude", "'unterminated"),
@@ -1965,6 +1969,7 @@ fn agents_sign_in_launch_and_report_through_their_own_cli() {
         None,
         None,
         codex.clone(),
+        None,
         None,
     );
     let usage = block_on(usage).unwrap().unwrap();

@@ -2097,6 +2097,7 @@ function UsagePanel({
   fromShell,
   fontSize,
   active,
+  fresh,
   onLoad,
   onSignIn,
 }: {
@@ -2104,6 +2105,7 @@ function UsagePanel({
   fromShell: boolean;
   fontSize: number;
   active: boolean;
+  fresh: boolean;
   onLoad: (tab: InspectorTab) => void;
   onSignIn: (target: SignInTarget) => void;
 }) {
@@ -2128,8 +2130,8 @@ function UsagePanel({
     let unread = false;
     const snapshot = session.agent === "claude" || session.agent === "gemini";
     const wait = snapshot ? 1000 : 60_000;
-    const read = () => {
-      settle = unread ? window.setTimeout(read, wait) : 0;
+    const read = (force = false) => {
+      settle = unread ? window.setTimeout(() => read(), wait) : 0;
       unread = false;
       setError("");
       void invoke<UsageSnapshot | null>("read_usage", {
@@ -2138,6 +2140,7 @@ function UsagePanel({
         account: session.account,
         sessionId: session.id,
         host: session.host,
+        fresh: force,
       })
         .then((next) => {
           if (!disposed) {
@@ -2157,15 +2160,15 @@ function UsagePanel({
       if (session.agent === "codex") setCodexTier(readCodexTier(session.id));
     };
     syncTier();
-    read();
+    read(fresh);
     const unsubscribeOutput = subscribeTerminalOutput(session.id, () => {
       syncTier();
       if (settle) unread = snapshot;
-      else settle = window.setTimeout(read, wait);
+      else settle = window.setTimeout(() => read(), wait);
     });
     const unsubscribeNotifications = subscribeNotifications(session.id, () => {
       window.clearTimeout(settle);
-      settle = window.setTimeout(read, 1000);
+      settle = window.setTimeout(() => read(), 1000);
     });
     return () => {
       disposed = true;
@@ -2173,7 +2176,7 @@ function UsagePanel({
       unsubscribeOutput();
       unsubscribeNotifications();
     };
-  }, [active, onLoad, session.agent, session.provider, session.account, session.id, session.host]);
+  }, [active, fresh, onLoad, session.agent, session.provider, session.account, session.id, session.host]);
 
   return (
     <div className="flex h-full min-h-0 flex-col">
@@ -2405,14 +2408,16 @@ export const Inspector = memo(function Inspector({
   // A tab already names the panel it shows, so the panel does not name itself again. The refresh button
   // rebuilds whichever is open, and every explicit tab visit requests a fresh snapshot as well.
   const [reload, setReload] = useState({ files: 0, git: 0, usage: 0 });
+  const [freshUsage, setFreshUsage] = useState(false);
   const [refreshing, setRefreshing] = useState<InspectorTab | undefined>(tab);
 
   const finishRefresh = useCallback((value: InspectorTab) => {
     setRefreshing((current) => (current === value ? undefined : current));
   }, []);
 
-  function refreshTab(value: InspectorTab) {
+  function refreshTab(value: InspectorTab, fresh = true) {
     setRefreshing(value);
+    if (value === "usage") setFreshUsage(fresh);
     setReload((counts) => ({ ...counts, [value]: counts[value] + 1 }));
   }
 
@@ -2421,7 +2426,7 @@ export const Inspector = memo(function Inspector({
     inspectorTab = next;
     setTab(next);
     setVisited((current) => including(current, next));
-    if (next !== "git") refreshTab(next);
+    if (next !== "git") refreshTab(next, false);
   }
 
   // A path clicked in the terminal shows Files without the refresh a tab visit makes, which would remount
@@ -2570,6 +2575,7 @@ export const Inspector = memo(function Inspector({
                 fromShell={Boolean(agent)}
                 fontSize={fontSize}
                 active={tab === "usage" && !collapsed}
+                fresh={freshUsage}
                 onLoad={finishRefresh}
                 onSignIn={onSignIn}
               />

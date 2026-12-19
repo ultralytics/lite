@@ -2745,7 +2745,7 @@ function App() {
   async function signIn({ agent, account, switching }: SignInTarget) {
     try {
       // Settings can start sign-in before New Session has checked for the CLI.
-      const fromDraft = Boolean(draft && !draft.login);
+      const fromDraft = Boolean(draft && !draft.login && agent !== "shell");
       if (agent !== "shell" && !fromDraft) {
         const { installable } = await invoke<{ installable: boolean }>("agent_availability", { agent });
         if (installable) {
