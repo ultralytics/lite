@@ -1176,6 +1176,7 @@ fn usage_reports_reach_the_page_and_are_deleted_with_the_session() {
             Some(account.clone()),
             id.into(),
             None,
+            None,
         );
         block_on(report)
     };
@@ -1336,6 +1337,7 @@ fn usage_reports_reach_the_page_and_are_deleted_with_the_session() {
         None,
         id.clone(),
         Some("host".into()),
+        None,
     );
     assert!(block_on(remote).unwrap().is_none());
     assert!(usage("unknown", &id).is_err());
@@ -1732,6 +1734,7 @@ fn every_agent_starts_resumes_and_forks_its_own_conversation() {
     );
     assert!(session_flags("shell", Some("anything")).unwrap().is_empty());
     assert!(check_session_flags("claude".into(), "--model sonnet".into()).is_ok());
+    assert!(check_session_flags("qwen".into(), "--yolo".into()).is_ok());
     for (agent, flags) in [
         ("claude", "--resume"),
         ("claude", "-rc"),
@@ -1739,7 +1742,8 @@ fn every_agent_starts_resumes_and_forks_its_own_conversation() {
         ("codex", "--config=tui.terminal_title=[]"),
         ("codex", "resume"),
         ("codex", "-C /elsewhere"),
-        ("qwen", "--yolo"),
+        ("kimi", "--session abc"),
+        ("qwen", "--resume abc"),
         ("claude", "'unterminated"),
     ] {
         assert!(
@@ -1960,6 +1964,7 @@ fn agents_sign_in_launch_and_report_through_their_own_cli() {
         None,
         None,
         codex.clone(),
+        None,
         None,
     );
     let usage = block_on(usage).unwrap().unwrap();

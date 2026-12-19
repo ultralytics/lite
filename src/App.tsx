@@ -841,10 +841,6 @@ const SESSION_STATE_LABELS = {
   disconnected: "Disconnected",
 } as const;
 
-function isAccountLogin(session: Session): session is Session & { agent: AccountAgent; mode: "login" } {
-  return session.mode === "login" && isAccountAgent(session.agent);
-}
-
 function sessionStatus(session: Session, attention: boolean, working: boolean) {
   return SESSION_STATUS[!session.running ? "disconnected" : attention ? "attention" : working ? "working" : "idle"];
 }
@@ -2421,11 +2417,14 @@ function App() {
             if (name.length && !name[0].startsWith(identity.replace("...", ""))) markTitle(sessionId, name.join(" | "));
           }
         } else if (session?.agent === "gemini" && title.startsWith("lite-agy:")) {
-          const [id, ...name] = title.slice(9).split(" | ");
-          void invoke("record_antigravity_session", { sessionId, runId, providerSessionId: id }).catch((reason) =>
-            setError(String(reason)),
-          );
-          if (name.length) markTitle(sessionId, name.join(" | "));
+          const [id, maybeState, ...rest] = title.slice(9).split(" | ");
+          if (id)
+            void invoke("record_antigravity_session", { sessionId, runId, providerSessionId: id }).catch((reason) =>
+              setError(String(reason)),
+            );
+          const name = maybeState === "working" || maybeState === "idle" ? rest : [maybeState, ...rest];
+          const label = name.join(" | ").trim();
+          if (label) markTitle(sessionId, label);
         } else markTitle(sessionId, title);
       }
       if (path) markDirectory(sessionId, path);
@@ -2449,18 +2448,19 @@ function App() {
         const session = sessionsRef.current.find((item) => item.id === payload.sessionId);
         if (!session) return;
         endRun(session.id);
-        if (isAccountLogin(session)) {
-          void finishSignIn(session.agent, session.account)
-            .catch((reason) => {
-              toast.add({ title: "Could not verify sign-in", description: String(reason), type: "error" });
-              return undefined;
-            })
-            .then((signedIn) => {
-              removeLogin(session.id, signedIn?.auth);
-              const target = sessionsRef.current.find((item) => item.id === session.switching);
-              if (target && signedIn && !signedIn.row.group.includes(target.account ?? ""))
-                void switchAccountRef.current(target, signedIn.row);
-            });
+        if (session.mode === "login") {
+          const finish = isAccountAgent(session.agent)
+            ? finishSignIn(session.agent, session.account).catch((reason) => {
+                toast.add({ title: "Could not verify sign-in", description: String(reason), type: "error" });
+                return undefined;
+              })
+            : Promise.resolve(undefined);
+          void finish.then((signedIn) => {
+            removeLogin(session.id, signedIn?.auth);
+            const target = sessionsRef.current.find((item) => item.id === session.switching);
+            if (target && signedIn && !signedIn.row.group.includes(target.account ?? ""))
+              void switchAccountRef.current(target, signedIn.row);
+          });
         } else {
           setSessions((current) =>
             current.map((item) => (item.id === session.id ? { ...item, running: false } : item)),
@@ -2601,7 +2601,7 @@ function App() {
         return true;
       } catch (reason) {
         if (runs.current.get(session.id)?.id === runId) endRun(session.id);
-        if (isAccountLogin(session)) {
+        if (session.mode === "login") {
           removeLogin(session.id);
           toast.add({ title: "Could not start sign-in", description: String(reason), type: "error" });
           return false;
@@ -2748,9 +2748,8 @@ function App() {
   async function signIn({ agent, account, switching }: SignInTarget) {
     try {
       // Settings can start sign-in before New Session has checked for the CLI.
-      const accountLogin = isAccountAgent(agent);
-      const fromDraft = draft && !draft.login && accountLogin;
-      if (accountLogin && !fromDraft) {
+      const fromDraft = Boolean(draft && !draft.login && agent !== "shell");
+      if (agent !== "shell" && !fromDraft) {
         const { installable } = await invoke<{ installable: boolean }>("agent_availability", { agent });
         if (installable) {
           setSettingsOpen(false);
@@ -2776,10 +2775,10 @@ function App() {
         if (!ready) return;
       }
       const id = crypto.randomUUID();
-      if (fromDraft) setDraft({ ...draft, login: id });
+      if (fromDraft && draft) setDraft({ ...draft, login: id });
       if (settingsOpen === true) {
-        if (accountLogin) setSettingsTab("accounts");
-        setSettingsOpen(accountLogin ? id : false);
+        setSettingsTab("accounts");
+        setSettingsOpen(id);
       }
       createSession({
         id,
@@ -3055,7 +3054,7 @@ function App() {
       return;
     }
     if (!recovered && startingIds.has(session.id)) return;
-    if (isAccountLogin(session)) {
+    if (session.mode === "login") {
       endRun(session.id);
       removeLogin(session.id);
       void invoke("stop_session", { sessionId: session.id }).catch((reason) => setError(String(reason)));
@@ -3803,9 +3802,8 @@ function App() {
                       >
                         {!selected.host &&
                         !selected.mode &&
-                        (selected.agent === "claude" ||
-                          selected.agent === "gemini" ||
-                          (selected.agent === "codex" && (selected.provider ?? "openai") === "openai")) ? (
+                        isAccountAgent(selected.agent) &&
+                        (selected.agent !== "codex" || (selected.provider ?? "openai") === "openai") ? (
                           <AccountMenu
                             agent={selected.agent}
                             rows={accounts(selected.agent).rows}

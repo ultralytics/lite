@@ -228,11 +228,15 @@ function terminalLinks(
   return links;
 }
 
-// Both CLIs indent their output two columns behind a marker such as ⏺ or •.
-const GUTTER = /^(?:[⏺•] | {2})/;
-const LIST_ITEM = /^( *)(?:[-*•◦▪]|(\d{1,3})[.)]) (.*)$/;
+// Each harness's 2-column response gutter (marker + 2-space body).
+const GUTTER: Partial<Record<Agent, RegExp>> = {
+  claude: /^(?:⏺ | {2})/,
+  codex: /^(?:• | {2})/,
+  gemini: /^(?:✦ | {2})/,
+};
+const LIST_ITEM = /^( *)(?:[-*•●◦▪‣]|(\d{1,3})[.)]) +(.*)$/;
 // Where a row's wrapped continuation starts: under its text, past any marker before it.
-const CONTINUATION = /^ *(?:(?:[-*•◦▪⏺❯›>⎿]|\d{1,3}[.)]) +)*/;
+const CONTINUATION = /^ *(?:(?:[-*•●◦▪‣⏺✦❯›>⎿]|\d{1,3}[.)]) +)*/;
 const HEADING = /^#{1,6} /;
 const TABLE = /[─━│┃┌┐└┘├┤┬┴┼]/;
 // Each style's HTML tag and the Markdown that marks it.
@@ -259,14 +263,18 @@ function escapeHtml(text: string) {
   return text.replace(/[&<>"]/g, (character) => `&#${character.charCodeAt(0)};`);
 }
 
-// Each run of one style, marked by wrap around its words while the spaces that end it stay outside.
+// Each run of one style, marked by wrap around its words while leading and trailing spaces stay outside.
 function styledRuns(text: string, styles: number[], wrap: (body: string, style: number) => string) {
   let out = "";
   for (let start = 0, end = 1; start < text.length; start = end++) {
     while (end < text.length && styles[end] === styles[start]) end++;
     const segment = text.slice(start, end);
-    const body = segment.trimEnd();
-    out += wrap(body, styles[start]) + segment.slice(body.length);
+    const trimmed = segment.trimStart();
+    const body = trimmed.trimEnd();
+    out +=
+      segment.slice(0, segment.length - trimmed.length) +
+      (body && wrap(body, styles[start])) +
+      trimmed.slice(body.length);
   }
   return out;
 }
@@ -298,7 +306,7 @@ function inlineMarkdown(text: string, styles: number[]) {
 
 // The CLIs draw Markdown as styled cells and break a paragraph wherever its next word stops fitting, so a
 // row rejoins the one above it when that row had no room left for the row's first word.
-function selectedLines(terminal: Terminal, selection: string) {
+function selectedLines(terminal: Terminal, selection: string, agent: Agent) {
   const range = terminal.getSelectionPosition();
   const rows: Line[] = [];
   let read = "";
@@ -324,18 +332,19 @@ function selectedLines(terminal: Terminal, selection: string) {
       const cell = row?.getCell(x);
       if (!cell?.getWidth()) continue;
       const chars = cell.getChars() || " ";
-      if (chars !== " ") {
+      const normalized = chars === "\u00a0" ? " " : chars;
+      if (normalized !== " ") {
         line.end = x + cell.getWidth();
         if (word < 0) word = x;
       } else if (word >= 0 && gap < 0) gap = x;
       if (x < from || x >= (y === range.end.y ? range.end.x : terminal.cols)) continue;
-      line.text += chars;
+      line.text += normalized;
       // Claude moves the cursor over a gap instead of drawing it, so a gap takes the style before it.
       const style =
-        chars === " "
+        normalized === " "
           ? (line.styles[line.styles.length - 1] ?? 0)
           : (cell.isBold() ? 1 : 0) | (cell.isItalic() ? 2 : 0) | (cell.isStrikethrough() ? 4 : 0);
-      for (let unit = 0; unit < chars.length; unit++) line.styles.push(style);
+      for (let unit = 0; unit < normalized.length; unit++) line.styles.push(style);
     }
     line.text = line.text.trimEnd();
     line.styles.length = line.text.length;
@@ -350,7 +359,7 @@ function selectedLines(terminal: Terminal, selection: string) {
       continue;
     }
     read += (previous ? "\n" : "") + line.text;
-    if (from === 0 && GUTTER.test(line.text)) {
+    if (from === 0 && (GUTTER[agent] ?? /^ {2}/).test(line.text)) {
       line.text = line.text.slice(2);
       line.styles = line.styles.slice(2);
     }
@@ -358,7 +367,7 @@ function selectedLines(terminal: Terminal, selection: string) {
   }
   // A column selection reads differently, and xterm's own copy keeps its shape. xterm keeps the spaces a
   // CLI drew at the end of a row, so trailing space is not compared.
-  if (read.replace(/\u00a0/g, " ") !== selection.replace(/[^\S\n]+$/gm, "")) return [];
+  if (read !== selection.replace(/\u00a0/g, " ").replace(/[^\S\n]+$/gm, "")) return [];
   // A table is every row of its run indented at least as far as its borders, including Codex's rows that
   // draw none, while a list item that introduces a nested table sits to its left.
   const indentOf = (row: Line) => row.text.length - row.text.trimStart().length;
@@ -382,16 +391,18 @@ function selectedLines(terminal: Terminal, selection: string) {
       (previous.text.endsWith("|") && head.startsWith("|")) ||
       LIST_ITEM.test(line.text) ||
       line.indent !== previous.lead ||
-      // Codex and Claude's prompt wrap a column short of the edge, so a word that would only just fit
+      // Codex, Claude, and Antigravity wrap 1–3 columns short of the edge, so a word that would barely fit
       // still marks a wrap.
-      previous.end + 1 + line.word < terminal.cols
+      previous.end + 1 + line.word < terminal.cols - 2
     ) {
       lines.push(line);
       continue;
     }
     const space = continuation(previous.text, line.text, terminal.cols, previous.end)?.space ?? " ";
+    const nextStyles = line.styles.slice(line.text.length - head.length);
+    const joinStyle = (previous.styles[previous.styles.length - 1] ?? 0) & (nextStyles[0] ?? 0);
     previous.text += space + head;
-    previous.styles.push(...(space ? [0] : []), ...line.styles.slice(line.text.length - head.length));
+    previous.styles.push(...(space ? [joinStyle] : []), ...nextStyles);
     previous.end = line.end;
   }
   return lines;
@@ -431,9 +442,10 @@ function codexTable(terminal: Terminal, grid: Line[]) {
       offset = at + part.length;
       const cell = row[i];
       const space = cell.text ? (continuation(cell.text, part, width)?.space ?? " ") : "";
+      const partStyles = line.styles.slice(at, offset);
       cell.text += space + part;
-      if (space) cell.styles.push(0);
-      cell.styles.push(...line.styles.slice(at, offset));
+      if (space) cell.styles.push((cell.styles[cell.styles.length - 1] ?? 0) & (partStyles[0] ?? 0));
+      cell.styles.push(...partStyles);
     }
     if (line.text.slice(offset).trim()) return;
   }
@@ -452,8 +464,8 @@ function codexTable(terminal: Terminal, grid: Line[]) {
 // Paragraphs, nested lists, tables and links in the HTML that Slack and other rich editors paste.
 export function terminalSelection(terminal: Terminal, agent: Agent): { text: string; html?: string } {
   const text = terminal.getSelection();
-  if (!text || (agent !== "claude" && agent !== "codex" && agent !== "gemini")) return { text };
-  const lines = selectedLines(terminal, text);
+  if (!text || agent === "shell") return { text };
+  const lines = selectedLines(terminal, text, agent);
   if (!lines.length) return { text };
   let html = "";
   let paragraph: string[] = [];
@@ -473,7 +485,7 @@ export function terminalSelection(terminal: Terminal, agent: Agent): { text: str
   };
   const close = (indent: number) => {
     for (let list = lists[lists.length - 1]; list && list.indent > indent; list = lists[lists.length - 1])
-      html += `</li></${lists.pop()?.tag}>`;
+      html += `</li></${lists.pop()?.tag}>${lists.length ? "" : "\n"}`;
   };
   for (const line of lines) {
     const { text, styles, table } = line;
@@ -485,24 +497,33 @@ export function terminalSelection(terminal: Terminal, agent: Agent): { text: str
       continue;
     }
     if (grid.length) flush();
-    markdown.push(inlineMarkdown(text, styles));
     const item = LIST_ITEM.exec(text);
     if (item) {
+      // A blank line before a list keeps Slack's Markdown paste parser from merging the first bullet into
+      // the preceding paragraph; normalizing bullet glyphs and nesting keeps all harnesses consistent.
+      if (!lists.length && markdown.length && markdown[markdown.length - 1] !== "") markdown.push("");
+      const itemStyles = styles.slice(text.length - item[3].length);
       flush();
       close(item[1].length);
       const tag = item[2] ? "ol" : "ul";
-      const open = item[2] ? `<li value="${item[2]}">` : "<li>";
       const list = lists[lists.length - 1];
-      if (list?.indent === item[1].length && list.tag === tag) html += `</li>${open}`;
+      if (list?.indent === item[1].length && list.tag === tag) html += "</li><li>";
       else {
         if (list?.indent === item[1].length) html += `</li></${lists.pop()?.tag}>`;
-        html += `${item[2] ? `<ol start="${item[2]}">` : "<ul>"}${open}`;
+        html += `${item[2] ? (item[2] === "1" ? "<ol>" : `<ol start="${item[2]}">`) : "<ul>"}<li>`;
         lists.push({ indent: item[1].length, tag });
       }
-      html += inlineHtml(item[3], styles.slice(text.length - item[3].length));
-    } else if (!text) flush();
-    else {
+      const prefix = "  ".repeat(lists.length - 1);
+      markdown.push(`${prefix}${item[2] ? `${item[2]}. ` : "- "}${inlineMarkdown(item[3], itemStyles)}`);
+      html += inlineHtml(item[3], itemStyles);
+    } else if (!text) {
+      markdown.push("");
+      flush();
+    } else {
+      const wasInList = lists.length > 0;
       close(indent - 1);
+      if (wasInList && !lists.length && markdown.length && markdown[markdown.length - 1] !== "") markdown.push("");
+      markdown.push(inlineMarkdown(text, styles));
       if (lists.length) html += `<br>${inlineHtml(text.slice(indent), styles.slice(indent))}`;
       else {
         // Codex draws a heading bold behind its # markers; a comment in code is not bold.

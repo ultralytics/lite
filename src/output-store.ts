@@ -132,7 +132,13 @@ export function appendOutput(sessionId: string, bytes: Uint8Array) {
       if (match[2] === "lite-rebuild-finished") rebuildFinished = true;
       const working = match[2] === "lite-working";
       if (working || match[2] === "lite-idle") activity = working;
-    } else title = match[2];
+    } else {
+      title = match[2];
+      if (title.startsWith("lite-agy:")) {
+        const state = title.split(" | ")[1];
+        if (state === "working" || state === "idle") activity = state === "working";
+      }
+    }
   }
   const previousActivity = buffer.backgroundActivity;
   const activityChanged = activity !== undefined && activity !== previousActivity;

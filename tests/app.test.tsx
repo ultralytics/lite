@@ -585,9 +585,8 @@ describe("app", () => {
     keydown(find, "Escape");
 
     const later = Math.floor(Date.now() / 1000) + 3 * 3600;
-    ipc.claude_account = () => ({ email: "dev@example.com", organization: null, plan: "max" });
     ipc.read_usage = () => ({
-      identity: null,
+      identity: { email: "dev@example.com", organization: null, plan: "max" },
       model: "claude-opus",
       reasoning: "high",
       serviceTier: "Fast",

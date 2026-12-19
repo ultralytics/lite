@@ -592,7 +592,7 @@ export function SettingsDialog({
                               {workspace || "Signed in"}
                             </span>
                           ) : status?.cliAuthMethod === "apiKey" ? (
-                            "API key in Codex configuration"
+                            `API key in ${agentLabel(option.agent)}’s configuration`
                           ) : (
                             "Not signed in"
                           )
