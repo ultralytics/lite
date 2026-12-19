@@ -1843,15 +1843,17 @@ function GitPanel({
     scan();
     let disposed = false;
     const readCommands = async () => {
-      const output = await invoke<string | null>("codex_github_output", { sessionId, account }).catch(() => null);
+      const output = await invoke<string | null>("session_github_output", { sessionId, agent, account }).catch(
+        () => null,
+      );
       if (!disposed && output) {
         rememberGitHubReferences(sessionId, output);
         setReferences(namedInSession(sessionId, remote));
       }
     };
-    const localCodex = agent === "codex" && !host;
-    if (localCodex) void readCommands();
-    const stop = localCodex && subscribeNotifications(sessionId, readCommands);
+    const localTranscript = (agent === "codex" || agent === "gemini") && !host;
+    if (localTranscript) void readCommands();
+    const stop = localTranscript && subscribeNotifications(sessionId, readCommands);
     return () => {
       disposed = true;
       if (stop) stop();

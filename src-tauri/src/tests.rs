@@ -97,6 +97,22 @@ fn codex_flags_preserve_lites_server_and_workspace() {
     .collect::<Vec<_>>();
     assert!(accepted.is_empty(), "accepted {accepted:?}");
     assert!(check_session_flags("codex".into(), "--remote-auth-token-env TOKEN".into()).is_ok());
+    for bad in [
+        "--conversation 123",
+        "--resume 123",
+        "-r 123",
+        "--continue",
+        "-c",
+        "--settings {}",
+        "--gemini_dir /tmp/g",
+        "-cr",
+    ] {
+        assert!(
+            check_session_flags("gemini".into(), bad.into()).is_err(),
+            "accepted {bad}"
+        );
+    }
+    assert!(check_session_flags("gemini".into(), "--mode auto --effort high".into()).is_ok());
 }
 
 #[test]
@@ -111,7 +127,7 @@ fn github_names_stay_one_folder_deep() {
 // An account name lands in paths and in the shell scripts SSH runs, so nothing else may get through.
 #[test]
 fn account_names_stay_one_plain_folder() {
-    for agent in ["claude", "codex"] {
+    for agent in ["claude", "codex", "gemini"] {
         assert_eq!(
             account_folder(agent, "work-2_x"),
             Ok(format!(".{agent}-work-2_x"))
@@ -357,6 +373,9 @@ struct Workspace {
 const FAKE_CLI: &str = r#"#!/bin/sh
 case "${0##*/} $*" in
 "claude auth status --json") echo '{"loggedIn":true,"email":"lite@example.com"}' ;;
+"agy login --status") echo 'Signed in as agy@example.com (Google OAuth).' ;;
+"agy --gemini_dir "*" login --status") echo 'Signed in as work@example.com (Google Workspace).' ;;
+"agy usage --json"|"agy --gemini_dir "*" usage --json") echo '{"command":{"name":"usage","data":{"groups":[{"buckets":[{"id":"gemini-weekly","remaining_fraction":0.7,"reset_time":"2099-01-01T00:00:00Z"},{"id":"gemini-5h","remaining_fraction":0.9}]}]}}}' ;;
 "codex app-server --listen unix://"*)
     ln -s "$HOME/.codex/app-server-control/app-server-control.sock" "${3#unix://}" && exec sleep 60 ;;
 "codex debug models --bundled") echo '{"models":[{"slug":"gpt-5.5","display_name":"GPT-5.5"}]}' ;;
@@ -364,7 +383,7 @@ case "${0##*/} $*" in
     echo '{"data":{"q0":{"issueOrPullRequest":{"__typename":"PullRequest","state":"MERGED","headRefName":"fix","isCrossRepository":false}}},"errors":[{"type":"NOT_FOUND","path":["q1"]}]}' ;;
 "gh api graphql "*) echo '{"data":{"viewer":{"repositories":{"nodes":[{"name":"lite","owner":{"login":"ultralytics"}}]}}}}' ;;
 "gh repo clone "*) git init -q "$4" && git -C "$4" remote add origin "https://github.com/$3" ;;
-*) echo "${0##*/} $*" >> "$HOME/calls"; printf '%s' "${0##*/}"; printf ' [%s]' "$@"; echo; env | grep -E '^[A-Z_]+_(HOME|DIR|KEY)='; echo ran; read -r _ || true ;;
+*) echo "${0##*/} $*" >> "$HOME/calls"; printf '%s' "${0##*/}"; printf ' [%s]' "$@"; echo; env | grep -E '^[A-Z_]+_(HOME|DIR|KEY|STORAGE)='; echo ran; read -r _ || true ;;
 esac
 "#;
 
@@ -1159,7 +1178,7 @@ fn usage_reports_reach_the_page_and_are_deleted_with_the_session() {
     let workspace = Workspace::new("usage");
     // Use an isolated account so the developer's current plan limits cannot enter this report.
     let account = uuid::Uuid::new_v4().simple().to_string();
-    let directory = usage_directory(workspace.app.handle(), Some(&account)).unwrap();
+    let directory = usage_directory(workspace.app.handle(), "claude", Some(&account)).unwrap();
     let provider_sessions = || workspace.app.state::<ProviderSessions>();
     let usage = |agent: &str, id: &str| {
         let report = read_usage(
@@ -1192,8 +1211,8 @@ fn usage_reports_reach_the_page_and_are_deleted_with_the_session() {
         .duration_since(SystemTime::UNIX_EPOCH)
         .unwrap()
         .as_secs();
-    let snapshot = |input: serde_json::Value, path: PathBuf| {
-        write_usage_snapshot(&input, &path_text(&path)).unwrap()
+    let snapshot = |input: serde_json::Value, path: PathBuf, claude: bool| {
+        write_usage_snapshot(&input, &path_text(&path), claude).unwrap()
     };
     let own = snapshot(
         serde_json::json!({
@@ -1204,6 +1223,7 @@ fn usage_reports_reach_the_page_and_are_deleted_with_the_session() {
             "rate_limits": { "five_hour": { "used_percentage": 10.0, "resets_at": 1 } }
         }),
         directory.join(format!("usage-{id}.json")),
+        true,
     );
     // Claude's percentage is of its auto-compact window, so the whole window's share comes from the tokens
     assert_eq!(
@@ -1219,6 +1239,7 @@ fn usage_reports_reach_the_page_and_are_deleted_with_the_session() {
             }
         }),
         directory.join(format!("usage-{other}.json")),
+        true,
     );
     let report = serde_json::to_value(usage("claude", &id).unwrap().unwrap()).unwrap();
     assert_eq!(report["serviceTier"], "Fast");
@@ -1250,10 +1271,15 @@ fn usage_reports_reach_the_page_and_are_deleted_with_the_session() {
         Some("off")
     );
 
-    // Antigravity's quota is named by model family and stays out of Claude's merge
+    // Antigravity's quota is named by model family and stays out of Claude's merge, and its
+    // current context comes from `total_input_tokens` without double-counting cumulative output.
     let quota = snapshot(
         serde_json::json!({
-            "context_window": { "total_input_tokens": 25_000, "total_output_tokens": 2_800, "used_percentage": 5.0, "context_window_size": 1_000_000 },
+            "email": "dev@example.com",
+            "plan_tier": "Pro",
+            "model": { "display_name": "Gemini Neon (High)", "effort": "high" },
+            "cost": { "total_usd": 0.42 },
+            "context_window": { "total_input_tokens": 25_000, "total_output_tokens": 80_000, "used_percentage": 5.0, "context_window_size": 1_000_000 },
             "quota": {
                 "gemini-5h": { "remaining_fraction": 0.75, "reset_in_seconds": 60 },
                 "3p-weekly": { "remaining_fraction": 0.5 },
@@ -1262,20 +1288,34 @@ fn usage_reports_reach_the_page_and_are_deleted_with_the_session() {
             }
         }),
         workspace.base.join("gemini.json"),
+        false,
     );
     assert_eq!(
         (
             quota.context_tokens,
             quota.context_used_percent,
-            quota.context_compact_percent
+            quota.context_compact_percent,
+            quota.reasoning.as_deref(),
+            quota.cost_usd,
+            quota.identity.as_ref().and_then(|id| id.email.as_deref()),
+            quota.identity.as_ref().and_then(|id| id.plan.as_deref()),
         ),
-        (Some(27_800), Some(2.78), Some(50.0))
+        (
+            Some(25_000),
+            Some(2.5),
+            Some(50.0),
+            Some("high"),
+            Some(0.42),
+            Some("dev@example.com"),
+            Some("Pro"),
+        )
     );
     let empty_tokens = snapshot(
         serde_json::json!({
             "context_window": { "total_input_tokens": 0, "total_output_tokens": 0, "used_percentage": 2.0, "context_window_size": 1_000_000 }
         }),
         workspace.base.join("gemini-empty.json"),
+        false,
     );
     assert_eq!(empty_tokens.context_compact_percent, None);
     let labels: Vec<_> = quota
@@ -1341,6 +1381,7 @@ fn usage_reports_reach_the_page_and_are_deleted_with_the_session() {
         workspace.handle(),
         provider_sessions(),
         id.clone(),
+        "claude".into(),
         Some(account),
     )
     .unwrap();
@@ -1730,7 +1771,10 @@ fn agents_sign_in_launch_and_report_through_their_own_cli() {
     let workspace = Workspace::new("agents");
     let (app, home) = (|| workspace.handle(), path_text(&home().path));
     block_on(save_api_key(app(), "deepseek".into(), "sk-deepseek".into())).unwrap();
-    let accounts = HashMap::from([("codex".to_owned(), vec!["work".to_owned()])]);
+    let accounts = HashMap::from([
+        ("codex".to_owned(), vec!["work".to_owned()]),
+        ("gemini".to_owned(), vec!["work".to_owned()]),
+    ]);
     let auth = serde_json::to_value(block_on(provider_auth(app(), accounts)).unwrap()).unwrap();
     let auth = |name: &str, account: Option<&str>| {
         let mut entries = auth.as_array().unwrap().iter();
@@ -1744,6 +1788,19 @@ fn agents_sign_in_launch_and_report_through_their_own_cli() {
         "lite@example.com"
     );
     assert_eq!(auth("codex", Some("work"))["week"]["usedPercent"], 40.0);
+    assert_eq!(auth("gemini", None)["identity"]["email"], "agy@example.com");
+    assert_eq!(
+        auth("gemini", Some("work"))["identity"]["email"],
+        "work@example.com"
+    );
+    assert!(
+        (auth("gemini", Some("work"))["week"]["usedPercent"]
+            .as_f64()
+            .unwrap()
+            - 30.0)
+            .abs()
+            < 1e-6
+    );
     assert_eq!(auth("deepseek", None)["keyHint"], "sk-deep");
     // A CLI is found on the user's PATH and updated by whoever installed it: npm, or Antigravity itself
     for agent in ["codex", "gemini"] {
@@ -1772,6 +1829,16 @@ fn agents_sign_in_launch_and_report_through_their_own_cli() {
         "{\"type\":\"user\"}\n",
     );
     write_home(&format!(".qwen/projects/lite/chats/{saved}.jsonl"), "{}\n");
+    write_home(".gemini/antigravity-cli/settings.json", "{}\n");
+    let gemini_session = uuid::Uuid::new_v4().to_string();
+    let gemini_conv = uuid::Uuid::new_v4().to_string();
+    write_home(
+        &format!(
+            ".gemini/antigravity-cli/brain/{gemini_conv}/.system_generated/logs/transcript.jsonl"
+        ),
+        "{\"type\":\"PLANNER_RESPONSE\",\"tool_calls\":[{\"name\":\"run_command\",\"args\":{\"CommandLine\":\"gh pr view 345 -R ultralytics/lite\"}}]}\n\
+{\"type\":\"GENERIC\",\"content\":\"https://github.com/ultralytics/lite/pull/345\"}\n",
+    );
     let exits = workspace.events("pty-exit");
     let other = || uuid::Uuid::new_v4().to_string();
     for (agent, account, provider, id, expected) in [
@@ -1821,8 +1888,15 @@ fn agents_sign_in_launch_and_report_through_their_own_cli() {
             "gemini",
             None,
             None,
-            other(),
+            gemini_session.clone(),
             "agy [--settings] [{\"title\"".into(),
+        ),
+        (
+            "gemini",
+            Some("work"),
+            None,
+            other(),
+            format!("agy [--gemini_dir] [{home}/.gemini-work]"),
         ),
         ("kimi", None, None, other(), "kimi []".into()),
     ] {
@@ -1835,6 +1909,21 @@ fn agents_sign_in_launch_and_report_through_their_own_cli() {
         output.wait_for("\nran\r");
         if agent == "codex" {
             assert!(!output.text().contains("tui.alternate_screen"));
+        }
+        if agent == "gemini" && account == Some("work") {
+            assert!(output.text().contains("AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1"));
+            assert!(
+                fs::symlink_metadata(format!("{home}/.gemini-work/antigravity-cli/settings.json"))
+                    .unwrap()
+                    .file_type()
+                    .is_symlink()
+            );
+            assert!(
+                fs::symlink_metadata(format!("{home}/.gemini-work/antigravity-cli/conversations"))
+                    .unwrap()
+                    .file_type()
+                    .is_symlink()
+            );
         }
         workspace.type_text(&id, "\r");
         while next(&exits)["sessionId"] != id.as_str() {}
@@ -1853,12 +1942,36 @@ fn agents_sign_in_launch_and_report_through_their_own_cli() {
 {"payload":{"type":"function_call","arguments":"{\"cmd\":\"gh issue view 12 -R ultralytics/lite\"}"}}
 {"payload":{"type":"custom_tool_call_output","output":[{"type":"input_text","text":"noise\nhttps://github.com/ultralytics/lite/pull/300"}]}}"#,
     );
-    let output = block_on(codex_github_output(app(), codex.clone(), None)).unwrap();
+    let output = block_on(session_github_output(
+        app(),
+        codex.clone(),
+        "codex".into(),
+        None,
+    ))
+    .unwrap();
     assert_eq!(
         output.as_deref(),
         Some(
             "gh issue view 12 -R ultralytics/lite\nhttps://github.com/ultralytics/lite/pull/300\n"
         )
+    );
+    update_provider_session(
+        workspace.app.handle(),
+        &workspace.app.state::<ProviderSessions>(),
+        &gemini_session,
+        Some(gemini_conv),
+    )
+    .unwrap();
+    let gemini_output = block_on(session_github_output(
+        app(),
+        gemini_session,
+        "gemini".into(),
+        Some("work".into()),
+    ))
+    .unwrap();
+    assert_eq!(
+        gemini_output.as_deref(),
+        Some("gh pr view 345 -R ultralytics/lite\nhttps://github.com/ultralytics/lite/pull/345\n")
     );
     let usage = read_usage(
         app(),

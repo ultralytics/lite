@@ -44,8 +44,10 @@ import { Spinner } from "@/components/ui/spinner";
 import { Switch } from "@/components/ui/switch";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import {
+  ACCOUNT_AGENTS,
   ApiKeyDialog,
   AUTH_PROVIDERS,
+  isAccountAgent,
   KEY_PROVIDERS,
   type KeyProvider,
   newAccount,
@@ -556,14 +558,12 @@ export function SettingsDialog({
                       }
                     />
                     <DropdownMenuContent align="end">
-                      {(["codex", "claude"] as const)
-                        .filter((agent) => accounts(agent).hidden)
-                        .map((agent) => (
-                          <DropdownMenuItem key={`restore-${agent}`} onClick={() => restoreDefault(agent)}>
-                            <RotateCcw /> Restore default {agentLabel(agent)} account
-                          </DropdownMenuItem>
-                        ))}
-                      {(["codex", "claude"] as const).map((agent) => (
+                      {ACCOUNT_AGENTS.filter((agent) => accounts(agent).hidden).map((agent) => (
+                        <DropdownMenuItem key={`restore-${agent}`} onClick={() => restoreDefault(agent)}>
+                          <RotateCcw /> Restore default {agentLabel(agent)} account
+                        </DropdownMenuItem>
+                      ))}
+                      {ACCOUNT_AGENTS.map((agent) => (
                         <DropdownMenuItem key={agent} onClick={() => onSignIn(newAccount(agent))}>
                           <ProviderIcon agent={agent} className="size-4" />
                           {agentLabel(agent)}
@@ -577,6 +577,7 @@ export function SettingsDialog({
                   accounts(option.id).rows.map(({ name, status, label, workspace, group }) => {
                     const account = name || undefined;
                     const signedIn = status?.cliAuthMethod === "provider";
+                    const accountAgent = isAccountAgent(option.agent) ? option.agent : undefined;
                     return (
                       <Setting
                         key={account ? `${option.id}-${account}` : option.id}
@@ -585,8 +586,6 @@ export function SettingsDialog({
                         description={
                           !auth ? (
                             "Checking…"
-                          ) : option.agent === "gemini" ? (
-                            "Managed by Antigravity"
                           ) : signedIn ? (
                             <span className="flex items-center gap-1.5">
                               <Check className="size-3.5 text-success" />
@@ -599,21 +598,19 @@ export function SettingsDialog({
                           )
                         }
                       >
-                        {auth &&
-                          (account || (signedIn && !status?.keyHint)) &&
-                          (option.agent === "codex" || option.agent === "claude") && (
-                            <ActionIconButton
-                              size="icon-sm"
-                              className="hover:text-destructive"
-                              tooltip="Remove from Lite"
-                              aria-label={`Remove the ${label || "default"} ${agentLabel(option.agent)} account`}
-                              onClick={() => removeAccount(option.agent, group)}
-                            >
-                              <Trash2 />
-                            </ActionIconButton>
-                          )}
+                        {auth && (account || (signedIn && !status?.keyHint)) && accountAgent && (
+                          <ActionIconButton
+                            size="icon-sm"
+                            className="hover:text-destructive"
+                            tooltip="Remove from Lite"
+                            aria-label={`Remove the ${label || "default"} ${agentLabel(accountAgent)} account`}
+                            onClick={() => removeAccount(accountAgent, group)}
+                          >
+                            <Trash2 />
+                          </ActionIconButton>
+                        )}
                         <Button variant="outline" size="sm" onClick={() => onSignIn({ agent: option.agent, account })}>
-                          {option.agent === "gemini" ? "Open" : signedIn ? "Sign in again" : "Sign in"}
+                          {signedIn ? "Sign in again" : "Sign in"}
                         </Button>
                       </Setting>
                     );

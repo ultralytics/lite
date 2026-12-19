@@ -118,8 +118,10 @@ import {
   writeSession,
 } from "@/output-store";
 import {
+  type AccountAgent,
   type AccountRow,
   finishSignIn,
+  isAccountAgent,
   newAccount,
   type ProviderAuth,
   providerName,
@@ -839,8 +841,8 @@ const SESSION_STATE_LABELS = {
   disconnected: "Disconnected",
 } as const;
 
-function isAccountLogin(session: Session): session is Session & { agent: "claude" | "codex"; mode: "login" } {
-  return session.mode === "login" && (session.agent === "claude" || session.agent === "codex");
+function isAccountLogin(session: Session): session is Session & { agent: AccountAgent; mode: "login" } {
+  return session.mode === "login" && isAccountAgent(session.agent);
 }
 
 function sessionStatus(session: Session, attention: boolean, working: boolean) {
@@ -2746,7 +2748,7 @@ function App() {
   async function signIn({ agent, account, switching }: SignInTarget) {
     try {
       // Settings can start sign-in before New Session has checked for the CLI.
-      const accountLogin = agent === "claude" || agent === "codex";
+      const accountLogin = isAccountAgent(agent);
       const fromDraft = draft && !draft.login && accountLogin;
       if (accountLogin && !fromDraft) {
         const { installable } = await invoke<{ installable: boolean }>("agent_availability", { agent });
@@ -3022,7 +3024,8 @@ function App() {
     try {
       await invoke("delete_session_data", {
         sessionId: session.id,
-        account: session.agent === "claude" ? session.account : undefined,
+        agent: session.agent,
+        account: session.agent === "claude" || session.agent === "gemini" ? session.account : undefined,
       });
     } catch (reason) {
       error ||= String(reason);
@@ -3801,6 +3804,7 @@ function App() {
                         {!selected.host &&
                         !selected.mode &&
                         (selected.agent === "claude" ||
+                          selected.agent === "gemini" ||
                           (selected.agent === "codex" && (selected.provider ?? "openai") === "openai")) ? (
                           <AccountMenu
                             agent={selected.agent}
@@ -3822,7 +3826,7 @@ function App() {
                             }}
                             onAdd={() =>
                               void signIn({
-                                ...newAccount(selected.agent as "claude" | "codex"),
+                                ...newAccount(selected.agent as AccountAgent),
                                 switching: selected.id,
                               })
                             }

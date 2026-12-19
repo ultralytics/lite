@@ -972,7 +972,7 @@ struct LineDiff {
     deletions: u64,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UsageWindow {
     label: String,
@@ -1857,6 +1857,7 @@ fn provider_home_parts(agent: &str) -> Option<(&'static str, &'static str)> {
     match agent {
         "claude" => Some(("CLAUDE_CONFIG_DIR", ".claude")),
         "codex" => Some(("CODEX_HOME", ".codex")),
+        "gemini" => Some(("ANTIGRAVITY_GEMINI_DIR", ".gemini")),
         "kimi" => Some(("KIMI_CODE_HOME", ".kimi-code")),
         "qwen" => Some(("QWEN_HOME", ".qwen")),
         _ => None,
@@ -1893,7 +1894,7 @@ fn provider_home<R: Runtime>(
 
 // Account names become folder names both locally and inside quoted SSH commands.
 fn account_folder(agent: &str, account: &str) -> Result<String, String> {
-    if !matches!(agent, "codex" | "claude") {
+    if !matches!(agent, "codex" | "claude" | "gemini") {
         return Err("This provider does not support named accounts".into());
     }
     let mut characters = account.chars();
@@ -1939,6 +1940,15 @@ const CODEX_PERMISSIONS: &[&str] = &[
     "memories",
 ];
 
+const GEMINI_SHARED_DIRS: &[&str] = &[
+    "config",
+    "antigravity-cli/conversations",
+    "antigravity-cli/brain",
+    "antigravity-cli/annotations",
+    "antigravity-cli/implicit",
+    "antigravity-cli/media_cas",
+];
+
 fn shared_entries(agent: &str) -> &'static [&'static str] {
     match agent {
         "claude" => &[
@@ -1967,6 +1977,21 @@ fn shared_entries(agent: &str) -> &'static [&'static str] {
             "themes",
             "prompts",
         ],
+        "gemini" => &[
+            "config",
+            "antigravity-cli/settings.json",
+            "antigravity-cli/keybindings.json",
+            "antigravity-cli/themes",
+            "antigravity-cli/conversations",
+            "antigravity-cli/brain",
+            "antigravity-cli/history.jsonl",
+            "antigravity-cli/annotations",
+            "antigravity-cli/implicit",
+            "antigravity-cli/knowledge",
+            "antigravity-cli/memories",
+            "antigravity-cli/computer_knowledge",
+            "antigravity-cli/media_cas",
+        ],
         _ => &[],
     }
 }
@@ -1980,16 +2005,18 @@ fn prepare_account_home<R: Runtime>(
     let shared = provider_home(app, agent, None)?;
     fs::create_dir_all(&home).map_err(|error| error.to_string())?;
     let codex = agent == "codex";
-    if codex {
+    let gemini = agent == "gemini";
+    if codex || gemini {
         fs::create_dir_all(&shared).map_err(|e| e.to_string())?;
         if home.canonicalize().ok() == shared.canonicalize().ok() {
-            return Err("The default and named Codex homes are the same directory".into());
+            return Err("The default and named account homes are the same directory".into());
         }
     }
     for &name in shared_entries(agent) {
         let link = home.join(name);
         let mut source = shared.join(name);
-        let directory = codex && name != ACCOUNT_PROFILE_FILE && !name.ends_with(".md");
+        let directory = (codex && name != ACCOUNT_PROFILE_FILE && !name.ends_with(".md"))
+            || (gemini && GEMINI_SHARED_DIRS.contains(&name));
         if name == ACCOUNT_PROFILE_FILE {
             let Some(profile) = codex_profile_source(&shared)? else {
                 if link.is_symlink()
@@ -2003,6 +2030,9 @@ fn prepare_account_home<R: Runtime>(
             source = profile;
         } else if directory {
             fs::create_dir_all(&source).map_err(|e| e.to_string())?;
+        }
+        if let Some(parent) = link.parent() {
+            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         }
         if fs::symlink_metadata(&link).is_ok() {
             // Only the Lite-specific profile may change target when the default gains an account binding.
@@ -2031,7 +2061,7 @@ fn prepare_account_home<R: Runtime>(
                 continue;
             }
         }
-        if !codex && !source.exists() {
+        if !codex && !directory && !source.exists() {
             continue;
         }
         #[cfg(unix)]
@@ -2049,7 +2079,7 @@ fn prepare_account_home<R: Runtime>(
             })
         };
         if let Err(e) = result
-            && codex
+            && (codex || gemini)
             && e.kind() != std::io::ErrorKind::AlreadyExists
         {
             #[cfg(windows)]
@@ -2264,7 +2294,7 @@ fn claude_launch_id<R: Runtime>(
     known: Option<&str>,
     free: impl Fn(&str) -> bool,
 ) -> (String, bool) {
-    let reported = usage_directory(app, account)
+    let reported = usage_directory(app, "claude", account)
         .ok()
         .and_then(|directory| fs::read(directory.join(format!("usage-{session_id}.json"))).ok())
         .and_then(|usage| serde_json::from_slice::<UsageSnapshot>(&usage).ok())
@@ -2393,7 +2423,7 @@ fn claude_limits<R: Runtime>(app: &AppHandle<R>, account: Option<&str>) -> Vec<U
             claude_week(config, model)?,
         ))
     };
-    let [five_hours, week] = usage_directory(app, account)
+    let [five_hours, week] = usage_directory(app, "claude", account)
         .map(|directory| claude_reports(&directory))
         .unwrap_or_default();
     let week = week
@@ -2408,10 +2438,10 @@ fn claude_limits<R: Runtime>(app: &AppHandle<R>, account: Option<&str>) -> Vec<U
         .collect()
 }
 
-// Claude's limits are account-wide and `read_usage` merges them across every snapshot in one folder, so
-// each named account's sessions report into a folder of its own and two accounts never mix.
+// Each named account's sessions report into a folder of its own so accounts and harnesses never mix.
 fn usage_directory<R: Runtime>(
     app: &AppHandle<R>,
+    agent: &str,
     account: Option<&str>,
 ) -> Result<PathBuf, String> {
     let directory = app
@@ -2421,7 +2451,7 @@ fn usage_directory<R: Runtime>(
     match account {
         Some(account) => Ok(directory
             .join("accounts")
-            .join(account_folder("claude", account)?)),
+            .join(account_folder(agent, account)?)),
         None => Ok(directory),
     }
 }
@@ -2437,7 +2467,7 @@ fn claude_settings<R: Runtime>(
         .app_data_dir()
         .map_err(|error| error.to_string())?;
     let settings_path = directory.join(format!("claude-{session_id}.json"));
-    let usage_directory = usage_directory(app, account)?;
+    let usage_directory = usage_directory(app, "claude", account)?;
     fs::create_dir_all(&usage_directory).map_err(|error| error.to_string())?;
     let usage_path = usage_directory.join(format!("usage-{session_id}.json"));
     let activity_directory = directory.join(format!("activity-{session_id}"));
@@ -2518,7 +2548,7 @@ pub fn capture_claude_activity(path: &str) -> Result<(), String> {
 pub fn capture_claude_status(path: &str, activity_path: &str) -> Result<(), String> {
     let input: serde_json::Value =
         serde_json::from_reader(std::io::stdin()).map_err(|error| error.to_string())?;
-    let snapshot = write_usage_snapshot(&input, path)?;
+    let snapshot = write_usage_snapshot(&input, path, true)?;
     let working = fs::read_dir(activity_path).is_ok_and(|mut entries| entries.next().is_some());
     let activity = if working { "working" } else { "idle" };
     if let Some(percent) = snapshot.context_used_percent {
@@ -2529,9 +2559,27 @@ pub fn capture_claude_status(path: &str, activity_path: &str) -> Result<(), Stri
     Ok(())
 }
 
+fn antigravity_quota_label(key: &str) -> String {
+    let (family, window) = key.rsplit_once('-').unwrap_or((key, ""));
+    let family = match family {
+        "3p" => "Claude and GPT".into(),
+        "gemini" => "Gemini".into(),
+        // A model's own limit, such as "gemini-argon-wtu-weekly", reads as "Gemini argon".
+        other => other
+            .trim_end_matches("-wtu")
+            .replacen("gemini", "Gemini", 1)
+            .replace('-', " "),
+    };
+    format!("{family} · {}", window.replace("weekly", "Week"))
+}
+
 // Claude's status line and Antigravity's title command share the model and context fields, so one
 // writer keeps the snapshot `read_usage` serves for both.
-fn write_usage_snapshot(input: &serde_json::Value, path: &str) -> Result<UsageSnapshot, String> {
+fn write_usage_snapshot(
+    input: &serde_json::Value,
+    path: &str,
+    claude: bool,
+) -> Result<UsageSnapshot, String> {
     let context = input
         .get("context_window")
         .unwrap_or(&serde_json::Value::Null);
@@ -2574,18 +2622,8 @@ fn write_usage_snapshot(input: &serde_json::Value, path: &str) -> Result<UsageSn
             else {
                 continue;
             };
-            let (family, window) = key.rsplit_once('-').unwrap_or((key, ""));
-            let family = match family {
-                "3p" => "Claude and GPT".into(),
-                "gemini" => "Gemini".into(),
-                // A model's own limit, such as "gemini-argon-wtu-weekly", reads as "Gemini argon".
-                other => other
-                    .trim_end_matches("-wtu")
-                    .replacen("gemini", "Gemini", 1)
-                    .replace('-', " "),
-            };
             windows.push(UsageWindow {
-                label: format!("{family} · {}", window.replace("weekly", "Week")),
+                label: antigravity_quota_label(key),
                 used_percent: (1.0 - remaining) * 100.0,
                 resets_at: entry
                     .get("reset_in_seconds")
@@ -2597,7 +2635,8 @@ fn write_usage_snapshot(input: &serde_json::Value, path: &str) -> Result<UsageSn
     }
     // Claude Code and Antigravity measure `used_percentage` against their auto-compact ceiling,
     // which they do not report, so the share of the whole window comes from the tokens, and its
-    // two shares place the compaction.
+    // two shares place the compaction. Antigravity's `total_input_tokens` already holds the full
+    // prompt context (including prior responses) while `total_output_tokens` accumulates across turns.
     let reported = context
         .get("used_percentage")
         .and_then(serde_json::Value::as_f64);
@@ -2606,11 +2645,29 @@ fn write_usage_snapshot(input: &serde_json::Value, path: &str) -> Result<UsageSn
         .and_then(serde_json::Value::as_u64)
         .filter(|&window| window > 0);
     let share = |tokens: u64| window.map(|window| tokens as f64 / window as f64 * 100.0);
+    let context_tokens = if claude {
+        input_tokens + output_tokens
+    } else {
+        input_tokens
+    };
     // Claude reports an effort level only for models that take one, and thinking for every model.
     let thinking = input
         .pointer("/thinking/enabled")
         .and_then(serde_json::Value::as_bool);
     let snapshot = UsageSnapshot {
+        identity: input
+            .get("email")
+            .and_then(serde_json::Value::as_str)
+            .filter(|email| !email.is_empty())
+            .map(|email| AccountIdentity {
+                email: Some(email.to_owned()),
+                organization: None,
+                plan: input
+                    .get("plan_tier")
+                    .and_then(serde_json::Value::as_str)
+                    .filter(|plan| !plan.is_empty())
+                    .map(str::to_owned),
+            }),
         model: input
             .pointer("/model/display_name")
             .and_then(serde_json::Value::as_str)
@@ -2619,6 +2676,7 @@ fn write_usage_snapshot(input: &serde_json::Value, path: &str) -> Result<UsageSn
             Some(false) => Some("off".into()),
             _ => input
                 .pointer("/effort/level")
+                .or_else(|| input.pointer("/model/effort"))
                 .and_then(serde_json::Value::as_str)
                 .map(str::to_owned)
                 .or_else(|| thinking.map(|_| "on".into())),
@@ -2631,10 +2689,9 @@ fn write_usage_snapshot(input: &serde_json::Value, path: &str) -> Result<UsageSn
                 .or_else(|| context["current_usage"]["service_tier"].as_str())
                 .map(str::to_owned)
         },
-        context_used_percent: reported
-            .map(|reported| share(input_tokens + output_tokens).unwrap_or(reported)),
+        context_used_percent: reported.map(|reported| share(context_tokens).unwrap_or(reported)),
         context_window: window,
-        context_tokens: Some(input_tokens + output_tokens),
+        context_tokens: Some(context_tokens),
         context_compact_percent: reported
             .filter(|&reported| reported > 0.0)
             .zip(share(input_tokens))
@@ -2643,6 +2700,7 @@ fn write_usage_snapshot(input: &serde_json::Value, path: &str) -> Result<UsageSn
             }),
         cost_usd: input
             .pointer("/cost/total_cost_usd")
+            .or_else(|| input.pointer("/cost/total_usd"))
             .and_then(serde_json::Value::as_f64),
         windows,
         conversation: input
@@ -2676,8 +2734,9 @@ pub fn antigravity_title() -> Result<(), String> {
             .unwrap_or_default();
         println!("lite-agy:{id} | {title}");
     }
-    std::env::var("LITE_USAGE_PATH")
-        .map_or(Ok(()), |path| write_usage_snapshot(&input, &path).map(drop))
+    std::env::var("LITE_USAGE_PATH").map_or(Ok(()), |path| {
+        write_usage_snapshot(&input, &path, false).map(drop)
+    })
 }
 
 #[tauri::command]
@@ -3963,23 +4022,24 @@ fn codex_thread<R: Runtime>(
     })
 }
 
+fn is_github_line(line: &&str) -> bool {
+    line.contains("github.com/")
+        || line.contains("gh pr ")
+        || line.contains("gh issue ")
+        || line.contains("gh api ")
+}
+
 // A collapsed command may never reach xterm. Only pass GitHub lines from recent tool
 // calls and results to the same parser as terminal output, never prompts or reasoning.
 fn codex_github_lines(path: &Path) -> Option<String> {
     let mut lines = String::new();
-    let github = |line: &&str| {
-        line.contains("github.com/")
-            || line.contains("gh pr ")
-            || line.contains("gh issue ")
-            || line.contains("gh api ")
-    };
     let mut append = |text: &str| {
-        for line in text.lines().filter(github) {
+        for line in text.lines().filter(is_github_line) {
             lines.push_str(line);
             lines.push('\n');
         }
     };
-    for line in file_tail(path)?.lines().filter(github) {
+    for line in file_tail(path)?.lines().filter(is_github_line) {
         let Ok(event) = serde_json::from_str::<serde_json::Value>(line) else {
             continue;
         };
@@ -4011,17 +4071,56 @@ fn codex_github_lines(path: &Path) -> Option<String> {
     Some(lines)
 }
 
+fn antigravity_github_lines(path: &Path) -> Option<String> {
+    let mut lines = String::new();
+    let mut append = |text: &str| {
+        for line in text.lines().filter(is_github_line) {
+            lines.push_str(line);
+            lines.push('\n');
+        }
+    };
+    for line in file_tail(path)?.lines().filter(is_github_line) {
+        let Ok(event) = serde_json::from_str::<serde_json::Value>(line) else {
+            continue;
+        };
+        match event["type"].as_str() {
+            Some("PLANNER_RESPONSE") => {
+                if let Some(calls) = event["tool_calls"].as_array() {
+                    for call in calls {
+                        if call["name"] == "run_command" {
+                            append(call["args"]["CommandLine"].as_str().unwrap_or_default());
+                        }
+                    }
+                }
+            }
+            Some("GENERIC") => append(event["content"].as_str().unwrap_or_default()),
+            _ => {}
+        }
+    }
+    Some(lines)
+}
+
 #[tauri::command]
-async fn codex_github_output<R: Runtime>(
+async fn session_github_output<R: Runtime>(
     app: AppHandle<R>,
     session_id: String,
+    agent: String,
     account: Option<String>,
 ) -> Result<Option<String>, String> {
     let id = app.state::<ProviderSessions>().get(&session_id)?;
     let Some(id) = id else { return Ok(None) };
-    tauri::async_runtime::spawn_blocking(move || {
-        Ok(codex_thread(&app, account.as_deref(), &id)?
-            .and_then(|thread| codex_github_lines(Path::new(thread["path"].as_str()?))))
+    tauri::async_runtime::spawn_blocking(move || match agent.as_str() {
+        "codex" => Ok(codex_thread(&app, account.as_deref(), &id)?
+            .and_then(|thread| codex_github_lines(Path::new(thread["path"].as_str()?)))),
+        "gemini" => {
+            uuid::Uuid::parse_str(&id).map_err(|_| "Invalid conversation ID")?;
+            let path = provider_home(&app, "gemini", account.as_deref())?
+                .join("antigravity-cli/brain")
+                .join(id)
+                .join(".system_generated/logs/transcript.jsonl");
+            Ok(antigravity_github_lines(&path))
+        }
+        _ => Ok(None),
     })
     .await
     .map_err(|error| error.to_string())?
@@ -4088,10 +4187,19 @@ async fn carry_conversation<R: Runtime>(
                 claude_launch_id(&app, from.as_deref(), &session_id, known.as_deref(), |_| {
                     true
                 });
-            let stale =
-                usage_directory(&app, to.as_deref())?.join(format!("usage-{session_id}.json"));
+            let stale = usage_directory(&app, "claude", to.as_deref())?
+                .join(format!("usage-{session_id}.json"));
             let _ = fs::remove_file(stale);
             return Ok(saved.then_some(id));
+        }
+        if agent == "gemini" {
+            if let Some(account) = to.as_deref() {
+                prepare_account_home(&app, "gemini", account)?;
+            }
+            let stale = usage_directory(&app, "gemini", to.as_deref())?
+                .join(format!("usage-{session_id}.json"));
+            let _ = fs::remove_file(stale);
+            return Ok(known);
         }
         let Some(mut path) = known
             .map(|thread| codex_thread(&app, from.as_deref(), &thread))
@@ -4596,6 +4704,143 @@ fn codex_identity(
     }
 }
 
+// Antigravity's CLI as an account's sessions run it, for non-interactive status and usage checks.
+fn antigravity_cli<R: Runtime>(app: &AppHandle<R>, account: Option<&str>) -> Option<Command> {
+    let mut command = Command::new(resolve_executable("agy")?);
+    command
+        .env("PATH", user_path()?)
+        .stdin(Stdio::null())
+        .stderr(Stdio::null());
+    if let Some(account) = account {
+        let home = provider_home(app, "gemini", Some(account)).ok()?;
+        command
+            .args(["--gemini_dir", &path_text(&home)])
+            .env("AGY_CLI_FORCE_FILE_TOKEN_STORAGE", "1");
+    }
+    Some(command)
+}
+
+fn antigravity_identity<R: Runtime>(
+    app: &AppHandle<R>,
+    account: Option<&str>,
+) -> Option<Option<AccountIdentity>> {
+    let mut command = antigravity_cli(app, account)?;
+    command.args(["login", "--status"]);
+    let output = command.output().ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let line = stdout.lines().find_map(|line| {
+        line.trim()
+            .strip_prefix("Signed in as ")
+            .map(|rest| rest.trim_end_matches('.'))
+    })?;
+    let (email, plan) = match line.rsplit_once(" (") {
+        Some((email, rest)) => (
+            email.trim(),
+            rest.strip_suffix(')')
+                .map(str::trim)
+                .filter(|method| !method.eq_ignore_ascii_case("Google OAuth"))
+                .map(str::to_owned),
+        ),
+        None => (line.trim(), None),
+    };
+    Some((!email.is_empty()).then(|| AccountIdentity {
+        email: Some(email.to_owned()),
+        organization: None,
+        plan,
+    }))
+}
+
+fn antigravity_limits<R: Runtime>(
+    app: &AppHandle<R>,
+    account: Option<&str>,
+    fresh: bool,
+) -> Vec<UsageWindow> {
+    static CACHE: Mutex<BTreeMap<Option<String>, (Instant, Vec<UsageWindow>)>> =
+        Mutex::new(BTreeMap::new());
+    let key = account.map(str::to_owned);
+    // Record the attempt before spawning so concurrent 1-second polls do not stampede the CLI.
+    if let Ok(mut cache) = CACHE.lock() {
+        if !fresh
+            && let Some((fetched, windows)) = cache.get(&key)
+            && fetched.elapsed() < Duration::from_secs(60)
+        {
+            return windows.clone();
+        }
+        let existing = cache
+            .get(&key)
+            .map(|(_, windows)| windows.clone())
+            .unwrap_or_default();
+        cache.insert(key.clone(), (Instant::now(), existing));
+    }
+    let Some(mut command) = antigravity_cli(app, account) else {
+        return Vec::new();
+    };
+    let Ok(mut child) = command
+        .args(["usage", "--json"])
+        .stdout(Stdio::piped())
+        .spawn()
+    else {
+        return Vec::new();
+    };
+    let started = Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) if started.elapsed() > Duration::from_secs(5) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+            Ok(None) => thread::sleep(Duration::from_millis(25)),
+            Err(_) => break None,
+        }
+    };
+    let mut windows = Vec::new();
+    let mut stdout = Vec::new();
+    if status.is_some_and(|status| status.success())
+        && let Some(mut pipe) = child.stdout.take()
+        && pipe.read_to_end(&mut stdout).is_ok()
+        && let Ok(report) = serde_json::from_slice::<serde_json::Value>(&stdout)
+        && let Some(groups) = report
+            .pointer("/command/data/groups")
+            .and_then(serde_json::Value::as_array)
+    {
+        for group in groups {
+            let Some(buckets) = group["buckets"].as_array() else {
+                continue;
+            };
+            for bucket in buckets {
+                let Some(id) = bucket["id"].as_str() else {
+                    continue;
+                };
+                let Some(remaining) = bucket["remaining_fraction"]
+                    .as_f64()
+                    .filter(|_| bucket["disabled"] != true)
+                else {
+                    continue;
+                };
+                let resets_at = bucket["reset_time"]
+                    .as_str()
+                    .and_then(|reset| chrono::DateTime::parse_from_rfc3339(reset).ok())
+                    .map(|reset| reset.timestamp().max(0) as u64);
+                windows.push(UsageWindow {
+                    label: antigravity_quota_label(id),
+                    used_percent: (1.0 - remaining) * 100.0,
+                    resets_at,
+                    window_minutes: None,
+                });
+            }
+        }
+    }
+    if let Ok(mut cache) = CACHE.lock() {
+        cache.insert(key, (Instant::now(), windows.clone()));
+    }
+    windows
+}
+
 // The usage panel names the account a session's limits belong to.
 #[tauri::command]
 async fn claude_account(
@@ -4731,6 +4976,29 @@ async fn provider_auth<R: Runtime>(
                     Ok(((method, identity), week))
                 })
                 .unwrap_or_default()
+            } else if name == "gemini" {
+                let identity = antigravity_identity(&app, account.as_deref());
+                let week = (hint.is_none() && identity.is_some())
+                    .then(|| {
+                        let windows = antigravity_limits(&app, account.as_deref(), true);
+                        windows
+                            .iter()
+                            .find(|window| window.label == "Gemini · Week")
+                            .or_else(|| {
+                                windows
+                                    .iter()
+                                    .find(|window| window.label.ends_with(" · Week"))
+                            })
+                            .cloned()
+                    })
+                    .flatten();
+                (
+                    (
+                        identity.is_some().then_some(CliAuthMethod::Provider),
+                        identity.flatten(),
+                    ),
+                    week,
+                )
             } else {
                 ((cli_auth(&app, name), None), None)
             };
@@ -4751,7 +5019,7 @@ async fn provider_auth<R: Runtime>(
                 .copied()
                 .chain(["qwen"])
                 .map(|name| (name, None))
-                .chain(["claude", "codex"].into_iter().flat_map(|name| {
+                .chain(["claude", "codex", "gemini"].into_iter().flat_map(|name| {
                     accounts
                         .get(name)
                         .into_iter()
@@ -4892,8 +5160,8 @@ fn session_arguments(launch: &SessionCommand<'_>) -> Result<Vec<String>, String>
 
 // Flags the user typed for a session, split as a shell would. A flag that takes control of which
 // conversation starts or resumes, or replaces the settings and title Lite reads usage and resume from,
-// is refused. Only Claude Code and Codex have those flags protected, so other agents take none; a shell
-// ignores the field.
+// is refused. Only Claude Code, Codex, and Antigravity CLI have those flags protected, so other agents
+// take none; a shell ignores the field.
 fn session_flags(agent: &str, flags: Option<&str>) -> Result<Vec<String>, String> {
     let Some(flags) = flags.filter(|_| agent != "shell") else {
         return Ok(Vec::new());
@@ -4967,8 +5235,31 @@ fn session_flags(agent: &str, flags: Option<&str>) -> Result<Vec<String>, String
                 })
                 .map(conflict)
         }
+        "gemini" => flags.iter().find_map(|flag| {
+            if matches!(
+                flag.split('=').next().unwrap_or_default(),
+                "--conversation"
+                    | "--resume"
+                    | "-r"
+                    | "--continue"
+                    | "-c"
+                    | "--settings"
+                    | "--gemini_dir"
+            ) {
+                Some(conflict(flag))
+            } else if flag
+                .strip_prefix('-')
+                .is_some_and(|short| !short.starts_with('-') && short.contains(['c', 'r']))
+            {
+                Some(format!(
+                    "{flag} can change the conversation through a short option. Write options separately."
+                ))
+            } else {
+                None
+            }
+        }),
         _ if flags.is_empty() => None,
-        _ => return Err("Flags are available for Claude Code and Codex only.".into()),
+        _ => return Err("Flags are available for Claude Code, Codex, and Antigravity CLI only.".into()),
     };
     refused.map_or(Ok(flags), Err)
 }
@@ -5217,6 +5508,11 @@ fn agent_command<R: Runtime>(
     let mut command = match agent {
         "claude" | "gemini" | "kimi" | "qwen" => {
             let mut command = agent_builder(agent)?;
+            if agent == "gemini"
+                && let Some(home) = &account_home
+            {
+                command.args(["--gemini_dir", &path_text(home)]);
+            }
             // Kimi only resumes an exact id: `--continue` would make two tabs in one directory share
             // its latest session and leave neither able to discover which session it is showing.
             command.args(session_arguments(launch)?);
@@ -5334,8 +5630,12 @@ fn agent_command<R: Runtime>(
     }
     // A named account is there for its own sign-in, so the key Lite holds stays with the default account.
     if let Some(home) = account_home {
-        let (variable, _) = provider_home_parts(agent).ok_or("Unknown session type")?;
-        command.env(variable, home);
+        if agent == "gemini" {
+            command.env("AGY_CLI_FORCE_FILE_TOKEN_STORAGE", "1");
+        } else {
+            let (variable, _) = provider_home_parts(agent).ok_or("Unknown session type")?;
+            command.env(variable, home);
+        }
     }
     let key = api_key_env(agent, provider)
         .filter(|_| launch.account.is_none())
@@ -5348,11 +5648,9 @@ fn agent_command<R: Runtime>(
         );
         command.args(["--settings", &antigravity_settings(&title, key.is_some())]);
         // The title command inherits the snapshot path: a second quoted argument breaks Windows `cmd /c`.
-        let usage = app
-            .path()
-            .app_data_dir()
-            .map_err(|error| error.to_string())?
-            .join(format!("usage-{session_id}.json"));
+        let usage_dir = usage_directory(app, "gemini", launch.account)?;
+        fs::create_dir_all(&usage_dir).map_err(|error| error.to_string())?;
+        let usage = usage_dir.join(format!("usage-{session_id}.json"));
         command.env("LITE_USAGE_PATH", usage);
     }
     // The key reaches the CLI through the variable it already reads, and only for this session.
@@ -5375,18 +5673,24 @@ fn login_command<R: Runtime>(
         }
         _ => agent_builder(agent)?,
     };
+    if let Some(account) = account {
+        let home = prepare_account_home(app, agent, account)?;
+        if agent == "gemini" {
+            command.args(["--gemini_dir", &path_text(&home)]);
+            command.env("AGY_CLI_FORCE_FILE_TOKEN_STORAGE", "1");
+        } else {
+            let (variable, _) = provider_home_parts(agent).ok_or("Unknown session type")?;
+            command.env(variable, home);
+        }
+    }
     command.args(match agent {
         "claude" | "shell" => vec!["auth", "login"],
-        "codex" | "kimi" => vec!["login"],
-        "gemini" | "qwen" => Vec::new(),
+        "codex" | "kimi" | "gemini" => vec!["login"],
+        "qwen" => Vec::new(),
         _ => return Err("This provider signs in with an API key".into()),
     });
     if let Some(path) = user_path() {
         command.env("PATH", path);
-    }
-    if let Some(account) = account {
-        let (variable, _) = provider_home_parts(agent).ok_or("Unknown session type")?;
-        command.env(variable, prepare_account_home(app, agent, account)?);
     }
     Ok(command)
 }
@@ -6194,6 +6498,20 @@ PYCODEX
     fi
 done
 "#, entries = shared_entries(agent).join(" "), profile = ACCOUNT_PROFILE_FILE, binding_keys = ACCOUNT_BINDINGS.join(" "), permissions = CODEX_PERMISSIONS.join(" "), memory_models = MEMORY_MODEL_KEYS.join(" "), limit = MAX_FILE_BYTES));
+            } else if agent == "gemini" {
+                let shared_dirs = GEMINI_SHARED_DIRS
+                    .iter()
+                    .map(|dir| format!("\"$d/{dir}\""))
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                setup.push_str(&format!(
+                    "mkdir -p {shared_dirs} \"$a/antigravity-cli\" || exit 1; \
+for n in {}; do [ -e \"$d/$n\" ] && ! [ -e \"$a/$n\" ] && ! [ -L \"$a/$n\" ] && ln -s \"$d/$n\" \"$a/$n\"; done; \
+export AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1; ",
+                    shared_entries(agent).join(" ")
+                ));
+                command.insert(1, "--gemini_dir".into());
+                command.insert(2, "\"$a\"".into());
             } else {
                 setup.push_str(&format!(
                     "for n in {}; do [ -e \"$d/$n\" ] && ! [ -e \"$a/$n\" ] && ! [ -L \"$a/$n\" ] && ln -s \"$d/$n\" \"$a/$n\"; done; ",
@@ -6202,7 +6520,9 @@ done
                 command.insert(1, "\"$@\"".into());
                 setup.push_str("g=\"${CLAUDE_CONFIG_DIR:-$HOME}/.claude.json\"; set --; grep -q '^  \"mcpServers\": {' \"$g\" 2>/dev/null && set -- --mcp-config \"$g\"; ");
             }
-            setup.push_str(&format!("export {variable}=\"$a\"; "));
+            if agent != "gemini" {
+                setup.push_str(&format!("export {variable}=\"$a\"; "));
+            }
         }
         if launch.uses_account_profile() {
             command.insert(1, "\"$@\"".into());
@@ -6288,10 +6608,12 @@ async fn spawn_session<R: Runtime>(
     if account.is_some()
         && !matches!(
             (agent.as_str(), provider.as_deref()),
-            ("claude", _) | ("codex", None | Some("openai"))
+            ("claude" | "gemini", _) | ("codex", None | Some("openai"))
         )
     {
-        return Err("Named accounts require Claude Code or Codex with OpenAI".into());
+        return Err(
+            "Named accounts require Claude Code, Antigravity CLI, or Codex with OpenAI".into(),
+        );
     }
     let flags = session_flags(&agent, flags.as_deref())?;
     // A provider login runs locally without a project or a folder grant.
@@ -7003,6 +7325,7 @@ fn delete_session_data<R: Runtime>(
     app: AppHandle<R>,
     provider_sessions: State<ProviderSessions>,
     session_id: String,
+    agent: String,
     account: Option<String>,
 ) -> Result<(), String> {
     uuid::Uuid::parse_str(&session_id).map_err(|_| "Invalid session ID")?;
@@ -7012,7 +7335,7 @@ fn delete_session_data<R: Runtime>(
         .map_err(|error| error.to_string())?;
     for path in [
         directory.join(format!("claude-{session_id}.json")),
-        usage_directory(&app, account.as_deref())?.join(format!("usage-{session_id}.json")),
+        usage_directory(&app, &agent, account.as_deref())?.join(format!("usage-{session_id}.json")),
     ] {
         match fs::remove_file(path) {
             Ok(()) => {}
@@ -8876,7 +9199,7 @@ async fn read_usage<R: Runtime>(
                 if agent == "claude" {
                     refresh_claude_usage(&app, account.as_deref());
                 }
-                let directory = usage_directory(&app, account.as_deref())?;
+                let directory = usage_directory(&app, &agent, account.as_deref())?;
                 let path = directory.join(format!("usage-{session_id}.json"));
                 let mut usage = match fs::read(path) {
                     Ok(bytes) => {
@@ -8890,9 +9213,14 @@ async fn read_usage<R: Runtime>(
                         .unwrap_or_default(),
                     Err(error) => return Err(error.to_string()),
                 };
-                // Claude's limits are account-wide, while its context and cost belong to this session.
+                // Account limits are account-wide, while context and cost belong to this session.
                 if agent == "claude" {
                     usage.windows = claude_limits(&app, account.as_deref());
+                } else if agent == "gemini"
+                    && usage.windows.is_empty()
+                    && (account.is_some() || saved_api_key(&app, "gemini", None).is_none())
+                {
+                    usage.windows = antigravity_limits(&app, account.as_deref(), false);
                 }
                 let now = SystemTime::now()
                     .duration_since(SystemTime::UNIX_EPOCH)
@@ -9304,7 +9632,7 @@ pub fn run() {
             choose_directory,
             follow_directory,
             github_items,
-            codex_github_output,
+            session_github_output,
             use_directory,
             use_ssh_directory,
             default_directory,

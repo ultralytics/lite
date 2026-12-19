@@ -147,11 +147,16 @@ export interface AccountIdentity {
 
 export function identityText({ email, organization, plan }: AccountIdentity): string {
   const tier = plan?.replace(/_/g, " ").replace(/\b\w/g, (letter) => letter.toUpperCase());
-  const personal = plan && ["free", "go", "plus", "pro", "prolite", "promax", "max"].includes(plan);
+  const personal =
+    plan && ["free", "go", "plus", "pro", "prolite", "promax", "max", "ultra"].includes(plan.toLowerCase());
   return [organization || (personal ? "Personal" : ""), tier, email].filter(Boolean).join(" · ");
 }
 
-type AccountAgent = "claude" | "codex";
+export type AccountAgent = "claude" | "codex" | "gemini";
+export const ACCOUNT_AGENTS: readonly AccountAgent[] = ["codex", "claude", "gemini"];
+export function isAccountAgent(agent: string): agent is AccountAgent {
+  return agent === "claude" || agent === "codex" || agent === "gemini";
+}
 const ACCOUNT_NAME = /^[a-z0-9][a-z0-9_-]{0,31}$/;
 const accountsKey = (agent: AccountAgent) => `lite.${agent}Accounts.v1`;
 const accountListeners = new Set<() => void>();
@@ -176,7 +181,7 @@ function profiles(agent: AccountAgent) {
   };
 }
 
-let accounts = { claude: profiles("claude"), codex: profiles("codex") };
+let accounts = { claude: profiles("claude"), codex: profiles("codex"), gemini: profiles("gemini") };
 
 function updateAccounts(agent: AccountAgent, { names, picked, hidden }: Partial<ReturnType<typeof profiles>>) {
   if (names) localStorage.setItem(accountsKey(agent), JSON.stringify(names));
@@ -227,7 +232,7 @@ export type AccountRow = ReturnType<typeof accountList>["rows"][number];
 
 export function useAccounts(auth?: ProviderAuth[], remote = false) {
   const stored = useSyncExternalStore(subscribeAccounts, () => accounts);
-  return (id: string) => accountList(id, auth, id === "claude" || id === "codex" ? stored[id] : undefined, remote);
+  return (id: string) => accountList(id, auth, isAccountAgent(id) ? stored[id] : undefined, remote);
 }
 
 export function pickAccount(agent: AccountAgent, picked: string) {
@@ -269,8 +274,10 @@ export function newAccount(agent: AccountAgent, remote = false) {
   return { agent, account };
 }
 
-export function readProviderAuth({ claude, codex } = accounts) {
-  return invoke<ProviderAuth[]>("provider_auth", { accounts: { claude: claude.names, codex: codex.names } });
+export function readProviderAuth({ claude, codex, gemini } = accounts) {
+  return invoke<ProviderAuth[]>("provider_auth", {
+    accounts: { claude: claude.names, codex: codex.names, gemini: gemini.names },
+  });
 }
 
 export async function finishSignIn(agent: AccountAgent, account?: string) {
@@ -312,7 +319,6 @@ export function ProviderAuthDescription({
 }) {
   const hint = status?.keyHint;
   if (!status) return "Checking…";
-  if (provider.agent === "gemini" && !hint) return "Sign-in managed by Antigravity";
   if (!hint && !status.cliAuthMethod) return "Not set up";
   const text = hint
     ? "API key saved in Lite"
