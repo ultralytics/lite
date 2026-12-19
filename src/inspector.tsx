@@ -1843,15 +1843,17 @@ function GitPanel({
     scan();
     let disposed = false;
     const readCommands = async () => {
-      const output = await invoke<string | null>("codex_github_output", { sessionId, account }).catch(() => null);
+      const output = await invoke<string | null>("session_github_output", { sessionId, agent, account }).catch(
+        () => null,
+      );
       if (!disposed && output) {
         rememberGitHubReferences(sessionId, output);
         setReferences(namedInSession(sessionId, remote));
       }
     };
-    const localCodex = agent === "codex" && !host;
-    if (localCodex) void readCommands();
-    const stop = localCodex && subscribeNotifications(sessionId, readCommands);
+    const localTranscript = (agent === "codex" || agent === "gemini") && !host;
+    if (localTranscript) void readCommands();
+    const stop = localTranscript && subscribeNotifications(sessionId, readCommands);
     return () => {
       disposed = true;
       if (stop) stop();
@@ -2279,7 +2281,9 @@ function UsagePanel({
                     <div
                       className="relative mt-3"
                       title={
-                        usage.contextCompactPercent != null ? "Claude compacts the conversation at the mark" : undefined
+                        usage.contextCompactPercent != null
+                          ? `${agentLabel(session.agent)} compacts the conversation at the mark`
+                          : undefined
                       }
                     >
                       <Meter
@@ -2289,7 +2293,7 @@ function UsagePanel({
                       />
                       {usage.contextCompactPercent != null ? (
                         <span
-                          className="absolute -inset-y-0.5 w-0.5 -translate-x-1/2 rounded-full bg-foreground"
+                          className="absolute -inset-y-0.5 w-0.5 -translate-x-1/2 rounded-full bg-foreground transition-[left] duration-500 ease-out motion-reduce:transition-none"
                           style={{ left: `${usage.contextCompactPercent}%` }}
                         />
                       ) : null}

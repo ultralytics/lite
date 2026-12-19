@@ -45,9 +45,11 @@ import { toast } from "@/components/ui/toast";
 import { Meter, relativeAge, SearchInput } from "@/inspector";
 import { cn } from "@/lib/utils";
 import {
+  type AccountAgent,
   type AccountRow,
   ApiKeyDialog,
   AUTH_PROVIDERS,
+  isAccountAgent,
   type KeyProvider,
   newAccount,
   type ProviderAuth,
@@ -839,7 +841,7 @@ export function NewSessionDialog({
     // Locally an agent starts only once its check answered that it can; SSH checks on the host.
     if (busy || !placeReady || remoteUnsupported(remote, choice) || (!remote && !status)) return;
     if (!remote && status && !status.available) setUp(choice);
-    else if ((choice.id === "claude" || choice.id === "codex") && !accounts(choice.id).selected) {
+    else if (isAccountAgent(choice.id) && !accounts(choice.id).selected) {
       setDefaultAgent(agent);
       onSignIn(newAccount(choice.id));
     } else void create(choice, resume);
@@ -980,6 +982,7 @@ export function NewSessionDialog({
       "Checking…"
     );
     const disabled = busy || !placeReady || unsupported || (!remote && !state);
+    const accountAgent = isAccountAgent(choice.id) ? choice.id : undefined;
     return (
       <div
         key={agent}
@@ -1065,9 +1068,9 @@ export function NewSessionDialog({
             <History aria-hidden="true" />
           </ActionIconButton>
         ) : null}
-        {(agent === "codex" && choice.id === "codex") || agent === "claude" ? (
+        {accountAgent ? (
           <AccountMenu
-            agent={agent}
+            agent={accountAgent}
             rows={rows}
             value={account ?? ""}
             finalFocus={placeRef}
@@ -1075,12 +1078,12 @@ export function NewSessionDialog({
             remote={remote}
             disabled={busy || (!remote && !state?.available)}
             onPick={(value) => {
-              pickAccount(agent, value);
+              pickAccount(accountAgent, value);
               setDefaultAgent(agent);
             }}
             onAdd={() => {
               setDefaultAgent(agent);
-              const target = newAccount(agent, remote);
+              const target = newAccount(accountAgent, remote);
               if (!remote) onSignIn(target);
             }}
             onManage={() => {
@@ -1773,8 +1776,8 @@ export function NewSessionDialog({
   );
 }
 
-// The accounts a Claude Code or OpenAI sign-in can use, the one in use checked. New Session picks the account
-// new sessions start on; a session's toolbar moves that session to another.
+// The accounts a Claude Code, OpenAI, or Antigravity CLI sign-in can use, the one in use checked. New Session
+// picks the account new sessions start on; a session's toolbar moves that session to another.
 export function AccountMenu({
   agent,
   rows,
@@ -1789,7 +1792,7 @@ export function AccountMenu({
   onAdd,
   onManage,
 }: {
-  agent: "claude" | "codex";
+  agent: AccountAgent;
   rows: AccountRow[];
   value: string;
   auth?: ProviderAuth[];
