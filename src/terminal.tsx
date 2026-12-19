@@ -270,7 +270,7 @@ function escapeHtml(text: string) {
 // space-broken bold phrase never splits into `**a** **b**`.
 function styledRuns(text: string, styles: number[], wrap: (body: string, style: number) => string) {
   const merged = styles.slice(0, text.length);
-  for (let i = 0; i < text.length; ) {
+  for (let i = 0; i < text.length;) {
     if (text[i] !== " ") {
       i++;
       continue;
