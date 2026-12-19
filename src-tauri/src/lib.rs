@@ -1940,15 +1940,6 @@ const CODEX_PERMISSIONS: &[&str] = &[
     "memories",
 ];
 
-const GEMINI_SHARED_DIRS: &[&str] = &[
-    "config",
-    "antigravity-cli/conversations",
-    "antigravity-cli/brain",
-    "antigravity-cli/annotations",
-    "antigravity-cli/implicit",
-    "antigravity-cli/media_cas",
-];
-
 fn shared_entries(agent: &str) -> &'static [&'static str] {
     match agent {
         "claude" => &[
@@ -2005,18 +1996,16 @@ fn prepare_account_home<R: Runtime>(
     let shared = provider_home(app, agent, None)?;
     fs::create_dir_all(&home).map_err(|error| error.to_string())?;
     let codex = agent == "codex";
-    let gemini = agent == "gemini";
-    if codex || gemini {
+    if codex {
         fs::create_dir_all(&shared).map_err(|e| e.to_string())?;
         if home.canonicalize().ok() == shared.canonicalize().ok() {
-            return Err("The default and named account homes are the same directory".into());
+            return Err("The default and named Codex homes are the same directory".into());
         }
     }
     for &name in shared_entries(agent) {
         let link = home.join(name);
         let mut source = shared.join(name);
-        let directory = (codex && name != ACCOUNT_PROFILE_FILE && !name.ends_with(".md"))
-            || (gemini && GEMINI_SHARED_DIRS.contains(&name));
+        let directory = codex && name != ACCOUNT_PROFILE_FILE && !name.ends_with(".md");
         if name == ACCOUNT_PROFILE_FILE {
             let Some(profile) = codex_profile_source(&shared)? else {
                 if link.is_symlink()
@@ -2061,7 +2050,7 @@ fn prepare_account_home<R: Runtime>(
                 continue;
             }
         }
-        if !codex && !directory && !source.exists() {
+        if !codex && !source.exists() {
             continue;
         }
         #[cfg(unix)]
@@ -2079,7 +2068,7 @@ fn prepare_account_home<R: Runtime>(
             })
         };
         if let Err(e) = result
-            && (codex || gemini)
+            && codex
             && e.kind() != std::io::ErrorKind::AlreadyExists
         {
             #[cfg(windows)]
@@ -2370,6 +2359,24 @@ fn claude_reports(directory: &Path) -> [Option<(SystemTime, UsageWindow)>; 2] {
 // request, at most once a minute for an account: Claude answers a sooner ask from the same cache, and an
 // ask that fails leaves the cache as old as it was. No turn runs, so hooks, MCP servers and a transcript
 // stay out of it, and only an account that is signed in has plan usage to ask about.
+fn wait_with_timeout(
+    child: &mut std::process::Child,
+    limit: Duration,
+) -> Option<std::process::ExitStatus> {
+    let started = Instant::now();
+    loop {
+        match child.try_wait().ok()? {
+            Some(status) => return Some(status),
+            None if started.elapsed() > limit => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+            None => thread::sleep(Duration::from_millis(25)),
+        }
+    }
+}
+
 fn refresh_claude_usage<R: Runtime>(app: &AppHandle<R>, account: Option<&str>) -> Option<()> {
     static ASKED: Mutex<BTreeMap<Option<String>, Instant>> = Mutex::new(BTreeMap::new());
     {
@@ -2385,7 +2392,7 @@ fn refresh_claude_usage<R: Runtime>(app: &AppHandle<R>, account: Option<&str>) -
     }
     let (_, config) = claude_global_config(app, account)?;
     config.oauth_account["accountUuid"].as_str()?;
-    let mut child = claude_cli(app, account)?
+    let mut child = agent_cli(app, "claude", account)?
         .args(["-p", "--verbose", "--strict-mcp-config"])
         .args(["--input-format", "stream-json"])
         .args(["--output-format", "stream-json"])
@@ -2398,16 +2405,7 @@ fn refresh_claude_usage<R: Runtime>(app: &AppHandle<R>, account: Option<&str>) -
     // Claude answers what it has read once its input ends, then exits.
     let request = r#"{"type":"control_request","request_id":"lite","request":{"subtype":"get_usage","skip_behaviors":true}}"#;
     let _ = writeln!(child.stdin.take()?, "{request}");
-    let started = Instant::now();
-    while child.try_wait().ok()?.is_none() {
-        if started.elapsed() > Duration::from_secs(5) {
-            let _ = child.kill();
-            let _ = child.wait();
-            return None;
-        }
-        thread::sleep(Duration::from_millis(25));
-    }
-    Some(())
+    wait_with_timeout(&mut child, Duration::from_secs(5)).map(|_| ())
 }
 
 // Claude's account-wide limits, for the usage panel and the new-session dialog alike: the five hours and
@@ -2559,7 +2557,14 @@ pub fn capture_claude_status(path: &str, activity_path: &str) -> Result<(), Stri
     Ok(())
 }
 
-fn antigravity_quota_label(key: &str) -> String {
+fn antigravity_quota_window(
+    key: &str,
+    entry: &serde_json::Value,
+    resets_at: Option<u64>,
+) -> Option<UsageWindow> {
+    let remaining = entry["remaining_fraction"]
+        .as_f64()
+        .filter(|_| entry["disabled"] != true)?;
     let (family, window) = key.rsplit_once('-').unwrap_or((key, ""));
     let family = match family {
         "3p" => "Claude and GPT".into(),
@@ -2570,7 +2575,12 @@ fn antigravity_quota_label(key: &str) -> String {
             .replacen("gemini", "Gemini", 1)
             .replace('-', " "),
     };
-    format!("{family} · {}", window.replace("weekly", "Week"))
+    Some(UsageWindow {
+        label: format!("{family} · {}", window.replace("weekly", "Week")),
+        used_percent: (1.0 - remaining) * 100.0,
+        resets_at,
+        window_minutes: None,
+    })
 }
 
 // Claude's status line and Antigravity's title command share the model and context fields, so one
@@ -2615,22 +2625,10 @@ fn write_usage_snapshot(
             .map_or(0, |duration| duration.as_secs());
         // Keys sort Claude and GPT before Gemini, so the reversed order leads with Gemini's limits.
         for (key, entry) in quota.iter().rev() {
-            let Some(remaining) = entry
-                .get("remaining_fraction")
-                .and_then(serde_json::Value::as_f64)
-                .filter(|_| entry["disabled"] != true)
-            else {
-                continue;
-            };
-            windows.push(UsageWindow {
-                label: antigravity_quota_label(key),
-                used_percent: (1.0 - remaining) * 100.0,
-                resets_at: entry
-                    .get("reset_in_seconds")
-                    .and_then(serde_json::Value::as_u64)
-                    .map(|seconds| now + seconds),
-                window_minutes: None,
-            });
+            let resets_at = entry["reset_in_seconds"].as_u64().map(|s| now + s);
+            if let Some(window) = antigravity_quota_window(key, entry, resets_at) {
+                windows.push(window);
+            }
         }
     }
     // Claude Code and Antigravity measure `used_percentage` against their auto-compact ceiling,
@@ -4022,27 +4020,40 @@ fn codex_thread<R: Runtime>(
     })
 }
 
-fn is_github_line(line: &&str) -> bool {
-    line.contains("github.com/")
-        || line.contains("gh pr ")
-        || line.contains("gh issue ")
-        || line.contains("gh api ")
-}
-
 // A collapsed command may never reach xterm. Only pass GitHub lines from recent tool
 // calls and results to the same parser as terminal output, never prompts or reasoning.
-fn codex_github_lines(path: &Path) -> Option<String> {
+fn transcript_github_lines(path: &Path, agent: &str) -> Option<String> {
     let mut lines = String::new();
+    let github = |line: &&str| {
+        line.contains("github.com/")
+            || line.contains("gh pr ")
+            || line.contains("gh issue ")
+            || line.contains("gh api ")
+    };
     let mut append = |text: &str| {
-        for line in text.lines().filter(is_github_line) {
+        for line in text.lines().filter(github) {
             lines.push_str(line);
             lines.push('\n');
         }
     };
-    for line in file_tail(path)?.lines().filter(is_github_line) {
+    for line in file_tail(path)?.lines().filter(github) {
         let Ok(event) = serde_json::from_str::<serde_json::Value>(line) else {
             continue;
         };
+        if agent == "gemini" {
+            match event["type"].as_str() {
+                Some("PLANNER_RESPONSE") => {
+                    for call in event["tool_calls"].as_array().into_iter().flatten() {
+                        if call["name"] == "run_command" {
+                            append(call["args"]["CommandLine"].as_str().unwrap_or_default());
+                        }
+                    }
+                }
+                Some("GENERIC") => append(event["content"].as_str().unwrap_or_default()),
+                _ => {}
+            }
+            continue;
+        }
         let item = &event["payload"];
         match item["type"].as_str() {
             Some("function_call") => {
@@ -4071,35 +4082,6 @@ fn codex_github_lines(path: &Path) -> Option<String> {
     Some(lines)
 }
 
-fn antigravity_github_lines(path: &Path) -> Option<String> {
-    let mut lines = String::new();
-    let mut append = |text: &str| {
-        for line in text.lines().filter(is_github_line) {
-            lines.push_str(line);
-            lines.push('\n');
-        }
-    };
-    for line in file_tail(path)?.lines().filter(is_github_line) {
-        let Ok(event) = serde_json::from_str::<serde_json::Value>(line) else {
-            continue;
-        };
-        match event["type"].as_str() {
-            Some("PLANNER_RESPONSE") => {
-                if let Some(calls) = event["tool_calls"].as_array() {
-                    for call in calls {
-                        if call["name"] == "run_command" {
-                            append(call["args"]["CommandLine"].as_str().unwrap_or_default());
-                        }
-                    }
-                }
-            }
-            Some("GENERIC") => append(event["content"].as_str().unwrap_or_default()),
-            _ => {}
-        }
-    }
-    Some(lines)
-}
-
 #[tauri::command]
 async fn session_github_output<R: Runtime>(
     app: AppHandle<R>,
@@ -4109,18 +4091,22 @@ async fn session_github_output<R: Runtime>(
 ) -> Result<Option<String>, String> {
     let id = app.state::<ProviderSessions>().get(&session_id)?;
     let Some(id) = id else { return Ok(None) };
-    tauri::async_runtime::spawn_blocking(move || match agent.as_str() {
-        "codex" => Ok(codex_thread(&app, account.as_deref(), &id)?
-            .and_then(|thread| codex_github_lines(Path::new(thread["path"].as_str()?)))),
-        "gemini" => {
-            uuid::Uuid::parse_str(&id).map_err(|_| "Invalid conversation ID")?;
-            let path = provider_home(&app, "gemini", account.as_deref())?
-                .join("antigravity-cli/brain")
-                .join(id)
-                .join(".system_generated/logs/transcript.jsonl");
-            Ok(antigravity_github_lines(&path))
-        }
-        _ => Ok(None),
+    tauri::async_runtime::spawn_blocking(move || {
+        let path = match agent.as_str() {
+            "codex" => codex_thread(&app, account.as_deref(), &id)?
+                .and_then(|thread| thread["path"].as_str().map(PathBuf::from)),
+            "gemini" => {
+                uuid::Uuid::parse_str(&id).map_err(|_| "Invalid conversation ID")?;
+                Some(
+                    provider_home(&app, "gemini", account.as_deref())?
+                        .join("antigravity-cli/brain")
+                        .join(id)
+                        .join(".system_generated/logs/transcript.jsonl"),
+                )
+            }
+            _ => None,
+        };
+        Ok(path.and_then(|path| transcript_github_lines(&path, &agent)))
     })
     .await
     .map_err(|error| error.to_string())?
@@ -4643,18 +4629,26 @@ struct AccountIdentity {
     plan: Option<String>,
 }
 
-// Claude's CLI as an account's sessions run it, for the commands it answers scripts with.
-fn claude_cli<R: Runtime>(app: &AppHandle<R>, account: Option<&str>) -> Option<Command> {
-    let mut command = Command::new(resolve_executable("claude")?);
+// A CLI as an account's sessions run it, for non-interactive status and usage checks.
+fn agent_cli<R: Runtime>(
+    app: &AppHandle<R>,
+    agent: &str,
+    account: Option<&str>,
+) -> Option<Command> {
+    let mut command = Command::new(resolve_executable(agent_executable(agent)?)?);
     command
         .env("PATH", user_path()?)
         .stdin(Stdio::null())
         .stderr(Stdio::null());
     if let Some(account) = account {
-        command.env(
-            "CLAUDE_CONFIG_DIR",
-            provider_home(app, "claude", Some(account)).ok()?,
-        );
+        let home = provider_home(app, agent, Some(account)).ok()?;
+        if agent == "gemini" {
+            command
+                .args(["--gemini_dir", &path_text(&home)])
+                .env("AGY_CLI_FORCE_FILE_TOKEN_STORAGE", "1");
+        } else {
+            command.env(provider_home_parts(agent)?.0, home);
+        }
     }
     Some(command)
 }
@@ -4666,7 +4660,7 @@ fn claude_identity<R: Runtime>(
     app: &AppHandle<R>,
     account: Option<&str>,
 ) -> Option<Option<AccountIdentity>> {
-    let mut command = claude_cli(app, account)?;
+    let mut command = agent_cli(app, "claude", account)?;
     command.args(["auth", "status", "--json"]);
     // Signed out exits with an error, still printing the same summary.
     let status: serde_json::Value = serde_json::from_slice(&command.output().ok()?.stdout).ok()?;
@@ -4704,48 +4698,31 @@ fn codex_identity(
     }
 }
 
-// Antigravity's CLI as an account's sessions run it, for non-interactive status and usage checks.
-fn antigravity_cli<R: Runtime>(app: &AppHandle<R>, account: Option<&str>) -> Option<Command> {
-    let mut command = Command::new(resolve_executable("agy")?);
-    command
-        .env("PATH", user_path()?)
-        .stdin(Stdio::null())
-        .stderr(Stdio::null());
-    if let Some(account) = account {
-        let home = provider_home(app, "gemini", Some(account)).ok()?;
-        command
-            .args(["--gemini_dir", &path_text(&home)])
-            .env("AGY_CLI_FORCE_FILE_TOKEN_STORAGE", "1");
-    }
-    Some(command)
-}
-
 fn antigravity_identity<R: Runtime>(
     app: &AppHandle<R>,
     account: Option<&str>,
 ) -> Option<Option<AccountIdentity>> {
-    let mut command = antigravity_cli(app, account)?;
-    command.args(["login", "--status"]);
-    let output = command.output().ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let line = stdout.lines().find_map(|line| {
-        line.trim()
-            .strip_prefix("Signed in as ")
-            .map(|rest| rest.trim_end_matches('.'))
-    })?;
-    let (email, plan) = match line.rsplit_once(" (") {
-        Some((email, rest)) => (
-            email.trim(),
-            rest.strip_suffix(')')
+    let output = agent_cli(app, "gemini", account)?
+        .args(["login", "--status"])
+        .output()
+        .ok()?;
+    let stdout = output
+        .status
+        .success()
+        .then(|| String::from_utf8_lossy(&output.stdout))?;
+    let line = stdout
+        .lines()
+        .find_map(|l| l.trim().strip_prefix("Signed in as "))?
+        .trim_end_matches('.');
+    let (email, plan) = line
+        .rsplit_once(" (")
+        .map_or((line.trim(), None), |(e, p)| {
+            let plan = p
+                .strip_suffix(')')
                 .map(str::trim)
-                .filter(|method| !method.eq_ignore_ascii_case("Google OAuth"))
-                .map(str::to_owned),
-        ),
-        None => (line.trim(), None),
-    };
+                .filter(|m| !m.eq_ignore_ascii_case("Google OAuth"));
+            (e.trim(), plan.map(str::to_owned))
+        });
     Some((!email.is_empty()).then(|| AccountIdentity {
         email: Some(email.to_owned()),
         organization: None,
@@ -4761,80 +4738,41 @@ fn antigravity_limits<R: Runtime>(
     static CACHE: Mutex<BTreeMap<Option<String>, (Instant, Vec<UsageWindow>)>> =
         Mutex::new(BTreeMap::new());
     let key = account.map(str::to_owned);
-    // Record the attempt before spawning so concurrent 1-second polls do not stampede the CLI.
     if let Ok(mut cache) = CACHE.lock() {
         if !fresh
-            && let Some((fetched, windows)) = cache.get(&key)
-            && fetched.elapsed() < Duration::from_secs(60)
+            && let Some((at, w)) = cache.get(&key)
+            && at.elapsed() < Duration::from_secs(60)
         {
-            return windows.clone();
+            return w.clone();
         }
-        let existing = cache
-            .get(&key)
-            .map(|(_, windows)| windows.clone())
-            .unwrap_or_default();
+        let existing = cache.get(&key).map(|(_, w)| w.clone()).unwrap_or_default();
         cache.insert(key.clone(), (Instant::now(), existing));
     }
-    let Some(mut command) = antigravity_cli(app, account) else {
+    let Some(mut child) = agent_cli(app, "gemini", account).and_then(|mut c| {
+        c.args(["usage", "--json"])
+            .stdout(Stdio::piped())
+            .spawn()
+            .ok()
+    }) else {
         return Vec::new();
     };
-    let Ok(mut child) = command
-        .args(["usage", "--json"])
-        .stdout(Stdio::piped())
-        .spawn()
-    else {
-        return Vec::new();
-    };
-    let started = Instant::now();
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break Some(status),
-            Ok(None) if started.elapsed() > Duration::from_secs(5) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                break None;
-            }
-            Ok(None) => thread::sleep(Duration::from_millis(25)),
-            Err(_) => break None,
-        }
-    };
-    let mut windows = Vec::new();
     let mut stdout = Vec::new();
-    if status.is_some_and(|status| status.success())
-        && let Some(mut pipe) = child.stdout.take()
-        && pipe.read_to_end(&mut stdout).is_ok()
-        && let Ok(report) = serde_json::from_slice::<serde_json::Value>(&stdout)
-        && let Some(groups) = report
-            .pointer("/command/data/groups")
-            .and_then(serde_json::Value::as_array)
-    {
-        for group in groups {
-            let Some(buckets) = group["buckets"].as_array() else {
-                continue;
-            };
-            for bucket in buckets {
-                let Some(id) = bucket["id"].as_str() else {
-                    continue;
-                };
-                let Some(remaining) = bucket["remaining_fraction"]
-                    .as_f64()
-                    .filter(|_| bucket["disabled"] != true)
-                else {
-                    continue;
-                };
-                let resets_at = bucket["reset_time"]
-                    .as_str()
-                    .and_then(|reset| chrono::DateTime::parse_from_rfc3339(reset).ok())
-                    .map(|reset| reset.timestamp().max(0) as u64);
-                windows.push(UsageWindow {
-                    label: antigravity_quota_label(id),
-                    used_percent: (1.0 - remaining) * 100.0,
-                    resets_at,
-                    window_minutes: None,
-                });
-            }
-        }
-    }
+    let windows = wait_with_timeout(&mut child, Duration::from_secs(5))
+        .filter(|s| s.success())
+        .and_then(|_| child.stdout.take()?.read_to_end(&mut stdout).ok())
+        .and_then(|_| serde_json::from_slice::<serde_json::Value>(&stdout).ok())
+        .and_then(|r| r.pointer("/command/data/groups")?.as_array().cloned())
+        .into_iter()
+        .flatten()
+        .flat_map(|g| g["buckets"].as_array().cloned().unwrap_or_default())
+        .filter_map(|b| {
+            let resets_at = b["reset_time"]
+                .as_str()
+                .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+                .map(|t| t.timestamp().max(0) as u64);
+            antigravity_quota_window(b["id"].as_str()?, &b, resets_at)
+        })
+        .collect::<Vec<_>>();
     if let Ok(mut cache) = CACHE.lock() {
         cache.insert(key, (Instant::now(), windows.clone()));
     }
@@ -5174,40 +5112,60 @@ fn session_flags(agent: &str, flags: Option<&str>) -> Result<Vec<String>, String
         )
     };
     let refused = match agent {
-        "claude" => flags.iter().find_map(|flag| {
-            if matches!(
-                flag.split('=').next().unwrap_or_default(),
-                "--resume"
-                    | "-r"
-                    | "--continue"
-                    | "-c"
-                    | "--session-id"
-                    | "--settings"
-                    | "--fork-session"
-                    | "--from-pr"
-                    | "--teleport"
-                    | "--cloud"
-                    | "--bg"
-                    | "--background"
-                    | "--worktree"
-                    | "--bare"
-                    | "--no-session-persistence"
-                    | "--environment"
-            ) {
-                Some(conflict(flag))
-            } else if flag
-                .strip_prefix('-')
-                .is_some_and(|short| !short.starts_with('-') && short.contains(['c', 'r', 'w']))
-            {
-                // Short options combine and take attached values; session and worktree selectors
-                // must not replace the conversation or workspace Lite owns.
-                Some(format!(
-                    "{flag} can change the conversation or workspace through a short option. Write attached values separately, for example -n mycar."
-                ))
+        "claude" | "gemini" => {
+            let (blocked, shorts): (&[&str], &[char]) = if agent == "claude" {
+                (
+                    &[
+                        "--resume",
+                        "-r",
+                        "--continue",
+                        "-c",
+                        "--session-id",
+                        "--settings",
+                        "--fork-session",
+                        "--from-pr",
+                        "--teleport",
+                        "--cloud",
+                        "--bg",
+                        "--background",
+                        "--worktree",
+                        "--bare",
+                        "--no-session-persistence",
+                        "--environment",
+                    ],
+                    &['c', 'r', 'w'],
+                )
             } else {
-                None
-            }
-        }),
+                (
+                    &[
+                        "--conversation",
+                        "--resume",
+                        "-r",
+                        "--continue",
+                        "-c",
+                        "--settings",
+                        "--gemini_dir",
+                    ],
+                    &['c', 'r'],
+                )
+            };
+            flags.iter().find_map(|flag| {
+                if blocked.contains(&flag.split('=').next().unwrap_or_default()) {
+                    Some(conflict(flag))
+                } else if flag
+                    .strip_prefix('-')
+                    .is_some_and(|s| !s.starts_with('-') && s.contains(shorts))
+                {
+                    // Short options combine and take attached values; session and worktree selectors
+                    // must not replace the conversation or workspace Lite owns.
+                    Some(format!(
+                        "{flag} can change the conversation or workspace through a short option. Write attached values separately, for example -n mycar."
+                    ))
+                } else {
+                    None
+                }
+            })
+        }
         "codex" => {
             // A config override is the word after `-c` or `--config`, or the text attached to
             // either. Only its key is checked: a `tui` table replaces the whole table, so it drops
@@ -5227,39 +5185,25 @@ fn session_flags(agent: &str, flags: Option<&str>) -> Result<Vec<String>, String
                             .filter(|setting| !setting.is_empty())
                     };
                     after_config = matches!(flag.as_str(), "-c" | "--config");
-                    let key = setting.and_then(|setting| setting.split('=').next()).map(str::trim);
+                    let key = setting
+                        .and_then(|setting| setting.split('=').next())
+                        .map(str::trim);
                     matches!(flag.as_str(), "resume" | "fork")
-                        || matches!(flag.split('=').next(), Some("--remote" | "--cd" | "--worktree"))
+                        || matches!(
+                            flag.split('=').next(),
+                            Some("--remote" | "--cd" | "--worktree")
+                        )
                         || flag.starts_with("-C")
                         || key.is_some_and(|key| key == "tui" || key.contains("terminal_title"))
                 })
                 .map(conflict)
         }
-        "gemini" => flags.iter().find_map(|flag| {
-            if matches!(
-                flag.split('=').next().unwrap_or_default(),
-                "--conversation"
-                    | "--resume"
-                    | "-r"
-                    | "--continue"
-                    | "-c"
-                    | "--settings"
-                    | "--gemini_dir"
-            ) {
-                Some(conflict(flag))
-            } else if flag
-                .strip_prefix('-')
-                .is_some_and(|short| !short.starts_with('-') && short.contains(['c', 'r']))
-            {
-                Some(format!(
-                    "{flag} can change the conversation through a short option. Write options separately."
-                ))
-            } else {
-                None
-            }
-        }),
         _ if flags.is_empty() => None,
-        _ => return Err("Flags are available for Claude Code, Codex, and Antigravity CLI only.".into()),
+        _ => {
+            return Err(
+                "Flags are available for Claude Code, Codex, and Antigravity CLI only.".into(),
+            );
+        }
     };
     refused.map_or(Ok(flags), Err)
 }
@@ -5492,6 +5436,21 @@ impl SessionCommand<'_> {
     }
 }
 
+fn apply_account_home(
+    command: &mut CommandBuilder,
+    agent: &str,
+    home: &Path,
+) -> Result<(), String> {
+    if agent == "gemini" {
+        command.args(["--gemini_dir", &path_text(home)]);
+        command.env("AGY_CLI_FORCE_FILE_TOKEN_STORAGE", "1");
+    } else {
+        let (variable, _) = provider_home_parts(agent).ok_or("Unknown session type")?;
+        command.env(variable, home);
+    }
+    Ok(())
+}
+
 fn agent_command<R: Runtime>(
     app: &AppHandle<R>,
     launch: &SessionCommand<'_>,
@@ -5508,10 +5467,8 @@ fn agent_command<R: Runtime>(
     let mut command = match agent {
         "claude" | "gemini" | "kimi" | "qwen" => {
             let mut command = agent_builder(agent)?;
-            if agent == "gemini"
-                && let Some(home) = &account_home
-            {
-                command.args(["--gemini_dir", &path_text(home)]);
+            if let Some(home) = &account_home {
+                apply_account_home(&mut command, agent, home)?;
             }
             // Kimi only resumes an exact id: `--continue` would make two tabs in one directory share
             // its latest session and leave neither able to discover which session it is showing.
@@ -5629,13 +5586,10 @@ fn agent_command<R: Runtime>(
         command.env("PATH", path);
     }
     // A named account is there for its own sign-in, so the key Lite holds stays with the default account.
-    if let Some(home) = account_home {
-        if agent == "gemini" {
-            command.env("AGY_CLI_FORCE_FILE_TOKEN_STORAGE", "1");
-        } else {
-            let (variable, _) = provider_home_parts(agent).ok_or("Unknown session type")?;
-            command.env(variable, home);
-        }
+    if agent == "codex"
+        && let Some(home) = &account_home
+    {
+        apply_account_home(&mut command, agent, home)?;
     }
     let key = api_key_env(agent, provider)
         .filter(|_| launch.account.is_none())
@@ -5675,13 +5629,7 @@ fn login_command<R: Runtime>(
     };
     if let Some(account) = account {
         let home = prepare_account_home(app, agent, account)?;
-        if agent == "gemini" {
-            command.args(["--gemini_dir", &path_text(&home)]);
-            command.env("AGY_CLI_FORCE_FILE_TOKEN_STORAGE", "1");
-        } else {
-            let (variable, _) = provider_home_parts(agent).ok_or("Unknown session type")?;
-            command.env(variable, home);
-        }
+        apply_account_home(&mut command, agent, &home)?;
     }
     command.args(match agent {
         "claude" | "shell" => vec!["auth", "login"],
@@ -6498,27 +6446,19 @@ PYCODEX
     fi
 done
 "#, entries = shared_entries(agent).join(" "), profile = ACCOUNT_PROFILE_FILE, binding_keys = ACCOUNT_BINDINGS.join(" "), permissions = CODEX_PERMISSIONS.join(" "), memory_models = MEMORY_MODEL_KEYS.join(" "), limit = MAX_FILE_BYTES));
-            } else if agent == "gemini" {
-                let shared_dirs = GEMINI_SHARED_DIRS
-                    .iter()
-                    .map(|dir| format!("\"$d/{dir}\""))
-                    .collect::<Vec<_>>()
-                    .join(" ");
-                setup.push_str(&format!(
-                    "mkdir -p {shared_dirs} \"$a/antigravity-cli\" || exit 1; \
-for n in {}; do [ -e \"$d/$n\" ] && ! [ -e \"$a/$n\" ] && ! [ -L \"$a/$n\" ] && ln -s \"$d/$n\" \"$a/$n\"; done; \
-export AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1; ",
-                    shared_entries(agent).join(" ")
-                ));
-                command.insert(1, "--gemini_dir".into());
-                command.insert(2, "\"$a\"".into());
             } else {
                 setup.push_str(&format!(
-                    "for n in {}; do [ -e \"$d/$n\" ] && ! [ -e \"$a/$n\" ] && ! [ -L \"$a/$n\" ] && ln -s \"$d/$n\" \"$a/$n\"; done; ",
+                    "for n in {}; do [ -e \"$d/$n\" ] && ! [ -e \"$a/$n\" ] && ! [ -L \"$a/$n\" ] && mkdir -p \"$(dirname \"$a/$n\")\" && ln -s \"$d/$n\" \"$a/$n\"; done; ",
                     shared_entries(agent).join(" ")
                 ));
-                command.insert(1, "\"$@\"".into());
-                setup.push_str("g=\"${CLAUDE_CONFIG_DIR:-$HOME}/.claude.json\"; set --; grep -q '^  \"mcpServers\": {' \"$g\" 2>/dev/null && set -- --mcp-config \"$g\"; ");
+                if agent == "gemini" {
+                    setup.push_str("export AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1; ");
+                    command.insert(1, "--gemini_dir".into());
+                    command.insert(2, "\"$a\"".into());
+                } else {
+                    command.insert(1, "\"$@\"".into());
+                    setup.push_str("g=\"${CLAUDE_CONFIG_DIR:-$HOME}/.claude.json\"; set --; grep -q '^  \"mcpServers\": {' \"$g\" 2>/dev/null && set -- --mcp-config \"$g\"; ");
+                }
             }
             if agent != "gemini" {
                 setup.push_str(&format!("export {variable}=\"$a\"; "));
@@ -6770,7 +6710,7 @@ async fn spawn_session<R: Runtime>(
     let background = resume
         && agent == "claude"
         && ssh.is_none()
-        && claude_cli(&app, account.as_deref())
+        && agent_cli(&app, "claude", account.as_deref())
             .and_then(|mut claude| claude.args(["agents", "--json"]).output().ok())
             .and_then(|listed| {
                 serde_json::from_slice::<Vec<serde_json::Value>>(&listed.stdout).ok()
