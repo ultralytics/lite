@@ -1193,7 +1193,7 @@ fn usage_reports_reach_the_page_and_are_deleted_with_the_session() {
         .unwrap()
         .as_secs();
     let snapshot = |input: serde_json::Value, path: PathBuf| {
-        write_usage_snapshot(&input, &path_text(&path), true).unwrap()
+        write_usage_snapshot(&input, &path_text(&path)).unwrap()
     };
     let own = snapshot(
         serde_json::json!({
@@ -1252,14 +1252,32 @@ fn usage_reports_reach_the_page_and_are_deleted_with_the_session() {
 
     // Antigravity's quota is named by model family and stays out of Claude's merge
     let quota = snapshot(
-        serde_json::json!({ "quota": {
-            "gemini-5h": { "remaining_fraction": 0.75, "reset_in_seconds": 60 },
-            "3p-weekly": { "remaining_fraction": 0.5 },
-            "gemini-argon-wtu-weekly": { "remaining_fraction": 1.0 },
-            "off-5h": { "remaining_fraction": 0.1, "disabled": true }
-        } }),
+        serde_json::json!({
+            "context_window": { "total_input_tokens": 25_000, "total_output_tokens": 2_800, "used_percentage": 5.0, "context_window_size": 1_000_000 },
+            "quota": {
+                "gemini-5h": { "remaining_fraction": 0.75, "reset_in_seconds": 60 },
+                "3p-weekly": { "remaining_fraction": 0.5 },
+                "gemini-argon-wtu-weekly": { "remaining_fraction": 1.0 },
+                "off-5h": { "remaining_fraction": 0.1, "disabled": true }
+            }
+        }),
         workspace.base.join("gemini.json"),
     );
+    assert_eq!(
+        (
+            quota.context_tokens,
+            quota.context_used_percent,
+            quota.context_compact_percent
+        ),
+        (Some(27_800), Some(2.78), Some(50.0))
+    );
+    let empty_tokens = snapshot(
+        serde_json::json!({
+            "context_window": { "total_input_tokens": 0, "total_output_tokens": 0, "used_percentage": 2.0, "context_window_size": 1_000_000 }
+        }),
+        workspace.base.join("gemini-empty.json"),
+    );
+    assert_eq!(empty_tokens.context_compact_percent, None);
     let labels: Vec<_> = quota
         .windows
         .iter()

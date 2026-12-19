@@ -2279,7 +2279,9 @@ function UsagePanel({
                     <div
                       className="relative mt-3"
                       title={
-                        usage.contextCompactPercent != null ? "Claude compacts the conversation at the mark" : undefined
+                        usage.contextCompactPercent != null
+                          ? `${agentLabel(session.agent)} compacts the conversation at the mark`
+                          : undefined
                       }
                     >
                       <Meter
@@ -2289,7 +2291,7 @@ function UsagePanel({
                       />
                       {usage.contextCompactPercent != null ? (
                         <span
-                          className="absolute -inset-y-0.5 w-0.5 -translate-x-1/2 rounded-full bg-foreground"
+                          className="absolute -inset-y-0.5 w-0.5 -translate-x-1/2 rounded-full bg-foreground transition-[left] duration-500 ease-out motion-reduce:transition-none"
                           style={{ left: `${usage.contextCompactPercent}%` }}
                         />
                       ) : null}
