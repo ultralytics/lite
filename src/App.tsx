@@ -2417,11 +2417,14 @@ function App() {
             if (name.length && !name[0].startsWith(identity.replace("...", ""))) markTitle(sessionId, name.join(" | "));
           }
         } else if (session?.agent === "gemini" && title.startsWith("lite-agy:")) {
-          const [id, ...name] = title.slice(9).split(" | ");
-          void invoke("record_antigravity_session", { sessionId, runId, providerSessionId: id }).catch((reason) =>
-            setError(String(reason)),
-          );
-          if (name.length) markTitle(sessionId, name.join(" | "));
+          const [id, maybeState, ...rest] = title.slice(9).split(" | ");
+          if (id)
+            void invoke("record_antigravity_session", { sessionId, runId, providerSessionId: id }).catch((reason) =>
+              setError(String(reason)),
+            );
+          const name = maybeState === "working" || maybeState === "idle" ? rest : [maybeState, ...rest];
+          const label = name.join(" | ").trim();
+          if (label) markTitle(sessionId, label);
         } else markTitle(sessionId, title);
       }
       if (path) markDirectory(sessionId, path);

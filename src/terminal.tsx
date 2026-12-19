@@ -382,7 +382,7 @@ function selectedLines(terminal: Terminal, selection: string, agent: Agent) {
   }
   // A column selection reads differently, and xterm's own copy keeps its shape. xterm keeps the spaces a
   // CLI drew at the end of a row, so trailing space is not compared.
-  if (read.replace(/\u00a0/g, " ") !== selection.replace(/[^\S\n]+$/gm, "")) return [];
+  if (read !== selection.replace(/\u00a0/g, " ").replace(/[^\S\n]+$/gm, "")) return [];
   // Strip a CLI's 2-column response gutter without stripping column-0 bullet lists.
   const gutter = gutterPattern(agent);
   const fullWidth = rows.filter((row, index) => row.text && (index > 0 || range?.start.x === 0));

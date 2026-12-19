@@ -36,6 +36,16 @@ describe("output activity", () => {
       activityChanged: true,
       backgroundActivity: false,
     });
+    expect(appendOutput("activity", bytes("\x1b]0;lite-agy:conv-1 | working | Watch CI\x07"))).toMatchObject({
+      activity: true,
+      activityChanged: true,
+      backgroundActivity: true,
+    });
+    expect(appendOutput("activity", bytes("\x1b]0;lite-agy:conv-1 | idle | Watch CI\x07"))).toMatchObject({
+      activity: false,
+      activityChanged: true,
+      backgroundActivity: false,
+    });
     clearOutput("activity");
   });
 });

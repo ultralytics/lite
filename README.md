@@ -18,9 +18,9 @@ Lite is a fast, local workspace for [Claude Code](https://code.claude.com/docs/e
   <br>
   <a href="https://github.com/ultralytics/lite/releases/latest">
     <picture>
-      <source media="(prefers-color-scheme: dark)" srcset="https://cdn.ul.run/i/772a0bd2e9136bb0f3e947dcd2509481.webp">
-      <source media="(prefers-color-scheme: light)" srcset="https://cdn.ul.run/i/b92f06593ab895ca48e4259188f588f2.webp">
-      <img src="https://cdn.ul.run/i/b92f06593ab895ca48e4259188f588f2.webp" width="100%" alt="Ultralytics Lite desktop workspace">
+      <source media="(prefers-color-scheme: dark)" srcset="https://cdn.ul.run/i/02acf9b01e40aa7f7931f3a97c5cf409.avif">
+      <source media="(prefers-color-scheme: light)" srcset="https://cdn.ul.run/i/d122eb4c7dd889aafa1798b4d6e5c2a2.avif">
+      <img src="https://cdn.ul.run/i/d122eb4c7dd889aafa1798b4d6e5c2a2.avif" width="100%" alt="Ultralytics Lite desktop workspace">
     </picture>
   </a>
   <br>
@@ -94,7 +94,7 @@ Open each provider in Lite and complete its normal sign-in once. Every CLI keeps
 In **New session**, use the account button next to **Claude Code**, **Codex** (OpenAI), or **Antigravity CLI** to switch accounts or choose **Add account**. Sign in through the CLI. Lite shows the email and workspace, remembers your choice for each harness, and keeps existing sessions on their original accounts. **Manage accounts** lets you remove an account from Lite without signing out of the CLI or deleting conversations. To move a running session to another account, use the account button in its toolbar, or choose **Add account** there to sign in and move it. The conversation resumes on that account while other sessions keep theirs. Signing out inside a session (`/logout`) signs out that account's CLI home, which every session on that account shares.
 
 <div align="center">
-  <img src="https://cdn.ul.run/i/9db292b52298fb261d8bdd7f97c92304.webp" width="100%" alt="Starting a new session in Ultralytics Lite">
+  <img src="https://cdn.ul.run/i/3e2d4422ecf4c45bc4fe6dee601533b3.avif" width="100%" alt="Starting a new session in Ultralytics Lite">
 </div>
 
 Named Codex sessions use Codex CLI 0.134.0 or later to load a shared profile over their existing settings. By default it points to the default home’s `config.toml`. Save a permission or trust a project from one account and the others see it the next time Codex loads its settings.
@@ -108,7 +108,7 @@ Lite uses Antigravity CLI in place of Gemini CLI. Gemini CLI conversations remai
 If you would rather use API keys, open **Settings › Accounts**, choose **Add key**, and paste one for a supported provider. Lite keeps them in an owner-only file in its own data folder — the same shape Codex and Kimi already use for their credentials — and passes a key to a session through the environment variable that CLI already reads (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `DEEPSEEK_API_KEY`, `ZAI_API_KEY`, `MIMO_API_KEY`, `OPENROUTER_API_KEY`, `GEMINI_API_KEY`, or `MOONSHOT_API_KEY`). Qwen Code keeps ownership of its regional provider and authentication setup. Nothing is written into provider configuration, deleting a key takes effect on the next launch, and app updates keep the file since the updater replaces the bundle and not your data.
 
 <div align="center">
-  <img src="https://cdn.ul.run/i/31d351717c0633ceead6ebfc6cf99224.webp" width="100%" alt="Managing accounts and provider API keys in Ultralytics Lite">
+  <img src="https://cdn.ul.run/i/fd0960674fccaea662ba91764a7e744a.avif" width="100%" alt="Managing accounts and provider API keys in Ultralytics Lite">
 </div>
 
 **Codex · DeepSeek** runs the Codex harness against DeepSeek V4.1 Flash through its OpenAI Responses API. Saving a DeepSeek key in Lite is enough — Lite then defines the provider for that launch only. To configure it yourself instead, use your own [Codex configuration](https://api-docs.deepseek.com/quick_start/agent_integrations/codex/); a `deepseek.config.toml` profile in `$CODEX_HOME` is cleanest:

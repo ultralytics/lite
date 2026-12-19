@@ -2740,17 +2740,29 @@ fn write_usage_snapshot(
 pub fn antigravity_title() -> Result<(), String> {
     let input: serde_json::Value =
         serde_json::from_reader(std::io::stdin()).map_err(|error| error.to_string())?;
-    if let Some(id) = input
+    let active_tasks = input["task_count"].as_u64().unwrap_or(0) > 0
+        || input["subagents"]
+            .as_array()
+            .is_some_and(|items| items.iter().any(|item| item["status"] == "running"));
+    let waiting = input["tool_confirmation_pending"] == true
+        || input["agent_state"].as_str() == Some("reviewing");
+    let state = if !waiting
+        && (active_tasks || matches!(input["agent_state"].as_str(), Some("working" | "tool_use")))
+    {
+        "working"
+    } else {
+        "idle"
+    };
+    let id = input
         .get("conversation_id")
         .and_then(serde_json::Value::as_str)
         .filter(|id| uuid::Uuid::parse_str(id).is_ok())
-    {
-        let title = input
-            .get("conversation_title")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or_default();
-        println!("lite-agy:{id} | {title}");
-    }
+        .unwrap_or_default();
+    let title = input
+        .get("conversation_title")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default();
+    println!("lite-agy:{id} | {state} | {title}");
     std::env::var("LITE_USAGE_PATH").map_or(Ok(()), |path| {
         write_usage_snapshot(&input, &path, false).map(drop)
     })
@@ -4675,12 +4687,15 @@ fn claude_identity<R: Runtime>(
     static CACHE: Mutex<BTreeMap<Option<String>, (Instant, Option<Option<AccountIdentity>>)>> =
         Mutex::new(BTreeMap::new());
     let key = account.map(str::to_owned);
-    if !fresh
-        && let Ok(cache) = CACHE.lock()
-        && let Some((at, cached)) = cache.get(&key)
-        && at.elapsed() < Duration::from_secs(60)
-    {
-        return cached.clone();
+    if let Ok(mut cache) = CACHE.lock() {
+        if !fresh
+            && let Some((at, cached)) = cache.get(&key)
+            && at.elapsed() < Duration::from_secs(60)
+        {
+            return cached.clone();
+        }
+        let existing = cache.get(&key).and_then(|(_, cached)| cached.clone());
+        cache.insert(key.clone(), (Instant::now(), existing));
     }
     let mut command = agent_cli(app, "claude", account)?;
     command.args(["auth", "status", "--json"]);

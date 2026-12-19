@@ -2105,7 +2105,7 @@ function UsagePanel({
   fromShell: boolean;
   fontSize: number;
   active: boolean;
-  fresh: boolean;
+  fresh: RefObject<boolean>;
   onLoad: (tab: InspectorTab) => void;
   onSignIn: (target: SignInTarget) => void;
 }) {
@@ -2160,7 +2160,9 @@ function UsagePanel({
       if (session.agent === "codex") setCodexTier(readCodexTier(session.id));
     };
     syncTier();
-    read(fresh);
+    const force = fresh.current;
+    fresh.current = false;
+    read(force);
     const unsubscribeOutput = subscribeTerminalOutput(session.id, () => {
       syncTier();
       if (settle) unread = snapshot;
@@ -2408,7 +2410,7 @@ export const Inspector = memo(function Inspector({
   // A tab already names the panel it shows, so the panel does not name itself again. The refresh button
   // rebuilds whichever is open, and every explicit tab visit requests a fresh snapshot as well.
   const [reload, setReload] = useState({ files: 0, git: 0, usage: 0 });
-  const [freshUsage, setFreshUsage] = useState(false);
+  const freshUsage = useRef(false);
   const [refreshing, setRefreshing] = useState<InspectorTab | undefined>(tab);
 
   const finishRefresh = useCallback((value: InspectorTab) => {
@@ -2417,7 +2419,7 @@ export const Inspector = memo(function Inspector({
 
   function refreshTab(value: InspectorTab, fresh = true) {
     setRefreshing(value);
-    if (value === "usage") setFreshUsage(fresh);
+    if (value === "usage") freshUsage.current = fresh;
     setReload((counts) => ({ ...counts, [value]: counts[value] + 1 }));
   }
 

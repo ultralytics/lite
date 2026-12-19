@@ -18,9 +18,9 @@ Lite 是一个快速的本地工作区，支持 [Claude Code](https://code.claud
   <br>
   <a href="https://github.com/ultralytics/lite/releases/latest">
     <picture>
-      <source media="(prefers-color-scheme: dark)" srcset="https://cdn.ul.run/i/772a0bd2e9136bb0f3e947dcd2509481.webp">
-      <source media="(prefers-color-scheme: light)" srcset="https://cdn.ul.run/i/b92f06593ab895ca48e4259188f588f2.webp">
-      <img src="https://cdn.ul.run/i/b92f06593ab895ca48e4259188f588f2.webp" width="100%" alt="Ultralytics Lite 桌面工作区">
+      <source media="(prefers-color-scheme: dark)" srcset="https://cdn.ul.run/i/02acf9b01e40aa7f7931f3a97c5cf409.avif">
+      <source media="(prefers-color-scheme: light)" srcset="https://cdn.ul.run/i/d122eb4c7dd889aafa1798b4d6e5c2a2.avif">
+      <img src="https://cdn.ul.run/i/d122eb4c7dd889aafa1798b4d6e5c2a2.avif" width="100%" alt="Ultralytics Lite 桌面工作区">
     </picture>
   </a>
   <br>
@@ -88,7 +88,7 @@ chmod +x Lite_*.AppImage
 在 Lite 中打开每个 provider 并完成一次常规登录。每个 CLI 都把凭据保存在自己的本地存储中，因此之后的 Lite 会话会复用同一份认证信息。Lite 从不读取或复制这些存储。当某个 CLI 缺失时，新建会话对话框会为你安装它。
 
 <div align="center">
-  <img src="https://cdn.ul.run/i/9db292b52298fb261d8bdd7f97c92304.webp" width="100%" alt="在 Ultralytics Lite 中新建会话">
+  <img src="https://cdn.ul.run/i/3e2d4422ecf4c45bc4fe6dee601533b3.avif" width="100%" alt="在 Ultralytics Lite 中新建会话">
 </div>
 
 Lite 使用 Antigravity CLI 取代 Gemini CLI。Gemini CLI 会话仍由 Gemini CLI 保存；Antigravity 会创建自己的会话。
@@ -96,7 +96,7 @@ Lite 使用 Antigravity CLI 取代 Gemini CLI。Gemini CLI 会话仍由 Gemini C
 如果你更愿意使用 API key，打开 **设置 › Accounts**，选择 **Add key**，为支持的 provider 粘贴一个 key。Lite 会把它们保存在自己数据目录下仅属主可读的文件中——与 Codex 和 Kimi 保存自身凭据的方式一致——并通过该 CLI 本来就会读取的环境变量（`ANTHROPIC_API_KEY`、`OPENAI_API_KEY`、`DEEPSEEK_API_KEY`、`ZAI_API_KEY`、`MIMO_API_KEY`、`OPENROUTER_API_KEY`、`GEMINI_API_KEY` 或 `MOONSHOT_API_KEY`）把 key 传给会话。Qwen Code 自行负责其区域 provider 与认证设置。不会写入任何 provider 配置文件；删除 key 会在下次启动时生效；应用更新也不会丢失该文件，因为更新程序替换的是应用包而不是你的数据。
 
 <div align="center">
-  <img src="https://cdn.ul.run/i/31d351717c0633ceead6ebfc6cf99224.webp" width="100%" alt="在 Ultralytics Lite 中管理账号与 provider API key">
+  <img src="https://cdn.ul.run/i/fd0960674fccaea662ba91764a7e744a.avif" width="100%" alt="在 Ultralytics Lite 中管理账号与 provider API key">
 </div>
 
 **Codex · DeepSeek** 使用 Codex 作为 harness，通过 OpenAI Responses API 运行 DeepSeek V4.1 Flash。在 Lite 中保存 DeepSeek key 即可——Lite 只会为该次启动定义这个 provider。如果你想自己配置，请使用你自己的 [Codex 配置](https://api-docs.deepseek.com/quick_start/agent_integrations/codex/)；在 `$CODEX_HOME` 中放一个 `deepseek.config.toml` profile 最为干净：
