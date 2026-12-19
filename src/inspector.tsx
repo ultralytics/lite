@@ -2160,9 +2160,7 @@ function UsagePanel({
       if (session.agent === "codex") setCodexTier(readCodexTier(session.id));
     };
     syncTier();
-    const force = fresh.current;
-    fresh.current = false;
-    read(force);
+    read(fresh.current);
     const unsubscribeOutput = subscribeTerminalOutput(session.id, () => {
       syncTier();
       if (settle) unread = snapshot;
@@ -2414,6 +2412,7 @@ export const Inspector = memo(function Inspector({
   const [refreshing, setRefreshing] = useState<InspectorTab | undefined>(tab);
 
   const finishRefresh = useCallback((value: InspectorTab) => {
+    if (value === "usage") freshUsage.current = false;
     setRefreshing((current) => (current === value ? undefined : current));
   }, []);
 

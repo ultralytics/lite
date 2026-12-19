@@ -228,14 +228,12 @@ function terminalLinks(
   return links;
 }
 
-// Each harness's 2-column response gutter (marker + 2-space body). Antigravity uses • for bullets,
-// never as a response gutter.
-function gutterPattern(agent: Agent) {
-  if (agent === "claude") return /^(?:⏺ | {2})/;
-  if (agent === "codex") return /^(?:• | {2})/;
-  if (agent === "gemini") return /^(?:✦ | {2})/;
-  return /^ {2}/;
-}
+// Each harness's 2-column response gutter (marker + 2-space body).
+const GUTTER: Partial<Record<Agent, RegExp>> = {
+  claude: /^(?:⏺ | {2})/,
+  codex: /^(?:• | {2})/,
+  gemini: /^(?:✦ | {2})/,
+};
 const LIST_ITEM = /^( *)(?:[-*•●◦▪‣]|(\d{1,3})[.)]) +(.*)$/;
 // Where a row's wrapped continuation starts: under its text, past any marker before it.
 const CONTINUATION = /^ *(?:(?:[-*•●◦▪‣⏺✦❯›>⎿]|\d{1,3}[.)]) +)*/;
@@ -266,34 +264,17 @@ function escapeHtml(text: string) {
 }
 
 // Each run of one style, marked by wrap around its words while leading and trailing spaces stay outside.
-// Whitespace between two runs carrying the same style inherits their shared style so a wrapped or
-// space-broken bold phrase never splits into `**a** **b**`.
 function styledRuns(text: string, styles: number[], wrap: (body: string, style: number) => string) {
-  const merged = styles.slice(0, text.length);
-  for (let i = 0; i < text.length;) {
-    if (text[i] !== " ") {
-      i++;
-      continue;
-    }
-    let end = i + 1;
-    while (end < text.length && text[end] === " ") end++;
-    if (i > 0 && end < text.length) {
-      const shared = merged[i - 1] & merged[end];
-      if (shared) merged.fill(shared, i, end);
-    }
-    i = end;
-  }
   let out = "";
   for (let start = 0, end = 1; start < text.length; start = end++) {
-    while (end < text.length && merged[end] === merged[start]) end++;
+    while (end < text.length && styles[end] === styles[start]) end++;
     const segment = text.slice(start, end);
-    const lead = segment.length - segment.trimStart().length;
-    const body = segment.slice(lead).trimEnd();
-    const trail = segment.length - lead - body.length;
+    const trimmed = segment.trimStart();
+    const body = trimmed.trimEnd();
     out +=
-      segment.slice(0, lead) +
-      (body ? wrap(body, merged[start]) : "") +
-      (trail ? segment.slice(segment.length - trail) : "");
+      segment.slice(0, segment.length - trimmed.length) +
+      (body && wrap(body, styles[start])) +
+      trimmed.slice(body.length);
   }
   return out;
 }
@@ -378,26 +359,15 @@ function selectedLines(terminal: Terminal, selection: string, agent: Agent) {
       continue;
     }
     read += (previous ? "\n" : "") + line.text;
+    if (from === 0 && (GUTTER[agent] ?? /^ {2}/).test(line.text)) {
+      line.text = line.text.slice(2);
+      line.styles = line.styles.slice(2);
+    }
     rows.push(line);
   }
   // A column selection reads differently, and xterm's own copy keeps its shape. xterm keeps the spaces a
   // CLI drew at the end of a row, so trailing space is not compared.
   if (read !== selection.replace(/\u00a0/g, " ").replace(/[^\S\n]+$/gm, "")) return [];
-  // Strip a CLI's 2-column response gutter without stripping column-0 bullet lists.
-  const gutter = gutterPattern(agent);
-  const fullWidth = rows.filter((row, index) => row.text && (index > 0 || range?.start.x === 0));
-  const consecutiveBullets = fullWidth.some(
-    (row, index) => row.text.startsWith("• ") && fullWidth[index + 1]?.text.startsWith("• "),
-  );
-  const sharedGutter = !consecutiveBullets && fullWidth.length > 0 && fullWidth.every((row) => gutter.test(row.text));
-  for (const [index, row] of rows.entries()) {
-    const atStart = index > 0 || range?.start.x === 0;
-    if (!atStart) continue;
-    if (sharedGutter ? gutter.test(row.text) : row.text.startsWith("⏺ ") || row.text.startsWith("✦ ")) {
-      row.text = row.text.slice(2);
-      row.styles = row.styles.slice(2);
-    }
-  }
   // A table is every row of its run indented at least as far as its borders, including Codex's rows that
   // draw none, while a list item that introduces a nested table sits to its left.
   const indentOf = (row: Line) => row.text.length - row.text.trimStart().length;

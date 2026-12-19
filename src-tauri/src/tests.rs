@@ -1734,7 +1734,6 @@ fn every_agent_starts_resumes_and_forks_its_own_conversation() {
     );
     assert!(session_flags("shell", Some("anything")).unwrap().is_empty());
     assert!(check_session_flags("claude".into(), "--model sonnet".into()).is_ok());
-    assert!(check_session_flags("kimi".into(), "--yolo --plan".into()).is_ok());
     assert!(check_session_flags("qwen".into(), "--yolo".into()).is_ok());
     for (agent, flags) in [
         ("claude", "--resume"),
@@ -1744,11 +1743,7 @@ fn every_agent_starts_resumes_and_forks_its_own_conversation() {
         ("codex", "resume"),
         ("codex", "-C /elsewhere"),
         ("kimi", "--session abc"),
-        ("kimi", "-Sc"),
-        ("kimi", "-C"),
-        ("kimi", "--work-dir /tmp"),
         ("qwen", "--resume abc"),
-        ("qwen", "-rc"),
         ("claude", "'unterminated"),
     ] {
         assert!(

@@ -2391,40 +2391,71 @@ fn wait_with_timeout(
     }
 }
 
-fn refresh_claude_usage<R: Runtime>(
-    app: &AppHandle<R>,
+fn cached_account<T: Clone + Default>(
+    cache: &Mutex<BTreeMap<Option<String>, (Instant, SystemTime, T)>>,
     account: Option<&str>,
     fresh: bool,
-) -> Option<()> {
-    static ASKED: Mutex<BTreeMap<Option<String>, Instant>> = Mutex::new(BTreeMap::new());
-    {
-        let mut asked = ASKED.lock().ok()?;
-        let account = account.map(str::to_owned);
-        if !fresh
-            && asked
-                .get(&account)
-                .is_some_and(|asked| asked.elapsed() < Duration::from_secs(60))
-        {
-            return None;
+    newer_than: Option<SystemTime>,
+    fetch: impl FnOnce() -> Option<T>,
+) -> T {
+    let key = account.map(str::to_owned);
+    if let Ok(mut map) = cache.lock() {
+        if let Some(since) = newer_than {
+            return map
+                .get(&key)
+                .filter(|(_, fetched, _)| *fetched > since)
+                .map(|(_, _, value)| value.clone())
+                .unwrap_or_default();
         }
-        asked.insert(account, Instant::now());
+        if !fresh
+            && let Some((at, _, value)) = map.get(&key)
+            && at.elapsed() < Duration::from_secs(60)
+        {
+            return value.clone();
+        }
+        let prev = map
+            .get(&key)
+            .map(|(_, fetched, value)| (*fetched, value.clone()))
+            .unwrap_or((SystemTime::UNIX_EPOCH, T::default()));
+        map.insert(key.clone(), (Instant::now(), prev.0, prev.1));
     }
-    let (_, config) = claude_global_config(app, account)?;
-    config.oauth_account["accountUuid"].as_str()?;
-    let mut child = agent_cli(app, "claude", account)?
-        .args(["-p", "--verbose", "--strict-mcp-config"])
-        .args(["--input-format", "stream-json"])
-        .args(["--output-format", "stream-json"])
-        .args(["--no-session-persistence", "--settings"])
-        .arg(r#"{"disableAllHooks":true}"#)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .spawn()
-        .ok()?;
-    // Claude answers what it has read once its input ends, then exits.
-    let request = r#"{"type":"control_request","request_id":"lite","request":{"subtype":"get_usage","skip_behaviors":true}}"#;
-    let _ = writeln!(child.stdin.take()?, "{request}");
-    wait_with_timeout(&mut child, Duration::from_secs(5)).map(|_| ())
+    let Some(value) = fetch() else {
+        return T::default();
+    };
+    if let Ok(mut map) = cache.lock() {
+        map.insert(key, (Instant::now(), SystemTime::now(), value.clone()));
+    }
+    value
+}
+
+fn refresh_claude_usage<R: Runtime>(app: &AppHandle<R>, account: Option<&str>, fresh: bool) {
+    static ASKED: Mutex<BTreeMap<Option<String>, (Instant, SystemTime, ())>> =
+        Mutex::new(BTreeMap::new());
+    cached_account(&ASKED, account, fresh, None, || {
+        let (_, config) = claude_global_config(app, account)?;
+        config.oauth_account["accountUuid"].as_str()?;
+        let mut child = agent_cli(app, "claude", account)?
+            .args(["-p", "--verbose", "--strict-mcp-config"])
+            .args([
+                "--input-format",
+                "stream-json",
+                "--output-format",
+                "stream-json",
+            ])
+            .args([
+                "--no-session-persistence",
+                "--settings",
+                r#"{"disableAllHooks":true}"#,
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .spawn()
+            .ok()?;
+        // Claude answers what it has read once its input ends, then exits.
+        let request = r#"{"type":"control_request","request_id":"lite","request":{"subtype":"get_usage","skip_behaviors":true}}"#;
+        let _ = writeln!(child.stdin.take()?, "{request}");
+        wait_with_timeout(&mut child, Duration::from_secs(5)).map(|_| ())
+    });
 }
 
 // Claude's account-wide limits, for the usage panel and the new-session dialog alike: the five hours and
@@ -2740,28 +2771,23 @@ fn write_usage_snapshot(
 pub fn antigravity_title() -> Result<(), String> {
     let input: serde_json::Value =
         serde_json::from_reader(std::io::stdin()).map_err(|error| error.to_string())?;
-    let active_tasks = input["task_count"].as_u64().unwrap_or(0) > 0
+    let active = input["task_count"].as_u64().unwrap_or(0) > 0
         || input["subagents"]
             .as_array()
-            .is_some_and(|items| items.iter().any(|item| item["status"] == "running"));
+            .is_some_and(|s| s.iter().any(|item| item["status"] == "running"))
+        || matches!(input["agent_state"].as_str(), Some("working" | "tool_use"));
     let waiting = input["tool_confirmation_pending"] == true
         || input["agent_state"].as_str() == Some("reviewing");
-    let state = if !waiting
-        && (active_tasks || matches!(input["agent_state"].as_str(), Some("working" | "tool_use")))
-    {
+    let state = if active && !waiting {
         "working"
     } else {
         "idle"
     };
-    let id = input
-        .get("conversation_id")
-        .and_then(serde_json::Value::as_str)
+    let id = input["conversation_id"]
+        .as_str()
         .filter(|id| uuid::Uuid::parse_str(id).is_ok())
         .unwrap_or_default();
-    let title = input
-        .get("conversation_title")
-        .and_then(serde_json::Value::as_str)
-        .unwrap_or_default();
+    let title = input["conversation_title"].as_str().unwrap_or_default();
     println!("lite-agy:{id} | {state} | {title}");
     std::env::var("LITE_USAGE_PATH").map_or(Ok(()), |path| {
         write_usage_snapshot(&input, &path, false).map(drop)
@@ -3536,12 +3562,6 @@ fn codex_requests_once(
     })
 }
 
-fn codex_executable() -> Result<PathBuf, String> {
-    resolve_executable("codex").ok_or_else(|| {
-        "Could not find the Codex CLI in your PATH. Install it, then reopen this tab.".to_owned()
-    })
-}
-
 fn ensure_codex_server(server: &CodexServer) -> Result<(), String> {
     let mut server = server.0.lock().map_err(|error| error.to_string())?;
     let endpoint = server.endpoint.clone();
@@ -3572,7 +3592,9 @@ fn ensure_codex_server(server: &CodexServer) -> Result<(), String> {
         );
         drop(listener);
     }
-    let mut command = Command::new(codex_executable()?);
+    let codex = resolve_executable("codex")
+        .ok_or("Could not find the Codex CLI in your PATH. Install it, then reopen this tab.")?;
+    let mut command = Command::new(codex);
     if let Some(home) = &server.home {
         command.env("CODEX_HOME", home);
     }
@@ -3668,34 +3690,23 @@ fn codex_context(path: &Path) -> Option<UsageSnapshot> {
 }
 
 fn qwen_context(path: &Path) -> Option<UsageSnapshot> {
-    let model = |record: &serde_json::Value| {
-        record
-            .get("model")
-            .and_then(serde_json::Value::as_str)
-            .map(str::to_owned)
-    };
     file_tail(path)?
         .lines()
         .rev()
         .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
         .find_map(|record| {
-            if record.get("type").and_then(serde_json::Value::as_str) == Some("assistant") {
-                let tokens = record
-                    .pointer("/usageMetadata/promptTokenCount")?
-                    .as_u64()?;
-                let window = record.get("contextWindowSize")?.as_u64()?;
-                (tokens > 0 && window > 0).then(|| UsageSnapshot {
-                    model: model(&record),
-                    context_used_percent: Some(
-                        (tokens as f64 / window as f64 * 100.0).clamp(0.0, 100.0),
-                    ),
-                    context_window: Some(window),
-                    context_tokens: Some(tokens),
-                    ..UsageSnapshot::default()
-                })
-            } else {
-                None
-            }
+            let tokens = (record["type"] == "assistant")
+                .then(|| record.pointer("/usageMetadata/promptTokenCount")?.as_u64())??;
+            let window = record["contextWindowSize"].as_u64()?;
+            (tokens > 0 && window > 0).then(|| UsageSnapshot {
+                model: record["model"].as_str().map(str::to_owned),
+                context_used_percent: Some(
+                    (tokens as f64 / window as f64 * 100.0).clamp(0.0, 100.0),
+                ),
+                context_window: Some(window),
+                context_tokens: Some(tokens),
+                ..UsageSnapshot::default()
+            })
         })
 }
 
@@ -4684,41 +4695,30 @@ fn claude_identity<R: Runtime>(
     account: Option<&str>,
     fresh: bool,
 ) -> Option<Option<AccountIdentity>> {
-    static CACHE: Mutex<BTreeMap<Option<String>, (Instant, Option<Option<AccountIdentity>>)>> =
-        Mutex::new(BTreeMap::new());
-    let key = account.map(str::to_owned);
-    if let Ok(mut cache) = CACHE.lock() {
-        if !fresh
-            && let Some((at, cached)) = cache.get(&key)
-            && at.elapsed() < Duration::from_secs(60)
-        {
-            return cached.clone();
-        }
-        let existing = cache.get(&key).and_then(|(_, cached)| cached.clone());
-        cache.insert(key.clone(), (Instant::now(), existing));
-    }
-    let mut command = agent_cli(app, "claude", account)?;
-    command.args(["auth", "status", "--json"]);
-    // Signed out exits with an error, still printing the same summary.
-    let status: serde_json::Value = serde_json::from_slice(&command.output().ok()?.stdout).ok()?;
-    let text = |key: &str| status[key].as_str().map(str::to_owned);
-    let identity = (status["loggedIn"] == true).then(|| {
-        let plan = text("subscriptionType");
-        // On a personal Claude plan orgName repeats the user's name.
-        let organization = match plan.as_deref() {
-            Some("team" | "enterprise") | None => text("orgName"),
-            _ => None,
-        };
-        Some(AccountIdentity {
-            email: Some(text("email")?),
-            organization,
-            plan,
-        })
-    });
-    if let Ok(mut cache) = CACHE.lock() {
-        cache.insert(key, (Instant::now(), identity.clone()));
-    }
-    identity
+    static CACHE: Mutex<
+        BTreeMap<Option<String>, (Instant, SystemTime, Option<Option<AccountIdentity>>)>,
+    > = Mutex::new(BTreeMap::new());
+    cached_account(&CACHE, account, fresh, None, || {
+        let mut command = agent_cli(app, "claude", account)?;
+        command.args(["auth", "status", "--json"]);
+        // Signed out exits with an error, still printing the same summary.
+        let status: serde_json::Value =
+            serde_json::from_slice(&command.output().ok()?.stdout).ok()?;
+        let text = |key: &str| status[key].as_str().map(str::to_owned);
+        Some((status["loggedIn"] == true).then(|| {
+            let plan = text("subscriptionType");
+            // On a personal Claude plan orgName repeats the user's name.
+            let organization = match plan.as_deref() {
+                Some("team" | "enterprise") | None => text("orgName"),
+                _ => None,
+            };
+            Some(AccountIdentity {
+                email: Some(text("email")?),
+                organization,
+                plan,
+            })
+        }))
+    })
 }
 
 fn codex_identity(
@@ -4779,58 +4779,31 @@ fn antigravity_limits<R: Runtime>(
 ) -> Vec<UsageWindow> {
     static CACHE: Mutex<BTreeMap<Option<String>, (Instant, SystemTime, Vec<UsageWindow>)>> =
         Mutex::new(BTreeMap::new());
-    let key = account.map(str::to_owned);
-    if let Ok(mut cache) = CACHE.lock() {
-        if let Some(since) = newer_than {
-            return cache
-                .get(&key)
-                .filter(|(_, fetched, _)| *fetched > since)
-                .map(|(_, _, w)| w.clone())
-                .unwrap_or_default();
-        }
-        if !fresh
-            && let Some((at, _, w)) = cache.get(&key)
-            && at.elapsed() < Duration::from_secs(60)
-        {
-            return w.clone();
-        }
-        let existing = cache
-            .get(&key)
-            .map(|(_, fetched, w)| (*fetched, w.clone()))
-            .unwrap_or((SystemTime::UNIX_EPOCH, Vec::new()));
-        cache.insert(key.clone(), (Instant::now(), existing.0, existing.1));
-    }
-    let Some(mut child) = agent_cli(app, "gemini", account).and_then(|mut c| {
-        c.args(["usage", "--json"])
+    cached_account(&CACHE, account, fresh, newer_than, || {
+        let mut child = agent_cli(app, "gemini", account)?
+            .args(["usage", "--json"])
             .stdout(Stdio::piped())
             .spawn()
-            .ok()
-    }) else {
-        return Vec::new();
-    };
-    let mut stdout = Vec::new();
-    let windows = wait_with_timeout(&mut child, Duration::from_secs(5))
-        .filter(|s| s.success())
-        .and_then(|_| child.stdout.take()?.read_to_end(&mut stdout).ok())
-        .and_then(|_| serde_json::from_slice::<serde_json::Value>(&stdout).ok())
-        .and_then(|r| r.pointer("/command/data/groups")?.as_array().cloned())
-        .into_iter()
-        .flatten()
-        .flat_map(|g| g["buckets"].as_array().cloned().unwrap_or_default())
-        .filter_map(|b| {
-            let resets_at = b["reset_time"]
-                .as_str()
-                .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
-                .map(|t| t.timestamp().max(0) as u64);
-            antigravity_quota_window(b["id"].as_str()?, &b, resets_at)
-        })
-        .collect::<Vec<_>>();
-    if !windows.is_empty()
-        && let Ok(mut cache) = CACHE.lock()
-    {
-        cache.insert(key, (Instant::now(), SystemTime::now(), windows.clone()));
-    }
-    windows
+            .ok()?;
+        let mut stdout = Vec::new();
+        let windows: Vec<_> = wait_with_timeout(&mut child, Duration::from_secs(5))
+            .filter(|s| s.success())
+            .and_then(|_| child.stdout.take()?.read_to_end(&mut stdout).ok())
+            .and_then(|_| serde_json::from_slice::<serde_json::Value>(&stdout).ok())
+            .and_then(|r| r.pointer("/command/data/groups")?.as_array().cloned())
+            .into_iter()
+            .flatten()
+            .flat_map(|g| g["buckets"].as_array().cloned().unwrap_or_default())
+            .filter_map(|b| {
+                let resets_at = b["reset_time"]
+                    .as_str()
+                    .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+                    .map(|t| t.timestamp().max(0) as u64);
+                antigravity_quota_window(b["id"].as_str()?, &b, resets_at)
+            })
+            .collect();
+        (!windows.is_empty()).then_some(windows)
+    })
 }
 
 #[derive(Clone, Copy, Serialize)]
@@ -5153,13 +5126,10 @@ fn session_flags(agent: &str, flags: Option<&str>) -> Result<Vec<String>, String
     };
     let refused = match agent {
         "claude" | "gemini" | "kimi" | "qwen" => {
+            const COMMON: &[&str] = &["--resume", "-r", "--continue", "-c"];
             let (blocked, shorts): (&[&str], &[char]) = match agent {
                 "claude" => (
                     &[
-                        "--resume",
-                        "-r",
-                        "--continue",
-                        "-c",
                         "--session-id",
                         "--settings",
                         "--fork-session",
@@ -5176,25 +5146,13 @@ fn session_flags(agent: &str, flags: Option<&str>) -> Result<Vec<String>, String
                     &['c', 'r', 'w'],
                 ),
                 "gemini" => (
-                    &[
-                        "--conversation",
-                        "--resume",
-                        "-r",
-                        "--continue",
-                        "-c",
-                        "--settings",
-                        "--gemini_dir",
-                    ],
+                    &["--conversation", "--settings", "--gemini_dir"],
                     &['c', 'r'],
                 ),
                 "kimi" => (
                     &[
                         "--session",
                         "-S",
-                        "--resume",
-                        "-r",
-                        "--continue",
-                        "-c",
                         "-C",
                         "--work-dir",
                         "-w",
@@ -5203,13 +5161,11 @@ fn session_flags(agent: &str, flags: Option<&str>) -> Result<Vec<String>, String
                     ],
                     &['S', 'c', 'C', 'r', 'w'],
                 ),
-                _ => (
-                    &["--resume", "-r", "--continue", "-c", "--session-id"],
-                    &['c', 'r'],
-                ),
+                _ => (&["--session-id"], &['c', 'r']),
             };
             flags.iter().find_map(|flag| {
-                if blocked.contains(&flag.split('=').next().unwrap_or_default()) {
+                let name = flag.split('=').next().unwrap_or_default();
+                if COMMON.contains(&name) || blocked.contains(&name) {
                     Some(conflict(flag))
                 } else if flag
                     .strip_prefix('-')
@@ -5323,16 +5279,11 @@ fn qwen_session_path<R: Runtime>(app: &AppHandle<R>, session_id: &str) -> Option
 }
 
 fn kimi_context<R: Runtime>(app: &AppHandle<R>, session_id: &str) -> Option<UsageSnapshot> {
-    let sessions = fs::read_dir(provider_home(app, "kimi", None).ok()?.join("sessions")).ok()?;
-    let path = sessions
+    let path = fs::read_dir(provider_home(app, "kimi", None).ok()?.join("sessions"))
+        .ok()?
         .flatten()
         .take(512)
-        .map(|workspace| {
-            workspace
-                .path()
-                .join(session_id)
-                .join("agents/main/wire.jsonl")
-        })
+        .map(|w| w.path().join(session_id).join("agents/main/wire.jsonl"))
         .find(|path| path.is_file())?;
     let tail = file_tail(&path)?;
     let records = || {
@@ -5341,43 +5292,32 @@ fn kimi_context<R: Runtime>(app: &AppHandle<R>, session_id: &str) -> Option<Usag
             .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
     };
     // Every request names the model and thinking effort it ran with, so the newest names the current pair.
-    let request = records().find(|record| {
-        record.get("type").and_then(serde_json::Value::as_str) == Some("llm.request")
-    });
-    let text = |key| {
-        request
-            .as_ref()?
-            .get(key)
-            .and_then(serde_json::Value::as_str)
-            .map(str::to_owned)
-    };
-    records()
-        .find_map(|record| {
-            if record.get("type").and_then(serde_json::Value::as_str) != Some("usage.record")
-                || record.get("usageScope").and_then(serde_json::Value::as_str) != Some("turn")
-            {
-                return None;
-            }
-            let usage = record.get("usage")?;
-            let tokens = [
+    let request = records().find(|r| r["type"] == "llm.request");
+    let tokens: u64 = records().find_map(|r| {
+        (r["type"] == "usage.record" && r["usageScope"] == "turn").then(|| {
+            [
                 "inputOther",
                 "inputCacheRead",
                 "inputCacheCreation",
                 "output",
             ]
             .iter()
-            .filter_map(|key| usage.get(key).and_then(serde_json::Value::as_u64))
-            .sum();
-            (tokens > 0).then(|| UsageSnapshot {
-                context_tokens: Some(tokens),
-                ..UsageSnapshot::default()
-            })
+            .filter_map(|k| r["usage"][k].as_u64())
+            .sum()
         })
-        .map(|usage| UsageSnapshot {
-            model: text("model"),
-            reasoning: text("thinkingEffort"),
-            ..usage
-        })
+    })?;
+    (tokens > 0).then(|| UsageSnapshot {
+        model: request
+            .as_ref()
+            .and_then(|r| r["model"].as_str())
+            .map(str::to_owned),
+        reasoning: request
+            .as_ref()
+            .and_then(|r| r["thinkingEffort"].as_str())
+            .map(str::to_owned),
+        context_tokens: Some(tokens),
+        ..UsageSnapshot::default()
+    })
 }
 
 // Kimi groups sessions under an opaque per-directory key that its workspace index maps back to a path.
@@ -5712,51 +5652,40 @@ async fn agent_availability<R: Runtime>(
     agent: String,
     provider: Option<String>,
 ) -> Result<Availability, String> {
+    let status = |available, installable, detail: String| {
+        Ok(Availability {
+            available,
+            installable,
+            detail,
+        })
+    };
     let missing = match agent.as_str() {
         "claude" => "Install the Claude Code CLI, then sign in with `claude`.",
         "codex" => "Install the Codex CLI, then sign in with `codex login`.",
         "gemini" => "Install Antigravity CLI, then run `agy` to sign in.",
         "kimi" => "Install Kimi Code, then run `kimi`.",
         "qwen" => "Install Qwen Code, then run `qwen`.",
-        "shell" => {
-            return Ok(Availability {
-                available: true,
-                installable: false,
-                detail: String::new(),
-            });
-        }
+        "shell" => return status(true, false, String::new()),
         _ => return Err("Unknown session type".into()),
     };
     if !agent_executable(&agent).is_some_and(executable_exists) {
-        return Ok(Availability {
-            available: false,
-            installable: true,
-            detail: missing.into(),
-        });
+        return status(false, true, missing.into());
     }
     if agent == "codex"
         && let Some(codex_provider) = codex_provider(provider.as_deref())
+        && saved_api_key(&app, &agent, provider.as_deref()).is_none()
+        && !codex_provider_configured(&app, &codex_provider)
     {
-        let configured = saved_api_key(&app, &agent, provider.as_deref()).is_some()
-            || codex_provider_configured(&app, &codex_provider);
-        return Ok(Availability {
-            available: configured,
-            installable: false,
-            detail: if configured {
-                String::new()
-            } else {
-                format!(
-                    "Save a {} key in Lite’s settings, or add a {} provider to your Codex configuration.",
-                    codex_provider.name, codex_provider.name
-                )
-            },
-        });
+        return status(
+            false,
+            false,
+            format!(
+                "Save a {} key in Lite’s settings, or add a {} provider to your Codex configuration.",
+                codex_provider.name, codex_provider.name
+            ),
+        );
     }
-    Ok(Availability {
-        available: true,
-        installable: false,
-        detail: String::new(),
-    })
+    status(true, false, String::new())
 }
 
 // What a CLI prints for `--version`, which also shows that it starts.
@@ -5770,15 +5699,19 @@ fn agent_version(agent: &str) -> Result<String, String> {
         command.env("PATH", path);
     }
     let output = command.output().map_err(|error| error.to_string())?;
-    if !output.status.success() {
-        let error = String::from_utf8_lossy(&output.stderr).trim().to_owned();
-        return Err(if error.is_empty() {
-            format!("{executable} exited with {}", output.status)
-        } else {
-            error
-        });
-    }
-    Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
+    let trim = |bytes| String::from_utf8_lossy(bytes).trim().to_owned();
+    output
+        .status
+        .success()
+        .then(|| trim(&output.stdout))
+        .ok_or_else(|| {
+            let error = trim(&output.stderr);
+            if error.is_empty() {
+                format!("{executable} exited with {}", output.status)
+            } else {
+                error
+            }
+        })
 }
 
 // Only these characters count, so a version is safe to hand an install script.
