@@ -2123,14 +2123,8 @@ function App() {
       if (!(target instanceof HTMLElement) || target.hasAttribute("data-recording")) return;
       const combo = eventCombo(event);
       const command = EDIT_COMMANDS.find((id) => shortcutKeys(id) === combo);
-      if (!command) return;
+      if (!command || combo === SHORTCUTS[command].keys) return;
       const pane = terminalMenu.current?.terminal.textarea === target ? terminalMenu.current : null;
-      // Native editing handles the defaults. Ctrl+C without a selection still interrupts the process.
-      if (combo === SHORTCUTS[command].keys) {
-        if (!pane) return;
-        if (command === "paste") return event.stopPropagation();
-        if (command !== "copy" || !pane.terminal.hasSelection()) return;
-      }
       if (pane && command === "cut") return;
       event.preventDefault();
       event.stopPropagation();

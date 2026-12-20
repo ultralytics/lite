@@ -787,6 +787,15 @@ export function TerminalView({
     terminal.attachCustomKeyEventHandler((event) => {
       if (event.type !== "keydown") return true;
       const shortcut = (event.metaKey || event.ctrlKey || event.altKey) && eventCombo(event);
+      // Let the webview deliver a paste event instead of sending Ctrl+V to the process.
+      if (shortcut === "Mod+V") return false;
+      // The selection lives in xterm. Without one, Ctrl+C still interrupts the foreground process.
+      if (shortcut === "Mod+C" && terminal.hasSelection()) {
+        event.preventDefault();
+        const { text, html } = terminalSelection(terminal, agentRef.current);
+        onCopy(text, html);
+        return false;
+      }
       // Without the kitty keyboard protocol, Escape+Return is the newline the agent CLIs read.
       if (
         agentRef.current !== "shell" &&
@@ -840,7 +849,7 @@ export function TerminalView({
       searchAddonRef.current = null;
       resizeRef.current = () => undefined;
     };
-  }, [sessionId]);
+  }, [sessionId, onCopy]);
 
   useEffect(() => {
     const terminal = terminalRef.current;
