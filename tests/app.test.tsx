@@ -797,7 +797,7 @@ describe("app", () => {
     keydown(recorder, "w", { ctrlKey: true, code: "KeyW" });
     await waitFor(() => settings().includes("Already used by Close session or file."), "the conflict");
     keydown(recorder, "c", { ctrlKey: true, code: "KeyC" });
-    await waitFor(() => settings().includes("Already used by Cut, copy, paste, or select all."), "the reserved chord");
+    await waitFor(() => settings().includes("Already used by Copy."), "the copy conflict");
     keydown(recorder, "k", { altKey: true, code: "KeyK" });
     await waitFor(() => button("Reset the New session shortcut"), "the new shortcut");
     expect(localStorage.getItem("lite.shortcuts.v1")).toBe('{"newSession":"Alt+K"}');

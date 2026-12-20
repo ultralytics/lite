@@ -122,6 +122,7 @@ function ShortcutRow({
       ) : null}
       <button
         type="button"
+        data-recording={recording || undefined}
         aria-label={recording ? `Press the new keys for ${label}` : `Change the ${label} shortcut, ${shortcutText(id)}`}
         className={`flex h-7 min-w-24 items-center justify-end rounded-md px-1.5 outline-none focus-visible:ring-2 focus-visible:ring-ring ${recording ? "bg-muted text-xs text-muted-foreground" : "hover:bg-muted"}`}
         onClick={() => {
@@ -148,7 +149,7 @@ function ShortcutRow({
             return;
           }
           const taken = SHORTCUT_IDS.find((other) => other !== id && shortcutKeys(other) === combo);
-          const fixed = fixedShortcut(combo);
+          const fixed = fixedShortcut(combo, id);
           if (taken || fixed) {
             setError(`Already used by ${taken ? SHORTCUTS[taken].label : fixed?.label}.`);
             return;
@@ -625,7 +626,10 @@ export function SettingsDialog({
               />
             </TabsContent>
             <TabsContent value="shortcuts" className={PANEL}>
-              <Section title="Customizable" description="Click a shortcut, then press the keys you would rather use.">
+              <Section
+                title="Customizable"
+                description="Click a shortcut and press new keys. Native editing shortcuts stay active."
+              >
                 {SHORTCUT_IDS.map((id) => (
                   <ShortcutRow
                     key={id}

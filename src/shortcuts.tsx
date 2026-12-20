@@ -8,6 +8,9 @@ const SHORTCUTS_KEY = "lite.shortcuts.v1";
 
 export const IS_MAC = navigator.platform.includes("Mac");
 
+const EDIT_COMMANDS = ["cut", "copy", "paste", "selectAll"] as const;
+export type EditCommand = (typeof EDIT_COMMANDS)[number];
+
 export type ShortcutId =
   | "newSession"
   | "switchSession"
@@ -18,6 +21,7 @@ export type ShortcutId =
   | "nextAttention"
   | "settings"
   | "find"
+  | EditCommand
   | "saveFile"
   | "zoomIn"
   | "zoomOut"
@@ -35,6 +39,10 @@ export const SHORTCUTS: Record<ShortcutId, { label: string; keys: string }> = {
   nextAttention: { label: "Open the next session waiting on you", keys: "Mod+Shift+U" },
   settings: { label: "Open settings", keys: "Mod+," },
   find: { label: "Find in the focused panel", keys: "Mod+F" },
+  cut: { label: "Cut", keys: "Mod+X" },
+  copy: { label: "Copy", keys: "Mod+C" },
+  paste: { label: "Paste", keys: "Mod+V" },
+  selectAll: { label: "Select all", keys: "Mod+A" },
   saveFile: { label: "Save file", keys: "Mod+S" },
   zoomIn: { label: "Zoom in", keys: "Mod+=" },
   zoomOut: { label: "Zoom out", keys: "Mod+-" },
@@ -50,7 +58,6 @@ export const FIXED_SHORTCUTS: { title: string; rows: { label: string; keys: stri
     title: "Always",
     rows: [
       { label: "Open a session by its place in the list", keys: ["Mod+1…9"] },
-      { label: "Cut, copy, paste, or select all", keys: ["Mod+X", "Mod+C", "Mod+V", "Mod+A"] },
       { label: "Undo or redo", keys: ["Mod+Z", IS_MAC ? "Mod+Shift+Z" : "Mod+Y"] },
       { label: "Move a session up or down the list", keys: ["Alt+ArrowUp", "Alt+ArrowDown"] },
       { label: "Next or previous match", keys: ["Enter", "Shift+Enter"] },
@@ -88,7 +95,10 @@ export const FIXED_SHORTCUTS: { title: string; rows: { label: string; keys: stri
 
 export const SESSION_NUMBER = /^Mod\+[1-9]$/;
 
-export function fixedShortcut(combo: string) {
+export function fixedShortcut(combo: string, recording?: ShortcutId) {
+  // The webview still handles native editing keys after a remap.
+  const edit = EDIT_COMMANDS.find((id) => id !== recording && SHORTCUTS[id].keys === combo);
+  if (edit) return SHORTCUTS[edit];
   return FIXED_SHORTCUTS.flatMap(({ rows }) => rows).find(({ keys }) =>
     keys.some((chord) => chord === combo || (chord === "Mod+1…9" && SESSION_NUMBER.test(combo))),
   );
@@ -122,6 +132,10 @@ export function setShortcutKeys(id: ShortcutId, keys: string | null) {
   if (Object.keys(next).length) localStorage.setItem(SHORTCUTS_KEY, JSON.stringify(next));
   else localStorage.removeItem(SHORTCUTS_KEY);
   for (const listener of listeners) listener();
+}
+
+export function editShortcut(combo: string) {
+  return EDIT_COMMANDS.find((id) => overrides[id] === combo);
 }
 
 function subscribe(listener: () => void) {
@@ -193,13 +207,14 @@ export function zoomStep(combo: string) {
   if (combo === shortcutKeys("zoomReset")) return 0;
 }
 
-// Only explicit remaps take precedence over terminal bindings like Ctrl+W. Save belongs to the editor.
+// Only explicit remaps take precedence over terminal bindings like Ctrl+W. Save belongs to the editor,
+// and edit remaps are handled in capture phase (leaving Cut to the terminal).
 export function isWorkspaceShortcut(combo: string): boolean {
   return (
     SESSION_NUMBER.test(combo) ||
     zoomStep(combo) !== undefined ||
     combo === shortcutKeys("lastSession") ||
-    SHORTCUT_IDS.some((id) => id !== "saveFile" && overrides[id] === combo)
+    (!editShortcut(combo) && SHORTCUT_IDS.some((id) => id !== "saveFile" && overrides[id] === combo))
   );
 }
 
