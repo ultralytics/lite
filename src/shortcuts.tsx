@@ -17,6 +17,10 @@ export type ShortcutId =
   | "nextAttention"
   | "settings"
   | "find"
+  | "cut"
+  | "copy"
+  | "paste"
+  | "selectAll"
   | "saveFile"
   | "zoomIn"
   | "zoomOut"
@@ -33,6 +37,10 @@ export const SHORTCUTS: Record<ShortcutId, { label: string; keys: string }> = {
   nextAttention: { label: "Open the next session waiting on you", keys: "Mod+Shift+U" },
   settings: { label: "Open settings", keys: "Mod+," },
   find: { label: "Find in the focused panel", keys: "Mod+F" },
+  cut: { label: "Cut", keys: "Mod+X" },
+  copy: { label: "Copy", keys: "Mod+C" },
+  paste: { label: "Paste", keys: "Mod+V" },
+  selectAll: { label: "Select all", keys: "Mod+A" },
   saveFile: { label: "Save file", keys: "Mod+S" },
   zoomIn: { label: "Zoom in", keys: "Mod+=" },
   zoomOut: { label: "Zoom out", keys: "Mod+-" },
@@ -48,7 +56,6 @@ export const FIXED_SHORTCUTS: { title: string; rows: { label: string; keys: stri
     title: "Always",
     rows: [
       { label: "Open a session by its place in the list", keys: ["Mod+1…9"] },
-      { label: "Cut, copy, paste, or select all", keys: ["Mod+X", "Mod+C", "Mod+V", "Mod+A"] },
       { label: "Undo or redo", keys: ["Mod+Z", IS_MAC ? "Mod+Shift+Z" : "Mod+Y"] },
       { label: "Move a session up or down the list", keys: ["Alt+ArrowUp", "Alt+ArrowDown"] },
       { label: "Next or previous match", keys: ["Enter", "Shift+Enter"] },

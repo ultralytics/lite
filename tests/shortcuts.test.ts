@@ -37,7 +37,7 @@ describe("shortcuts", () => {
   });
 
   test("recording keeps native and platform editor chords reserved", () => {
-    expect(fixedShortcut("Mod+C")?.label).toContain("copy");
+    expect(fixedShortcut("Mod+C")).toBeUndefined();
     expect(fixedShortcut("Mod+Z")?.label).toContain("Undo");
     expect(fixedShortcut(IS_MAC ? "Mod+Alt+[" : "Mod+Shift+[")?.label).toContain("Fold");
     expect(fixedShortcut("Mod+1")?.label).toContain("place");

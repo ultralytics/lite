@@ -2,7 +2,7 @@
 
 [package]
 name = "lite"
-version = "0.1.30"
+version = "0.1.31"
 description = "A fast, local workspace for AI coding agents."
 authors = ["Ultralytics"]
 edition = "2024"

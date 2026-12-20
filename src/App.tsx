@@ -134,6 +134,7 @@ import {
   IS_MAC,
   matchesShortcut,
   SESSION_NUMBER,
+  SHORTCUTS,
   ShortcutCaps,
   type ShortcutId,
   shortcutAria,
@@ -516,11 +517,14 @@ function writeClipboard(text: string, html?: string) {
   void write.catch((error) => toast.add({ title: "Could not copy", description: String(error), type: "error" }));
 }
 
-function edit(context: AppMenuContext, command: "cut" | "paste" | "selectAll") {
+const EDIT_COMMANDS = ["cut", "copy", "paste", "selectAll"] as const;
+
+function edit(context: Pick<AppMenuContext, "editable" | "terminal">, command: (typeof EDIT_COMMANDS)[number]) {
   const element = context.editable ?? context.terminal?.textarea;
   if (!element) return;
   element.focus({ preventScroll: true });
-  if (command !== "paste") document.execCommand(command);
+  if (command === "selectAll" && context.terminal) context.terminal.selectAll();
+  else if (command !== "paste") document.execCommand(command);
   else
     void invoke<boolean>("paste_clipboard")
       .then((image) => {
@@ -561,7 +565,6 @@ function AppContextMenu({
   const [open, setOpen] = useState(false);
   const [context, setContext] = useState(EMPTY_MENU_CONTEXT);
   const menuActions = useRef<ContextMenuRootActions | null>(null);
-  const shortcut = IS_MAC ? "⌘" : "Ctrl+";
   const readonly =
     context.editable instanceof HTMLInputElement || context.editable instanceof HTMLTextAreaElement
       ? context.editable.readOnly || context.editable.disabled
@@ -595,7 +598,7 @@ function AppContextMenu({
           <ContextMenuItem disabled={!context.selectedText || readonly} onClick={() => edit(context, "cut")}>
             <Scissors />
             Cut
-            <ContextMenuShortcut>{shortcut}X</ContextMenuShortcut>
+            <ContextMenuShortcut>{shortcutText("cut")}</ContextMenuShortcut>
           </ContextMenuItem>
         ) : null}
         {editGroup ? (
@@ -605,7 +608,7 @@ function AppContextMenu({
           >
             <Copy />
             Copy
-            <ContextMenuShortcut>{shortcut}C</ContextMenuShortcut>
+            <ContextMenuShortcut>{shortcutText("copy")}</ContextMenuShortcut>
           </ContextMenuItem>
         ) : null}
         {context.editable || context.terminal ? (
@@ -623,7 +626,7 @@ function AppContextMenu({
           >
             <ClipboardPaste />
             Paste
-            <ContextMenuShortcut>{shortcut}V</ContextMenuShortcut>
+            <ContextMenuShortcut>{shortcutText("paste")}</ContextMenuShortcut>
           </ContextMenuItem>
         ) : null}
         {context.editable ? (
@@ -632,7 +635,7 @@ function AppContextMenu({
             <ContextMenuItem onClick={() => edit(context, "selectAll")}>
               <TextSelect />
               Select all
-              <ContextMenuShortcut>{shortcut}A</ContextMenuShortcut>
+              <ContextMenuShortcut>{shortcutText("selectAll")}</ContextMenuShortcut>
             </ContextMenuItem>
           </>
         ) : null}
@@ -2113,6 +2116,30 @@ function App() {
 
   // The shortcuts a terminal app is expected to answer. The terminal keeps every key Lite does not claim.
   useEffect(() => {
+    // Handle remaps before xterm or the editor consumes the keystroke, including in dialog fields.
+    function onEditKeyDown(event: KeyboardEvent) {
+      if (!event.ctrlKey && !event.metaKey && !event.altKey) return;
+      const target = event.target;
+      if (!(target instanceof HTMLElement) || target.hasAttribute("data-recording")) return;
+      const combo = eventCombo(event);
+      const command = EDIT_COMMANDS.find((id) => shortcutKeys(id) === combo);
+      if (!command) return;
+      const pane = terminalMenu.current?.terminal.textarea === target ? terminalMenu.current : null;
+      // Native editing handles the defaults. Ctrl+C without a selection still interrupts the process.
+      if (combo === SHORTCUTS[command].keys) {
+        if (!pane) return;
+        if (command === "paste") return event.stopPropagation();
+        if (command !== "copy" || !pane.terminal.hasSelection()) return;
+      }
+      if (pane && command === "cut") return;
+      event.preventDefault();
+      event.stopPropagation();
+      if (pane && command === "copy") {
+        const { text, html } = pane.selection();
+        if (text) writeClipboard(text, html);
+      } else edit({ editable: target, terminal: pane?.terminal ?? null }, command);
+    }
+
     function onKeyDown(event: KeyboardEvent) {
       if (event.defaultPrevented || (!event.metaKey && !event.ctrlKey && !event.altKey)) return;
       if (event.target instanceof Element && event.target.closest('[role="dialog"]')) return;
@@ -2162,8 +2189,12 @@ function App() {
       } else return;
       event.preventDefault();
     }
+    document.addEventListener("keydown", onEditKeyDown, true);
     document.addEventListener("keydown", onKeyDown);
-    return () => document.removeEventListener("keydown", onKeyDown);
+    return () => {
+      document.removeEventListener("keydown", onEditKeyDown, true);
+      document.removeEventListener("keydown", onKeyDown);
+    };
   }, [openNewSession]);
 
   useEffect(() => {
