@@ -138,8 +138,8 @@ function ShortcutRow({
             return;
           }
           const combo = eventCombo(event.nativeEvent);
-          if (!combo && (IS_MAC ? event.ctrlKey : event.metaKey)) {
-            setError(`Do not hold ${IS_MAC ? "Control" : "Meta"} with the shortcut.`);
+          if (!combo && (IS_MAC ? event.ctrlKey && event.key !== "Control" : event.metaKey)) {
+            setError(IS_MAC ? "Control is only available with Tab." : "Do not hold Meta with the shortcut.");
             return;
           }
           if (!combo) return;

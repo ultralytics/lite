@@ -23,7 +23,7 @@ import {
   subscribeOutput,
   writeSession,
 } from "@/output-store";
-import { eventCombo, IS_MAC, matchesShortcut, SESSION_NUMBER, shortcutKeys, zoomStep } from "@/shortcuts";
+import { eventCombo, IS_MAC, matchesShortcut, SESSION_NUMBER, zoomStep } from "@/shortcuts";
 import type { Theme } from "@/theme";
 import type { Agent, FileEntry } from "@/types";
 
@@ -788,7 +788,7 @@ export function TerminalView({
       if (event.type !== "keydown") return true;
       const shortcut = (event.metaKey || event.ctrlKey || event.altKey) && eventCombo(event);
       // Leave paste to the webview and the last-session shortcut to the workspace.
-      if (shortcut === "Mod+V" || shortcut === shortcutKeys("lastSession")) return false;
+      if (shortcut === "Mod+V" || (shortcut && matchesShortcut(event, "lastSession"))) return false;
       // The selection lives in xterm. Without one, Ctrl+C still interrupts the foreground process.
       if (shortcut === "Mod+C" && terminal.hasSelection()) {
         event.preventDefault();
