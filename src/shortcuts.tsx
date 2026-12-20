@@ -15,6 +15,7 @@ export type ShortcutId =
   | "newSession"
   | "switchSession"
   | "closeSession"
+  | "lastSession"
   | "nextSession"
   | "previousSession"
   | "nextAttention"
@@ -32,6 +33,7 @@ export const SHORTCUTS: Record<ShortcutId, { label: string; keys: string }> = {
   newSession: { label: "New session", keys: "Mod+N" },
   switchSession: { label: "Switch session or run a command", keys: IS_MAC ? "Mod+P" : "Mod+Shift+P" },
   closeSession: { label: "Close session or file", keys: "Mod+W" },
+  lastSession: { label: "Switch to last session", keys: IS_MAC ? "Control+Tab" : "Mod+Tab" },
   nextSession: { label: "Next session", keys: "Mod+Shift+]" },
   previousSession: { label: "Previous session", keys: "Mod+Shift+[" },
   nextAttention: { label: "Open the next session waiting on you", keys: "Mod+Shift+U" },
@@ -115,7 +117,9 @@ let overrides = readOverrides();
 const listeners = new Set<() => void>();
 
 export function shortcutKeys(id: ShortcutId): string {
-  return overrides[id] ?? SHORTCUTS[id].keys;
+  // A saved binding wins when an update or reset introduces a conflicting default.
+  const { keys } = SHORTCUTS[id];
+  return overrides[id] ?? (SHORTCUT_IDS.some((other) => overrides[other] === keys) ? "" : keys);
 }
 
 // A change stores only what differs from the defaults, so a reset is a removal and a fresh install
@@ -184,6 +188,9 @@ function eventKey(event: KeyboardEvent | { key: string; code: string }): string 
 // The combo an event spells, or nothing while only modifiers are down. ⌘+ is ⌘= with Shift held, and
 // every app reads it as zoom in, so that one key does not count Shift.
 export function eventCombo(event: KeyboardEvent): string | undefined {
+  // Command+Tab switches apps on macOS, so session switching uses physical Control there too.
+  if (IS_MAC && event.ctrlKey && event.key === "Tab" && !event.metaKey && !event.altKey && !event.shiftKey)
+    return "Control+Tab";
   if (MODIFIER_KEYS.has(event.key) || (IS_MAC ? event.ctrlKey : event.metaKey)) return;
   const key = eventKey(event);
   const mod = IS_MAC ? event.metaKey : event.ctrlKey;
@@ -200,6 +207,16 @@ export function zoomStep(combo: string) {
   if (combo === shortcutKeys("zoomReset")) return 0;
 }
 
+// Only explicit remaps take precedence over terminal bindings like Ctrl+W. Save belongs to the editor.
+export function isWorkspaceShortcut(combo: string): boolean {
+  return (
+    SESSION_NUMBER.test(combo) ||
+    zoomStep(combo) !== undefined ||
+    combo === shortcutKeys("lastSession") ||
+    SHORTCUT_IDS.some((id) => id !== "saveFile" && overrides[id] === combo)
+  );
+}
+
 const KEY_LABELS: Record<string, string> = {
   ArrowUp: "↑",
   ArrowDown: "↓",
@@ -210,11 +227,13 @@ const KEY_LABELS: Record<string, string> = {
   Backspace: IS_MAC ? "⌫" : "Backspace",
   Delete: IS_MAC ? "⌦" : "Del",
   " ": "Space",
+  Control: "⌃",
   Tab: IS_MAC ? "⇥" : "Tab",
 };
 
 // The keys as they are printed on a keycap: glyphs on macOS, words elsewhere. Each entry is one cap.
 function shortcutCaps(keys: string): string[] {
+  if (!keys) return ["Unassigned"];
   return keys.split("+").map((part) => {
     if (part === "Mod") return IS_MAC ? "⌘" : "Ctrl";
     if (part === "Alt") return IS_MAC ? "⌥" : "Alt";

@@ -23,7 +23,7 @@ import {
   subscribeOutput,
   writeSession,
 } from "@/output-store";
-import { eventCombo, IS_MAC, matchesShortcut, SESSION_NUMBER, zoomStep } from "@/shortcuts";
+import { eventCombo, IS_MAC, isWorkspaceShortcut, matchesShortcut } from "@/shortcuts";
 import type { Theme } from "@/theme";
 import type { Agent, FileEntry } from "@/types";
 
@@ -827,8 +827,7 @@ export function TerminalView({
         terminal.input(event.key);
         return false;
       }
-      // Let the workspace switch sessions and zoom once. xterm otherwise sends Ctrl+3…7 to the shell.
-      return !shortcut || (!SESSION_NUMBER.test(shortcut) && zoomStep(shortcut) === undefined);
+      return !shortcut || !isWorkspaceShortcut(shortcut);
     });
 
     return () => {

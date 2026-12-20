@@ -107,7 +107,7 @@ function ShortcutRow({
           {error}
         </span>
       ) : null}
-      {keys !== SHORTCUTS[id].keys ? (
+      {keys && keys !== SHORTCUTS[id].keys ? (
         <ActionIconButton
           size="icon-xs"
           tooltip="Reset to default"
@@ -138,13 +138,13 @@ function ShortcutRow({
             onRecord(false);
             return;
           }
-          if (IS_MAC ? event.ctrlKey : event.metaKey) {
-            setError(`Do not hold ${IS_MAC ? "Control" : "Meta"} with the shortcut.`);
+          const combo = eventCombo(event.nativeEvent);
+          if (!combo && (IS_MAC ? event.ctrlKey && event.key !== "Control" : event.metaKey)) {
+            setError(IS_MAC ? "Control is only available with Tab." : "Do not hold Meta with the shortcut.");
             return;
           }
-          const combo = eventCombo(event.nativeEvent);
           if (!combo) return;
-          if (!/^(Mod|Alt)\+/.test(combo)) {
+          if (!/^(Mod|Alt|Control)\+/.test(combo)) {
             setError(`Hold ${IS_MAC ? "⌘ or ⌥" : "Ctrl or Alt"} with the key.`);
             return;
           }
