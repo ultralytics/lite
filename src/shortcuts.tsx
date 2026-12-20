@@ -12,6 +12,7 @@ export type ShortcutId =
   | "newSession"
   | "switchSession"
   | "closeSession"
+  | "lastSession"
   | "nextSession"
   | "previousSession"
   | "nextAttention"
@@ -28,6 +29,7 @@ export const SHORTCUTS: Record<ShortcutId, { label: string; keys: string }> = {
   newSession: { label: "New session", keys: "Mod+N" },
   switchSession: { label: "Switch session or run a command", keys: IS_MAC ? "Mod+P" : "Mod+Shift+P" },
   closeSession: { label: "Close session or file", keys: "Mod+W" },
+  lastSession: { label: "Switch to last session", keys: IS_MAC ? "Control+Tab" : "Mod+Tab" },
   nextSession: { label: "Next session", keys: "Mod+Shift+]" },
   previousSession: { label: "Previous session", keys: "Mod+Shift+[" },
   nextAttention: { label: "Open the next session waiting on you", keys: "Mod+Shift+U" },
@@ -170,6 +172,9 @@ function eventKey(event: KeyboardEvent | { key: string; code: string }): string 
 // The combo an event spells, or nothing while only modifiers are down. ⌘+ is ⌘= with Shift held, and
 // every app reads it as zoom in, so that one key does not count Shift.
 export function eventCombo(event: KeyboardEvent): string | undefined {
+  // Command+Tab switches apps on macOS, so session switching uses physical Control there too.
+  if (IS_MAC && event.ctrlKey && event.key === "Tab" && !event.metaKey && !event.altKey && !event.shiftKey)
+    return "Control+Tab";
   if (MODIFIER_KEYS.has(event.key) || (IS_MAC ? event.ctrlKey : event.metaKey)) return;
   const key = eventKey(event);
   const mod = IS_MAC ? event.metaKey : event.ctrlKey;
@@ -196,6 +201,7 @@ const KEY_LABELS: Record<string, string> = {
   Backspace: IS_MAC ? "⌫" : "Backspace",
   Delete: IS_MAC ? "⌦" : "Del",
   " ": "Space",
+  Control: "⌃",
   Tab: IS_MAC ? "⇥" : "Tab",
 };
 

@@ -1964,7 +1964,8 @@ function App() {
     group.key !== "archived" && (query.trim() || !collapsedGroups.has(group.key)) ? group.sessions : [],
   );
   const sessionsById = new Map(active.map((session) => [session.id, session]));
-  recentSessions.current = recentSessions.current.filter((id) => sessionsById.has(id));
+  recentSessions.current = recentSessions.current.filter((id) => id !== selectedId && sessionsById.has(id));
+  if (sessionsById.has(selectedId)) recentSessions.current.unshift(selectedId);
   const recentIds = new Set(recentSessions.current);
   const switcherSessions = recentSessions.current.flatMap((id) => sessionsById.get(id) ?? []);
   for (const session of active) {
@@ -1983,7 +1984,6 @@ function App() {
     // Opening an archived session puts it first in manual order and resumes it like any other.
     if (session.archivedAt) setSessions((current) => changeFirst(current, session.id, { archivedAt: undefined }));
     setRecentFolders((folders) => rememberFolder(folders, session));
-    recentSessions.current = [session.id, ...recentSessions.current.filter((id) => id !== session.id)];
     clearAttention(session.id);
     setSelectedId(session.id);
     setSessionVisit((visit) => visit + 1);
@@ -2146,6 +2146,9 @@ function App() {
           .find((session) => session !== undefined);
         if (!target) return;
         openRef.current(target);
+      } else if (combo === shortcutKeys("lastSession")) {
+        const target = sessionsRef.current.find((session) => session.id === recentSessions.current[1]);
+        if (target && !event.repeat) openRef.current(target);
       } else if (combo === shortcutKeys("nextSession") || combo === shortcutKeys("previousSession")) {
         // Cycling walks the same list the numbers count, wrapping at either end.
         const list = visibleRef.current;
@@ -2801,7 +2804,6 @@ function App() {
     session = { ...session, createdAt: session.createdAt ?? Date.now() };
     resumed.current = session.id;
     setRecentFolders((folders) => rememberFolder(folders, session));
-    recentSessions.current = [session.id, ...recentSessions.current];
     setSessions((current) => [session, ...current]);
     setSelectedId(session.id);
     void launch(session, pick ? "pick" : false, undefined, fork);
