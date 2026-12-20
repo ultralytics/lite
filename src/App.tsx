@@ -439,9 +439,17 @@ function inputSelection(element: HTMLInputElement | HTMLTextAreaElement): string
   return element.value.slice(start, end);
 }
 
+const EDITABLE = "input, textarea:not(.xterm-helper-textarea), [contenteditable=true]";
+
+function isReadOnly(element: HTMLElement | null): boolean {
+  return element instanceof HTMLInputElement || element instanceof HTMLTextAreaElement
+    ? element.readOnly || element.disabled
+    : false;
+}
+
 function menuContext(target: EventTarget | null, terminalMenu: TerminalMenu | null): AppMenuContext {
   if (!(target instanceof Element)) return EMPTY_MENU_CONTEXT;
-  const editable = target.closest<HTMLElement>("input, textarea:not(.xterm-helper-textarea), [contenteditable=true]");
+  const editable = target.closest<HTMLElement>(EDITABLE);
   const link = target.closest<HTMLElement>("a[href], [data-context-url]");
   const value = target.closest<HTMLElement>("[data-context-value]");
   const directory = target.closest<HTMLButtonElement>("[data-context-directory]");
@@ -564,10 +572,7 @@ function AppContextMenu({
   const [open, setOpen] = useState(false);
   const [context, setContext] = useState(EMPTY_MENU_CONTEXT);
   const menuActions = useRef<ContextMenuRootActions | null>(null);
-  const readonly =
-    context.editable instanceof HTMLInputElement || context.editable instanceof HTMLTextAreaElement
-      ? context.editable.readOnly || context.editable.disabled
-      : false;
+  const readonly = isReadOnly(context.editable);
   const session = sessions.find((item) => item.id === context.sessionId);
   const linkGroup = Boolean(context.url || context.value);
   const surfaceGroup = [
@@ -2128,13 +2133,16 @@ function App() {
       const command = combo && editShortcut(combo);
       if (!command) return;
       const pane = terminalMenu.current?.terminal.textarea === target ? terminalMenu.current : null;
-      if (pane && command === "cut") return;
+      const editable = pane ? null : target.closest<HTMLElement>(EDITABLE);
+      const canEdit = Boolean(editable && !isReadOnly(editable));
+      if ((command === "cut" && !canEdit) || (command === "paste" && !pane && !canEdit)) return;
       event.preventDefault();
       event.stopPropagation();
       if (pane && command === "copy") {
         const { text, html } = pane.selection();
         if (text) writeClipboard(text, html);
-      } else edit({ editable: target, terminal: pane?.terminal ?? null }, command);
+      } else if (editable || pane) edit({ editable, terminal: pane?.terminal ?? null }, command);
+      else document.execCommand(command);
     }
 
     function onKeyDown(event: KeyboardEvent) {

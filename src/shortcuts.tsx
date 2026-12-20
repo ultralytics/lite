@@ -207,13 +207,14 @@ export function zoomStep(combo: string) {
   if (combo === shortcutKeys("zoomReset")) return 0;
 }
 
-// Only explicit remaps take precedence over terminal bindings like Ctrl+W. Save belongs to the editor.
+// Only explicit remaps take precedence over terminal bindings like Ctrl+W. Save belongs to the editor,
+// and edit remaps are handled in capture phase (leaving Cut to the terminal).
 export function isWorkspaceShortcut(combo: string): boolean {
   return (
     SESSION_NUMBER.test(combo) ||
     zoomStep(combo) !== undefined ||
     combo === shortcutKeys("lastSession") ||
-    SHORTCUT_IDS.some((id) => id !== "saveFile" && overrides[id] === combo)
+    (!editShortcut(combo) && SHORTCUT_IDS.some((id) => id !== "saveFile" && overrides[id] === combo))
   );
 }
 
