@@ -107,7 +107,7 @@ function ShortcutRow({
           {error}
         </span>
       ) : null}
-      {keys !== SHORTCUTS[id].keys ? (
+      {keys && keys !== SHORTCUTS[id].keys ? (
         <ActionIconButton
           size="icon-xs"
           tooltip="Reset to default"

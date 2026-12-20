@@ -104,10 +104,13 @@ function readOverrides(): Partial<Record<ShortcutId, string>> {
 }
 
 let overrides = readOverrides();
+let assigned = new Set(Object.values(overrides));
 const listeners = new Set<() => void>();
 
 export function shortcutKeys(id: ShortcutId): string {
-  return overrides[id] ?? SHORTCUTS[id].keys;
+  // A saved binding wins when an update or reset introduces a conflicting default.
+  const { keys } = SHORTCUTS[id];
+  return overrides[id] ?? (assigned.has(keys) ? "" : keys);
 }
 
 // A change stores only what differs from the defaults, so a reset is a removal and a fresh install
@@ -117,6 +120,7 @@ export function setShortcutKeys(id: ShortcutId, keys: string | null) {
   if (keys === null || keys === SHORTCUTS[id].keys) delete next[id];
   else next[id] = keys;
   overrides = next;
+  assigned = new Set(Object.values(next));
   if (Object.keys(next).length) localStorage.setItem(SHORTCUTS_KEY, JSON.stringify(next));
   else localStorage.removeItem(SHORTCUTS_KEY);
   for (const listener of listeners) listener();
@@ -207,6 +211,7 @@ const KEY_LABELS: Record<string, string> = {
 
 // The keys as they are printed on a keycap: glyphs on macOS, words elsewhere. Each entry is one cap.
 function shortcutCaps(keys: string): string[] {
+  if (!keys) return ["Unassigned"];
   return keys.split("+").map((part) => {
     if (part === "Mod") return IS_MAC ? "⌘" : "Ctrl";
     if (part === "Alt") return IS_MAC ? "⌥" : "Alt";
