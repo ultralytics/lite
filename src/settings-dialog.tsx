@@ -149,7 +149,7 @@ function ShortcutRow({
             return;
           }
           const taken = SHORTCUT_IDS.find((other) => other !== id && shortcutKeys(other) === combo);
-          const fixed = fixedShortcut(combo);
+          const fixed = fixedShortcut(combo, id);
           if (taken || fixed) {
             setError(`Already used by ${taken ? SHORTCUTS[taken].label : fixed?.label}.`);
             return;
@@ -626,7 +626,10 @@ export function SettingsDialog({
               />
             </TabsContent>
             <TabsContent value="shortcuts" className={PANEL}>
-              <Section title="Customizable" description="Click a shortcut, then press the keys you would rather use.">
+              <Section
+                title="Customizable"
+                description="Click a shortcut and press new keys. Native editing shortcuts stay active."
+              >
                 {SHORTCUT_IDS.map((id) => (
                   <ShortcutRow
                     key={id}

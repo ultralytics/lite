@@ -130,11 +130,12 @@ import {
 } from "@/provider-auth";
 import { SettingsDialog } from "@/settings-dialog";
 import {
+  type EditCommand,
+  editShortcut,
   eventCombo,
   IS_MAC,
   matchesShortcut,
   SESSION_NUMBER,
-  SHORTCUTS,
   ShortcutCaps,
   type ShortcutId,
   shortcutAria,
@@ -517,9 +518,7 @@ function writeClipboard(text: string, html?: string) {
   void write.catch((error) => toast.add({ title: "Could not copy", description: String(error), type: "error" }));
 }
 
-const EDIT_COMMANDS = ["cut", "copy", "paste", "selectAll"] as const;
-
-function edit(context: Pick<AppMenuContext, "editable" | "terminal">, command: (typeof EDIT_COMMANDS)[number]) {
+function edit(context: Pick<AppMenuContext, "editable" | "terminal">, command: EditCommand) {
   const element = context.editable ?? context.terminal?.textarea;
   if (!element) return;
   element.focus({ preventScroll: true });
@@ -2122,8 +2121,8 @@ function App() {
       const target = event.target;
       if (!(target instanceof HTMLElement) || target.hasAttribute("data-recording")) return;
       const combo = eventCombo(event);
-      const command = EDIT_COMMANDS.find((id) => shortcutKeys(id) === combo);
-      if (!command || combo === SHORTCUTS[command].keys) return;
+      const command = combo && editShortcut(combo);
+      if (!command) return;
       const pane = terminalMenu.current?.terminal.textarea === target ? terminalMenu.current : null;
       if (pane && command === "cut") return;
       event.preventDefault();

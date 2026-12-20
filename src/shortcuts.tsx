@@ -8,6 +8,9 @@ const SHORTCUTS_KEY = "lite.shortcuts.v1";
 
 export const IS_MAC = navigator.platform.includes("Mac");
 
+const EDIT_COMMANDS = ["cut", "copy", "paste", "selectAll"] as const;
+export type EditCommand = (typeof EDIT_COMMANDS)[number];
+
 export type ShortcutId =
   | "newSession"
   | "switchSession"
@@ -17,10 +20,7 @@ export type ShortcutId =
   | "nextAttention"
   | "settings"
   | "find"
-  | "cut"
-  | "copy"
-  | "paste"
-  | "selectAll"
+  | EditCommand
   | "saveFile"
   | "zoomIn"
   | "zoomOut"
@@ -93,7 +93,10 @@ export const FIXED_SHORTCUTS: { title: string; rows: { label: string; keys: stri
 
 export const SESSION_NUMBER = /^Mod\+[1-9]$/;
 
-export function fixedShortcut(combo: string) {
+export function fixedShortcut(combo: string, recording?: ShortcutId) {
+  // The webview still handles native editing keys after a remap.
+  const edit = EDIT_COMMANDS.find((id) => id !== recording && SHORTCUTS[id].keys === combo);
+  if (edit) return SHORTCUTS[edit];
   return FIXED_SHORTCUTS.flatMap(({ rows }) => rows).find(({ keys }) =>
     keys.some((chord) => chord === combo || (chord === "Mod+1…9" && SESSION_NUMBER.test(combo))),
   );
@@ -125,6 +128,10 @@ export function setShortcutKeys(id: ShortcutId, keys: string | null) {
   if (Object.keys(next).length) localStorage.setItem(SHORTCUTS_KEY, JSON.stringify(next));
   else localStorage.removeItem(SHORTCUTS_KEY);
   for (const listener of listeners) listener();
+}
+
+export function editShortcut(combo: string) {
+  return EDIT_COMMANDS.find((id) => overrides[id] === combo);
 }
 
 function subscribe(listener: () => void) {
