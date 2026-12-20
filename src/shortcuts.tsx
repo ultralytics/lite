@@ -195,6 +195,15 @@ export function zoomStep(combo: string) {
   if (combo === shortcutKeys("zoomReset")) return 0;
 }
 
+// Only explicit remaps take precedence over terminal bindings like Ctrl+W. Save belongs to the editor.
+export function isWorkspaceShortcut(combo: string): boolean {
+  return (
+    SESSION_NUMBER.test(combo) ||
+    zoomStep(combo) !== undefined ||
+    SHORTCUT_IDS.some((id) => id !== "saveFile" && overrides[id] === combo)
+  );
+}
+
 const KEY_LABELS: Record<string, string> = {
   ArrowUp: "↑",
   ArrowDown: "↓",
