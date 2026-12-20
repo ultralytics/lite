@@ -1873,7 +1873,7 @@ function App() {
   const forceWorktree = useRef(new Map<string, boolean>());
   // Sessions whose worktree the user chose to keep; cleanup forgets Lite's record instead of removing.
   const keptWorktrees = useRef(new Set<string>());
-  const recentSessions = useRef(sessions.map((session) => session.id));
+  const recentSessions = useRef<string[]>([]);
   // Sessions with a close flow in flight: the dialog is singular, so from probe to answer only
   // one worktree session may be closing at all.
   const closingIds = useRef(new Set<string>());
@@ -1963,13 +1963,18 @@ function App() {
   const displayed = listedGroups.flatMap((group) =>
     group.key !== "archived" && (query.trim() || !collapsedGroups.has(group.key)) ? group.sessions : [],
   );
-  const sessionsById = new Map(active.map((session) => [session.id, session]));
-  recentSessions.current = recentSessions.current.filter((id) => sessionsById.has(id));
-  const recentIds = new Set(recentSessions.current);
-  const switcherSessions = recentSessions.current.flatMap((id) => sessionsById.get(id) ?? []);
-  for (const session of active) {
-    if (!recentIds.has(session.id)) switcherSessions.push(session);
+  // Keep the current session first. Restoring a background session does not count as visiting it.
+  const remaining = new Map(active.map((session) => [session.id, session]));
+  const switcherSessions: Session[] = [];
+  for (const id of [selectedId, ...recentSessions.current]) {
+    const session = remaining.get(id);
+    if (session) {
+      switcherSessions.push(session);
+      remaining.delete(id);
+    }
   }
+  switcherSessions.push(...remaining.values());
+  recentSessions.current = switcherSessions.map((session) => session.id);
   visibleRef.current = shut.sidebar ? active : displayed;
   sessionsRef.current = sessions;
   shellAgentsRef.current = shellAgents;
@@ -1983,7 +1988,6 @@ function App() {
     // Opening an archived session puts it first in manual order and resumes it like any other.
     if (session.archivedAt) setSessions((current) => changeFirst(current, session.id, { archivedAt: undefined }));
     setRecentFolders((folders) => rememberFolder(folders, session));
-    recentSessions.current = [session.id, ...recentSessions.current.filter((id) => id !== session.id)];
     clearAttention(session.id);
     setSelectedId(session.id);
     setSessionVisit((visit) => visit + 1);
@@ -2146,6 +2150,9 @@ function App() {
           .find((session) => session !== undefined);
         if (!target) return;
         openRef.current(target);
+      } else if (combo === shortcutKeys("lastSession")) {
+        const target = sessionsRef.current.find((session) => session.id === recentSessions.current[1]);
+        if (target && !event.repeat) openRef.current(target);
       } else if (combo === shortcutKeys("nextSession") || combo === shortcutKeys("previousSession")) {
         // Cycling walks the same list the numbers count, wrapping at either end.
         const list = visibleRef.current;
@@ -2801,7 +2808,6 @@ function App() {
     session = { ...session, createdAt: session.createdAt ?? Date.now() };
     resumed.current = session.id;
     setRecentFolders((folders) => rememberFolder(folders, session));
-    recentSessions.current = [session.id, ...recentSessions.current];
     setSessions((current) => [session, ...current]);
     setSelectedId(session.id);
     void launch(session, pick ? "pick" : false, undefined, fork);
@@ -3186,7 +3192,6 @@ function App() {
   function closeSessionNow(session: Session, reversible = true) {
     if (startingIds.has(session.id)) return;
     const index = sessions.findIndex((item) => item.id === session.id);
-    const recentIndex = recentSessions.current.indexOf(session.id);
     const wasSelected = selectedId === session.id;
     const nextSelectedId = sessions.find((item) => item.id !== session.id && !item.archivedAt)?.id ?? "";
     untrack(session.id);
@@ -3196,9 +3201,6 @@ function App() {
     function restore(running: boolean) {
       keptWorktrees.current.delete(session.id);
       forceWorktree.current.delete(session.id);
-      if (!recentSessions.current.includes(session.id)) {
-        recentSessions.current.splice(Math.min(Math.max(recentIndex, 0), recentSessions.current.length), 0, session.id);
-      }
       setSessions((current) => {
         if (current.some((item) => item.id === session.id)) {
           return current.map((item) => (item.id === session.id ? { ...item, running } : item));
