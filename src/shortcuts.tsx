@@ -200,6 +200,7 @@ export function isWorkspaceShortcut(combo: string): boolean {
   return (
     SESSION_NUMBER.test(combo) ||
     zoomStep(combo) !== undefined ||
+    combo === shortcutKeys("lastSession") ||
     SHORTCUT_IDS.some((id) => id !== "saveFile" && overrides[id] === combo)
   );
 }

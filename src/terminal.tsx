@@ -787,8 +787,8 @@ export function TerminalView({
     terminal.attachCustomKeyEventHandler((event) => {
       if (event.type !== "keydown") return true;
       const shortcut = (event.metaKey || event.ctrlKey || event.altKey) && eventCombo(event);
-      // Leave paste to the webview and the last-session shortcut to the workspace.
-      if (shortcut === "Mod+V" || (shortcut && matchesShortcut(event, "lastSession"))) return false;
+      // Let the webview deliver a paste event instead of sending Ctrl+V to the process.
+      if (shortcut === "Mod+V") return false;
       // The selection lives in xterm. Without one, Ctrl+C still interrupts the foreground process.
       if (shortcut === "Mod+C" && terminal.hasSelection()) {
         event.preventDefault();
