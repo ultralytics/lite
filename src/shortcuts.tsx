@@ -104,13 +104,12 @@ function readOverrides(): Partial<Record<ShortcutId, string>> {
 }
 
 let overrides = readOverrides();
-let assigned = new Set(Object.values(overrides));
 const listeners = new Set<() => void>();
 
 export function shortcutKeys(id: ShortcutId): string {
   // A saved binding wins when an update or reset introduces a conflicting default.
   const { keys } = SHORTCUTS[id];
-  return overrides[id] ?? (assigned.has(keys) ? "" : keys);
+  return overrides[id] ?? (SHORTCUT_IDS.some((other) => overrides[other] === keys) ? "" : keys);
 }
 
 // A change stores only what differs from the defaults, so a reset is a removal and a fresh install
@@ -120,7 +119,6 @@ export function setShortcutKeys(id: ShortcutId, keys: string | null) {
   if (keys === null || keys === SHORTCUTS[id].keys) delete next[id];
   else next[id] = keys;
   overrides = next;
-  assigned = new Set(Object.values(next));
   if (Object.keys(next).length) localStorage.setItem(SHORTCUTS_KEY, JSON.stringify(next));
   else localStorage.removeItem(SHORTCUTS_KEY);
   for (const listener of listeners) listener();
