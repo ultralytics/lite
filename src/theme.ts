@@ -1,6 +1,6 @@
 // Ultralytics 🚀 AGPL-3.0 License - https://ultralytics.com/license
 
-import type { CSSProperties } from "react";
+import { type CSSProperties, useCallback, useState } from "react";
 
 const THEME_KEY = "lite.theme";
 
@@ -9,6 +9,10 @@ export type Theme = "light" | "dark";
 export function initialTheme(): Theme {
   const saved = localStorage.getItem(THEME_KEY);
   if (saved === "light" || saved === "dark") return saved;
+  return systemTheme();
+}
+
+export function systemTheme(): Theme {
   return window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
 }
 
@@ -36,6 +40,12 @@ export function zoomedFontSize(key: string, from: number, step: -1 | 0 | 1): num
   const size = step ? Math.min(MAX_FONT_SIZE, Math.max(MIN_FONT_SIZE, from + step)) : DEFAULT_FONT_SIZE;
   if (size !== from) localStorage.setItem(key, String(size));
   return size;
+}
+
+export function useFontSize(key: string) {
+  const [size, setSize] = useState(() => storedFontSize(key));
+  const zoom = useCallback((step: -1 | 0 | 1) => setSize((current) => zoomedFontSize(key, current, step)), [key]);
+  return [size, zoom] as const;
 }
 
 export function contentZoomStyle(fontSize: number): CSSProperties {

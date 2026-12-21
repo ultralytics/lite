@@ -178,6 +178,10 @@ fn install_notification_delegate(app: &AppHandle) {
 
 #[tauri::command]
 fn notifications_supported() -> bool {
+    macos_app_bundle()
+}
+
+fn macos_app_bundle() -> bool {
     cfg!(target_os = "macos")
         && std::env::current_exe().is_ok_and(|executable| {
             executable
@@ -2830,7 +2834,12 @@ async fn choose_directory(
     app: AppHandle,
     roots: State<'_, Roots>,
 ) -> Result<Option<DirectoryGrant>, String> {
-    let Some(path) = pick_folder(&app, "Choose a project", default_directory_path(&app))? else {
+    let start = default_directory_path(&app).or_else(|| {
+        repositories_directory_path(&app)
+            .ok()
+            .filter(|path| path.is_dir())
+    });
+    let Some(path) = pick_folder(&app, "Choose a project", start)? else {
         return Ok(None);
     };
     write_atomic(&last_directory_path(&app)?, path_text(&path).as_bytes())?;
@@ -3140,7 +3149,14 @@ fn repositories_directory(app: AppHandle) -> Result<String, String> {
 }
 
 #[tauri::command]
-async fn choose_repositories_directory(app: AppHandle) -> Result<Option<String>, String> {
+async fn choose_repositories_directory(
+    app: AppHandle,
+    reset: bool,
+) -> Result<Option<String>, String> {
+    if reset {
+        forget_record(&repositories_record_path(&app)?)?;
+        return repositories_directory(app).map(Some);
+    }
     let current = repositories_directory_path(&app)?;
     let Some(path) = pick_folder(
         &app,
@@ -4054,6 +4070,12 @@ fn codex_thread<R: Runtime>(
     })
     .map(|mut responses| {
         let thread = responses.get_mut(&4)?.get_mut("thread")?;
+        // The Codex index can outlive the rollout. Only a confirmed absence rules out resume.
+        if let Some(path) = thread["path"].as_str()
+            && matches!(Path::new(path).try_exists(), Ok(false))
+        {
+            return None;
+        }
         matches!(thread["source"].as_str(), Some("cli" | "vscode")).then(|| thread.take())
     })
 }
@@ -6710,28 +6732,37 @@ async fn spawn_session<R: Runtime>(
                     && session["sessionId"] == id
             });
 
-    let remote_sessions = if (agent == "codex"
-        || (agent == "kimi" && provider_session_id.is_some()))
-        && let Some(root) = ssh.clone()
+    // A deleted conversation starts fresh. If the check fails, let the CLI try the saved id.
+    if !signing_in
+        && matches!(agent.as_str(), "codex" | "kimi")
+        && let Some(known) = provider_session_id.clone()
     {
-        let discovery_agent = agent.clone();
-        let discovery_account = account.clone();
-        tauri::async_runtime::spawn_blocking(move || {
-            ssh_provider_session_ids(&root, &discovery_agent, discovery_account.as_deref())
+        let (check_app, ssh, agent, account, cwd) = (
+            app.clone(),
+            ssh.clone(),
+            agent.clone(),
+            account.clone(),
+            cwd.clone(),
+        );
+        let missing = tauri::async_runtime::spawn_blocking(move || {
+            if let Some(root) = ssh {
+                ssh_provider_session_ids(&root, &agent, account.as_deref())
+                    .is_ok_and(|ids| !ids.contains(&known))
+            } else if agent == "codex" {
+                matches!(
+                    codex_thread(&check_app, account.as_deref(), &known),
+                    Ok(None)
+                )
+            } else {
+                !kimi_session_ids(&check_app, &cwd).contains(&known)
+            }
         })
         .await
-        .ok()
-        .and_then(Result::ok)
-    } else {
-        None
-    };
-    if let Some(sessions) = remote_sessions.as_ref()
-        && provider_session_id
-            .as_ref()
-            .is_some_and(|known| !sessions.contains(known))
-    {
-        update_provider_session(&app, &provider_sessions, &session_id, None)?;
-        provider_session_id = None;
+        .map_err(|error| error.to_string())?;
+        if missing {
+            update_provider_session(&app, &provider_sessions, &session_id, None)?;
+            provider_session_id = None;
+        }
     }
 
     let output = Arc::new(Mutex::new(output));
@@ -6745,27 +6776,6 @@ async fn spawn_session<R: Runtime>(
             pixel_height: 0,
         })
         .map_err(|error| error.to_string())?;
-    // An app server that cannot answer costs the check, not the session: the tab opens on the recorded
-    // thread and Codex itself says whether it can resume, as the discovery below already assumes.
-    if ssh.is_none()
-        && !signing_in
-        && agent == "codex"
-        && let Some(thread_id) = provider_session_id.as_deref()
-        && matches!(codex_thread(&app, account.as_deref(), thread_id), Ok(None))
-    {
-        update_provider_session(&app, &provider_sessions, &session_id, None)?;
-        provider_session_id = None;
-    }
-    // A Kimi session the user deleted should start a new one instead of failing the terminal.
-    if ssh.is_none()
-        && !signing_in
-        && agent == "kimi"
-        && let Some(known) = provider_session_id.as_deref()
-        && !kimi_session_ids(&app, &cwd).contains(known)
-    {
-        update_provider_session(&app, &provider_sessions, &session_id, None)?;
-        provider_session_id = None;
-    }
     let launch = SessionCommand {
         agent: &agent,
         provider: provider.as_deref(),
@@ -9400,9 +9410,9 @@ fn startup_ready(app: AppHandle) {
     if let Some(window) = app.get_webview_window("splash") {
         let _ = window.close();
         // Tauri restarts bundles with `open -g`. Launch Services can activate that background
-        // launch once the workspace is ready, including when an older Lite installed this build.
+        // launch once the workspace is ready. Opening a bare executable starts another Lite in Terminal.
         #[cfg(target_os = "macos")]
-        {
+        if macos_app_bundle() {
             use objc2_app_kit::{NSRunningApplication, NSWorkspace};
             let running = NSRunningApplication::currentApplication();
             if !running.isActive()
