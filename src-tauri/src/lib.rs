@@ -178,6 +178,10 @@ fn install_notification_delegate(app: &AppHandle) {
 
 #[tauri::command]
 fn notifications_supported() -> bool {
+    macos_app_bundle()
+}
+
+fn macos_app_bundle() -> bool {
     cfg!(target_os = "macos")
         && std::env::current_exe().is_ok_and(|executable| {
             executable
@@ -9406,9 +9410,9 @@ fn startup_ready(app: AppHandle) {
     if let Some(window) = app.get_webview_window("splash") {
         let _ = window.close();
         // Tauri restarts bundles with `open -g`. Launch Services can activate that background
-        // launch once the workspace is ready, including when an older Lite installed this build.
+        // launch once the workspace is ready. Opening a bare executable starts another Lite in Terminal.
         #[cfg(target_os = "macos")]
-        {
+        if macos_app_bundle() {
             use objc2_app_kit::{NSRunningApplication, NSWorkspace};
             let running = NSRunningApplication::currentApplication();
             if !running.isActive()
