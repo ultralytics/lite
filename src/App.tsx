@@ -144,7 +144,7 @@ import {
   zoomStep,
 } from "@/shortcuts";
 import type { TerminalMenu } from "@/terminal";
-import { applyTheme, contentZoomStyle, initialTheme, storedFontSize, type Theme, zoomedFontSize } from "@/theme";
+import { applyTheme, contentZoomStyle, initialTheme, systemTheme, type Theme, useFontSize } from "@/theme";
 import {
   type Agent,
   defaultSessionName,
@@ -343,9 +343,6 @@ const RELEASE_NOTE = {
 const NOTIFICATIONS_KEY = "lite.notifications";
 const KEEP_AWAKE_KEY = "lite.keep-awake";
 const TERMINAL_FONT_FAMILY_KEY = "lite.terminal.fontFamily";
-const TERMINAL_FONT_KEY = "lite.terminal.fontSize";
-const SIDEBAR_FONT_KEY = "lite.sidebar.fontSize";
-const INSPECTOR_FONT_KEY = "lite.inspector.fontSize";
 
 type UpdateStatus = "checking" | "available" | "rebuild" | "current" | "installing" | "error";
 type ReleaseInfo = { version: string; notes: string; available: boolean };
@@ -1840,11 +1837,11 @@ function App() {
   // or drag back open. Dragging past the minimum is what collapses it; the handle never goes away.
   const [shut, setShut] = useState({ sidebar: false, inspector: false });
   const [terminalFont, setTerminalFont] = useState(() => localStorage.getItem(TERMINAL_FONT_FAMILY_KEY) ?? "");
-  const [terminalFontSize, setTerminalFontSize] = useState(() => storedFontSize(TERMINAL_FONT_KEY));
-  const [sidebarFontSize, setSidebarFontSize] = useState(() => storedFontSize(SIDEBAR_FONT_KEY));
+  const [terminalFontSize, zoomTerminal] = useFontSize("lite.terminal.fontSize");
+  const [sidebarFontSize, zoomSidebar] = useFontSize("lite.sidebar.fontSize");
   // Zoom the text, keeping room for the badge and actions even in the narrowest open sidebar.
   const sidebarZoom = contentZoomStyle(sidebarFontSize);
-  const [inspectorFontSize, setInspectorFontSize] = useState(() => storedFontSize(INSPECTOR_FONT_KEY));
+  const [inspectorFontSize, zoomInspector] = useFontSize("lite.inspector.fontSize");
   const layout = useRef<HTMLDivElement>(null);
   const sidebarPanel = useRef<PanelImperativeHandle>(null);
   const inspectorPanel = useRef<PanelImperativeHandle>(null);
@@ -1933,10 +1930,6 @@ function App() {
     localStorage.setItem(TERMINAL_FONT_FAMILY_KEY, font);
     setTerminalFont(font);
   }, []);
-  const zoomTerminal = useCallback(
-    (step: -1 | 0 | 1) => setTerminalFontSize((current) => zoomedFontSize(TERMINAL_FONT_KEY, current, step)),
-    [],
-  );
   const selected = useMemo(() => sessions.find((session) => session.id === selectedId), [sessions, selectedId]);
   const active = useMemo(() => sessions.filter((session) => !session.archivedAt), [sessions]);
   const selectedStarting = selected ? startingIds.has(selected.id) : false;
@@ -2160,10 +2153,8 @@ function App() {
       }
       const panel = event.target instanceof Element ? event.target.closest<HTMLElement>("[data-zoom-panel]") : null;
       if (panel && step !== undefined) {
-        const sidebar = panel.dataset.zoomPanel === "sidebar";
-        const key = sidebar ? SIDEBAR_FONT_KEY : INSPECTOR_FONT_KEY;
-        const setFontSize = sidebar ? setSidebarFontSize : setInspectorFontSize;
-        setFontSize((current) => zoomedFontSize(key, current, step));
+        const zoom = panel.dataset.zoomPanel === "sidebar" ? zoomSidebar : zoomInspector;
+        zoom(step);
         event.preventDefault();
         return;
       }
@@ -2203,7 +2194,7 @@ function App() {
       document.removeEventListener("keydown", onEditKeyDown, true);
       document.removeEventListener("keydown", onKeyDown);
     };
-  }, [openNewSession]);
+  }, [openNewSession, zoomSidebar, zoomInspector]);
 
   useEffect(() => {
     localStorage.setItem(
@@ -3563,9 +3554,7 @@ function App() {
                   }
                 }}
               >
-                <PanelZoomControls
-                  zoom={(step) => setSidebarFontSize((current) => zoomedFontSize(SIDEBAR_FONT_KEY, current, step))}
-                />
+                <PanelZoomControls zoom={zoomSidebar} />
                 {shut.sidebar ? (
                   <ScrollArea className="min-h-0 flex-1">
                     <div className="flex animate-in flex-col items-center gap-0.5 py-1.5 fade-in duration-200">
@@ -3969,11 +3958,7 @@ function App() {
                     aria-label="Inspector"
                     className="@container/inspector h-full w-full"
                   >
-                    <PanelZoomControls
-                      zoom={(step) =>
-                        setInspectorFontSize((current) => zoomedFontSize(INSPECTOR_FONT_KEY, current, step))
-                      }
-                    />
+                    <PanelZoomControls zoom={zoomInspector} />
                     <PanelBoundary key={`${selected.id}:${sessionVisit}`}>
                       <Inspector
                         session={selected}
@@ -4401,6 +4386,13 @@ function App() {
             onThemeChange={setTheme}
             terminalFont={terminalFont}
             onTerminalFontChange={changeTerminalFont}
+            onResetAppearance={() => {
+              setTheme(systemTheme());
+              changeTerminalFont("");
+              zoomTerminal(0);
+              zoomSidebar(0);
+              zoomInspector(0);
+            }}
             versionBadge={
               <VersionBadge
                 version={version}

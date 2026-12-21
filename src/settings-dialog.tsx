@@ -74,7 +74,7 @@ import {
   shortcutText,
   useShortcutKeys,
 } from "@/shortcuts";
-import { systemTheme, type Theme } from "@/theme";
+import type { Theme } from "@/theme";
 import { agentLabel, type SignInTarget, sessionLabel, tilde } from "@/types";
 
 // A row inside a section's list: the list draws the frame, each row only the line above it.
@@ -232,6 +232,7 @@ export function SettingsDialog({
   onThemeChange,
   terminalFont,
   onTerminalFontChange,
+  onResetAppearance,
   versionBadge,
   commit,
   built,
@@ -254,6 +255,7 @@ export function SettingsDialog({
   onThemeChange: (theme: Theme) => void;
   terminalFont: string;
   onTerminalFontChange: (font: string) => void;
+  onResetAppearance: () => void;
   versionBadge: ReactNode;
   commit?: string;
   built: string;
@@ -327,8 +329,7 @@ export function SettingsDialog({
     setConfirmReset(false);
     await changeRepositories(true);
     await changeHideHidden(false);
-    onThemeChange(systemTheme());
-    onTerminalFontChange("");
+    onResetAppearance();
     onKeepAwakeChange(false);
     onRemoteSshChange(false);
     saveShortcuts({});
@@ -497,8 +498,8 @@ export function SettingsDialog({
                   <DialogHeader>
                     <DialogTitle>Reset to defaults?</DialogTitle>
                     <DialogDescription>
-                      Restore General settings and keyboard shortcuts. Your sessions, accounts, API keys and files will
-                      stay in place.
+                      Restore General settings, zoom levels and keyboard shortcuts. Your sessions, accounts, API keys
+                      and files will stay in place.
                     </DialogDescription>
                   </DialogHeader>
                   <DialogFooter>
