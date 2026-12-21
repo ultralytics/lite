@@ -2616,7 +2616,7 @@ function App() {
             reasoningEffort: session.reasoningEffort,
             flags: session.flags,
             mode: session.mode,
-            initialPrompt: prompt ?? null,
+            initialPrompt: session.agent === "claude" ? (prompt ?? null) : null,
             theme: themeRef.current,
             resume: resume === true,
             fork,
@@ -2629,14 +2629,19 @@ function App() {
         setSessions((current) =>
           current.map((item) =>
             item.id === session.id
-              ? {
-                  ...item,
-                  running: true,
-                  providerSessionId: providerSessionId ?? item.providerSessionId,
-                }
+              ? { ...item, running: true, providerSessionId: providerSessionId ?? undefined }
               : item,
           ),
         );
+        // A fresh Codex thread has no previous task to continue.
+        if (session.agent === "codex" && !providerSessionId) {
+          if (session.providerSessionId || prompt)
+            toast.add({
+              title: "Started a new Codex conversation",
+              description: `No saved history was found for ${session.name}.`,
+              type: "warning",
+            });
+        } else if (prompt && session.agent !== "claude") runOnStart(session.id, prompt);
         return true;
       } catch (reason) {
         if (runs.current.get(session.id)?.id === runId) endRun(session.id);
@@ -2661,11 +2666,8 @@ function App() {
       // when another mount effect or click reaches the same in-flight process.
       const shouldContinue = session.agent !== "shell" && interrupted.current.delete(session.id);
       const prompt = "Lite restarted while you were working. Continue the previous task.";
-      const launched = await launch(session, true, shouldContinue && session.agent === "claude" ? prompt : undefined);
-      if (shouldContinue) {
-        if (!launched) interrupted.current.add(session.id);
-        else if (session.agent !== "claude") runOnStart(session.id, prompt);
-      }
+      const launched = await launch(session, true, shouldContinue ? prompt : undefined);
+      if (shouldContinue && !launched) interrupted.current.add(session.id);
       return launched;
     },
     [launch],

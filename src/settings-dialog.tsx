@@ -28,6 +28,7 @@ import {
   DialogBody,
   DialogContent,
   DialogDescription,
+  DialogFooter,
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
@@ -67,12 +68,13 @@ import {
   SHORTCUTS,
   ShortcutCaps,
   type ShortcutId,
+  saveShortcuts,
   setShortcutKeys,
   shortcutKeys,
   shortcutText,
   useShortcutKeys,
 } from "@/shortcuts";
-import type { Theme } from "@/theme";
+import { systemTheme, type Theme } from "@/theme";
 import { agentLabel, type SignInTarget, sessionLabel, tilde } from "@/types";
 
 // A row inside a section's list: the list draws the frame, each row only the line above it.
@@ -266,6 +268,7 @@ export function SettingsDialog({
   // The vendor whose key is being added or replaced.
   const [keying, setKeying] = useState<KeyProvider>();
   const accounts = useAccounts(auth);
+  const [confirmReset, setConfirmReset] = useState(false);
   const [busy, setBusy] = useState("");
   const [error, setError] = useState("");
   const [notificationsSupported, setNotificationsSupported] = useState<boolean>();
@@ -292,12 +295,11 @@ export function SettingsDialog({
     ]).catch((reason) => setError(String(reason)));
   }, [isOpen, read]);
 
-  async function remove(id: string) {
+  async function update(id: string, change: () => Promise<void>) {
     setError("");
     setBusy(id);
     try {
-      await invoke("delete_api_key", { name: id });
-      await read();
+      await change();
     } catch (reason) {
       setError(String(reason));
     } finally {
@@ -305,40 +307,32 @@ export function SettingsDialog({
     }
   }
 
-  async function changeNotifications(enabled: boolean) {
-    setError("");
-    setBusy("notifications");
-    try {
-      await onNotificationsChange(enabled);
-    } catch (reason) {
-      setError(String(reason));
-    } finally {
-      setBusy("");
-    }
+  async function remove(id: string) {
+    await invoke("delete_api_key", { name: id });
+    await read();
   }
 
-  async function changeRepositories() {
-    setError("");
-    try {
-      const chosen = await invoke<string | null>("choose_repositories_directory");
-      if (chosen) setRepositories(chosen);
-    } catch (reason) {
-      setError(String(reason));
-    }
+  async function changeRepositories(reset: boolean) {
+    const chosen = await invoke<string | null>("choose_repositories_directory", { reset });
+    if (chosen) setRepositories(chosen);
   }
 
   async function changeHideHidden(hide: boolean) {
-    setError("");
-    setBusy("hidden-files");
-    try {
-      await invoke("set_hide_hidden_files", { hide });
-      setHideHidden(hide);
-      onFileBrowserChange();
-    } catch (reason) {
-      setError(String(reason));
-    } finally {
-      setBusy("");
-    }
+    await invoke("set_hide_hidden_files", { hide });
+    setHideHidden(hide);
+    onFileBrowserChange();
+  }
+
+  async function resetSettings() {
+    setConfirmReset(false);
+    await changeRepositories(true);
+    await changeHideHidden(false);
+    onThemeChange(systemTheme());
+    onTerminalFontChange("");
+    onKeepAwakeChange(false);
+    onRemoteSshChange(false);
+    saveShortcuts({});
+    if (notificationsSupported && !notifications) await onNotificationsChange(true);
   }
 
   return (
@@ -447,7 +441,21 @@ export function SettingsDialog({
                     </span>
                   }
                 >
-                  <Button variant="outline" size="sm" onClick={() => void changeRepositories()}>
+                  <ActionIconButton
+                    size="icon-sm"
+                    tooltip="Reset to default"
+                    aria-label="Reset the repositories folder"
+                    disabled={!!busy}
+                    onClick={() => void update("repositories", () => changeRepositories(true))}
+                  >
+                    <RotateCcw />
+                  </ActionIconButton>
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    disabled={!!busy}
+                    onClick={() => void update("repositories", () => changeRepositories(false))}
+                  >
                     Change…
                   </Button>
                 </Setting>
@@ -462,8 +470,8 @@ export function SettingsDialog({
                     <Switch
                       aria-label="Notifications"
                       checked={notifications}
-                      disabled={busy === "notifications"}
-                      onCheckedChange={(checked) => void changeNotifications(checked)}
+                      disabled={!!busy}
+                      onCheckedChange={(checked) => void update("notifications", () => onNotificationsChange(checked))}
                     />
                   </Setting>
                 ) : null}
@@ -476,11 +484,31 @@ export function SettingsDialog({
                   <Switch
                     aria-label="Show hidden files"
                     checked={hideHidden === false}
-                    disabled={hideHidden === undefined || busy === "hidden-files"}
-                    onCheckedChange={(show) => void changeHideHidden(!show)}
+                    disabled={hideHidden === undefined || !!busy}
+                    onCheckedChange={(show) => void update("hidden-files", () => changeHideHidden(!show))}
                   />
                 </Setting>
               </Section>
+              <Button variant="outline" size="sm" disabled={!!busy} onClick={() => setConfirmReset(true)}>
+                <RotateCcw /> Reset to defaults…
+              </Button>
+              <Dialog open={confirmReset} onOpenChange={setConfirmReset}>
+                <DialogContent>
+                  <DialogHeader>
+                    <DialogTitle>Reset to defaults?</DialogTitle>
+                    <DialogDescription>
+                      Restore General settings and keyboard shortcuts. Your sessions, accounts, API keys and files will
+                      stay in place.
+                    </DialogDescription>
+                  </DialogHeader>
+                  <DialogFooter>
+                    <Button variant="outline" onClick={() => setConfirmReset(false)}>
+                      Cancel
+                    </Button>
+                    <Button onClick={() => void update("reset", resetSettings)}>Reset settings</Button>
+                  </DialogFooter>
+                </DialogContent>
+              </Dialog>
             </TabsContent>
             <TabsContent value="accounts" className={PANEL}>
               <Section
@@ -533,7 +561,7 @@ export function SettingsDialog({
                         tooltip={`Remove the ${providerName(option)} key`}
                         aria-label={`Remove the ${providerName(option)} key`}
                         disabled={busy === option.id}
-                        onClick={() => void remove(option.id)}
+                        onClick={() => void update(option.id, () => remove(option.id))}
                       >
                         {busy === option.id ? <Spinner /> : <Trash2 />}
                       </ActionIconButton>

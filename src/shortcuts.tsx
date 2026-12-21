@@ -128,6 +128,10 @@ export function setShortcutKeys(id: ShortcutId, keys: string | null) {
   const next = { ...overrides };
   if (keys === null || keys === SHORTCUTS[id].keys) delete next[id];
   else next[id] = keys;
+  saveShortcuts(next);
+}
+
+export function saveShortcuts(next: typeof overrides) {
   overrides = next;
   if (Object.keys(next).length) localStorage.setItem(SHORTCUTS_KEY, JSON.stringify(next));
   else localStorage.removeItem(SHORTCUTS_KEY);

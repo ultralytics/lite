@@ -9,6 +9,10 @@ export type Theme = "light" | "dark";
 export function initialTheme(): Theme {
   const saved = localStorage.getItem(THEME_KEY);
   if (saved === "light" || saved === "dark") return saved;
+  return systemTheme();
+}
+
+export function systemTheme(): Theme {
   return window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
 }
 

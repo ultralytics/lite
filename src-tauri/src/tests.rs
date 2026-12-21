@@ -1820,6 +1820,13 @@ fn agents_sign_in_launch_and_report_through_their_own_cli() {
     );
     write_home(&format!(".qwen/projects/lite/chats/{saved}.jsonl"), "{}\n");
     write_home(".gemini/antigravity-cli/settings.json", "{}\n");
+    write_home(
+        "thread.jsonl",
+        r#"{"payload":{"info":{"last_token_usage":{"total_tokens":62000},"model_context_window":112000}},"type":"token_count"}
+{"payload":{"type":"message","text":"gh pr view 999"}}
+{"payload":{"type":"function_call","arguments":"{\"cmd\":\"gh issue view 12 -R ultralytics/lite\"}"}}
+{"payload":{"type":"custom_tool_call_output","output":[{"type":"input_text","text":"noise\nhttps://github.com/ultralytics/lite/pull/300"}]}}"#,
+    );
     let gemini_session = uuid::Uuid::new_v4().to_string();
     let gemini_conv = uuid::Uuid::new_v4().to_string();
     write_home(
@@ -1919,13 +1926,6 @@ fn agents_sign_in_launch_and_report_through_their_own_cli() {
     }
 
     // Codex reports the thread's model and context through its app server, and forks only a saved thread
-    write_home(
-        "thread.jsonl",
-        r#"{"payload":{"info":{"last_token_usage":{"total_tokens":62000},"model_context_window":112000}},"type":"token_count"}
-{"payload":{"type":"message","text":"gh pr view 999"}}
-{"payload":{"type":"function_call","arguments":"{\"cmd\":\"gh issue view 12 -R ultralytics/lite\"}"}}
-{"payload":{"type":"custom_tool_call_output","output":[{"type":"input_text","text":"noise\nhttps://github.com/ultralytics/lite/pull/300"}]}}"#,
-    );
     let output = block_on(session_github_output(
         app(),
         codex.clone(),
@@ -1973,12 +1973,21 @@ fn agents_sign_in_launch_and_report_through_their_own_cli() {
         (Some("gpt-5.5"), Some(50.0))
     );
     for (id, agent, expected) in [
-        (codex, "codex", CODEX_THREAD),
+        (codex.clone(), "codex", CODEX_THREAD),
         (saved.clone(), "claude", &saved),
     ] {
         let source = fork_source(app(), id, agent.into(), None, "root".into());
         assert_eq!(block_on(source).as_deref(), Ok(expected));
     }
+    // Codex can still report a thread after disk cleanup removed its rollout.
+    fs::remove_file(format!("{home}/thread.jsonl")).unwrap();
+    let mut launch = workspace.launch(&codex, "fresh", "codex");
+    launch.resume = true;
+    let output = Received::default();
+    assert_eq!(workspace.spawn(&output, launch).unwrap(), None);
+    output.wait_for("\nran\r");
+    assert!(!output.text().contains("[resume]"));
+    workspace.type_text(&codex, "\r");
 }
 
 // GitHub answers through gh's own sign-in: the state of linked work, the user's repositories, and clones.
