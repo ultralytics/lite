@@ -4925,24 +4925,37 @@ fn kimi_quota(stdout: std::process::ChildStdout) -> Option<serde_json::Value> {
     serde_json::from_reader(BufReader::new(response.take(65_536))).ok()
 }
 
+// Refresh can overlap a read. Quitting takes all in-flight servers and closes the set to new ones.
+static KIMI_SERVERS: Mutex<Option<BTreeMap<u32, std::process::Child>>> =
+    Mutex::new(Some(BTreeMap::new()));
+
 fn kimi_limits<R: Runtime>(app: &AppHandle<R>, fresh: bool) -> Vec<UsageWindow> {
     static CACHE: Mutex<BTreeMap<Option<String>, (Instant, SystemTime, Vec<UsageWindow>)>> =
         Mutex::new(BTreeMap::new());
     cached_account(&CACHE, None, fresh, None, || {
         let mut command = agent_cli(app, "kimi", None)?;
         command
-            .args(["server", "--json", "--port", "0"])
+            .args(["web", "--json", "--port", "0"])
             .env("KIMI_DISABLE_TELEMETRY", "1")
             .stdout(Stdio::piped());
-        let mut child = spawn_group(&mut command).ok()?;
+        let (pid, stdout) = {
+            let mut running = KIMI_SERVERS.lock().ok()?;
+            let servers = running.as_mut()?;
+            let mut child = spawn_group(&mut command).ok()?;
+            let stdout = child.stdout.take().expect("Kimi output requested a pipe");
+            let pid = child.id();
+            servers.insert(pid, child);
+            (pid, stdout)
+        };
         // Bound startup as well as the request, and reap the server even if it never reports ready.
-        let stdout = child.stdout.take().expect("Kimi output requested a pipe");
         let (send, receive) = std::sync::mpsc::channel();
         thread::spawn(move || {
             let _ = send.send(kimi_quota(stdout));
         });
         let result = receive.recv_timeout(Duration::from_secs(5));
-        stop_group(child);
+        let mut running = KIMI_SERVERS.lock().ok()?;
+        stop_group(running.as_mut()?.remove(&pid)?);
+        drop(running);
         let response = result.ok()??;
         let usages = response.pointer("/data/quota/usages")?;
         Some(
@@ -9329,6 +9342,13 @@ fn stop_runtime(app: &AppHandle) {
         .unwrap_or_default();
     for mut session in sessions {
         let _ = stop_pty(&mut session);
+    }
+    if let Ok(mut running) = KIMI_SERVERS.lock()
+        && let Some(servers) = running.take()
+    {
+        for child in servers.into_values() {
+            stop_group(child);
+        }
     }
     stop_codex_server(&app.state::<CodexServer>());
 }
