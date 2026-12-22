@@ -40,7 +40,7 @@ Lite is a fast, local workspace for [Claude Code](https://code.claude.com/docs/e
 - Browse files on demand with language icons, then edit them with automatic saving, search, replace, multi-cursor, and clickable Git change bars
 - Preview rendered Markdown safely alongside source files
 - See the active Git branch, worktree, and changed files
-- Inspect per-session context and provider usage reported by Claude or Codex
+- Inspect per-session context and provider usage reported by Claude, Codex, Antigravity, or Kimi Code
 - Install signed updates from inside Lite
 - Switch between light and dark themes, terminal and code preview included
 - Rebind any keyboard shortcut from Settings

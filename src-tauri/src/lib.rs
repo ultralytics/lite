@@ -96,8 +96,17 @@ impl Installer {
     }
 }
 
-// Installers are pipelines, so only the whole group ending releases the stderr pipe Lite reads.
-fn stop_installer(mut child: std::process::Child) {
+// Installers run pipelines and CLI wrappers can start a server as a child. Stop the whole group.
+fn spawn_group(command: &mut Command) -> std::io::Result<std::process::Child> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
+    command.spawn()
+}
+
+fn stop_group(mut child: std::process::Child) {
     #[cfg(unix)]
     let _ = Command::new("kill")
         .args(["-KILL", "--", &format!("-{}", child.id())])
@@ -1010,6 +1019,24 @@ pub struct UsageSnapshot {
 }
 
 impl UsageSnapshot {
+    fn current(mut self) -> Option<Self> {
+        let now = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .map_or(0, |duration| duration.as_secs());
+        self.windows
+            .retain(|window| window.resets_at.is_none_or(|reset| reset > now));
+        // A count recorded before a reset expired no longer holds.
+        if self
+            .banked_reset_expiries
+            .iter()
+            .flatten()
+            .any(|&expiry| expiry <= now)
+        {
+            self.banked_resets = None;
+        }
+        self.has_data().then_some(self)
+    }
+
     fn has_data(&self) -> bool {
         self.model.is_some()
             || self.service_tier.is_some()
@@ -4807,6 +4834,13 @@ fn antigravity_identity<R: Runtime>(
     }))
 }
 
+fn quota_reset(value: &serde_json::Value) -> Option<u64> {
+    value
+        .as_str()
+        .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+        .map(|t| t.timestamp().max(0) as u64)
+}
+
 fn antigravity_limits<R: Runtime>(
     app: &AppHandle<R>,
     account: Option<&str>,
@@ -4831,11 +4865,7 @@ fn antigravity_limits<R: Runtime>(
             .flatten()
             .flat_map(|g| g["buckets"].as_array().cloned().unwrap_or_default())
             .filter_map(|b| {
-                let resets_at = b["reset_time"]
-                    .as_str()
-                    .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
-                    .map(|t| t.timestamp().max(0) as u64);
-                antigravity_quota_window(b["id"].as_str()?, &b, resets_at)
+                antigravity_quota_window(b["id"].as_str()?, &b, quota_reset(&b["reset_time"]))
             })
             .collect();
         (!windows.is_empty()).then_some(windows)
@@ -4858,12 +4888,97 @@ fn key_hint(key: &str) -> String {
         .collect()
 }
 
-fn kimi_auth<R: Runtime>(app: &AppHandle<R>) -> Option<CliAuthMethod> {
+// Only the presence of Kimi's sign-in is checked. Custom providers have no Kimi plan.
+fn kimi_signed_in<R: Runtime>(app: &AppHandle<R>) -> bool {
+    provider_home(app, "kimi", None)
+        .is_ok_and(|home| home.join("credentials/kimi-code.json").is_file())
+}
+
+fn http_client(timeout: Duration) -> reqwest::blocking::ClientBuilder {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    reqwest::blocking::Client::builder().timeout(timeout)
+}
+
+// Kimi prints a single ready line with a loopback port and a token valid only for this server.
+fn kimi_quota(stdout: std::process::ChildStdout) -> Option<serde_json::Value> {
+    let mut line = String::new();
+    BufReader::new(stdout.take(4096))
+        .read_line(&mut line)
+        .ok()?;
+    let ready: serde_json::Value = serde_json::from_str(&line).ok()?;
+    let port: u16 = ready["origin"]
+        .as_str()?
+        .strip_prefix("http://127.0.0.1:")?
+        .parse()
+        .ok()?;
+    let response = http_client(Duration::from_secs(5))
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .ok()?
+        .get(format!("http://127.0.0.1:{port}/api/v1/oauth/usage"))
+        .bearer_auth(ready["token"].as_str()?)
+        .send()
+        .ok()?
+        .error_for_status()
+        .ok()?;
+    serde_json::from_reader(BufReader::new(response.take(65_536))).ok()
+}
+
+// Refresh can overlap a read. Quitting takes all in-flight servers and closes the set to new ones.
+static KIMI_SERVERS: Mutex<Option<BTreeMap<u32, std::process::Child>>> =
+    Mutex::new(Some(BTreeMap::new()));
+
+fn kimi_limits<R: Runtime>(app: &AppHandle<R>, fresh: bool) -> Vec<UsageWindow> {
+    static CACHE: Mutex<BTreeMap<Option<String>, (Instant, SystemTime, Vec<UsageWindow>)>> =
+        Mutex::new(BTreeMap::new());
+    cached_account(&CACHE, None, fresh, None, || {
+        let mut command = agent_cli(app, "kimi", None)?;
+        command
+            .args(["web", "--json", "--port", "0"])
+            // A starting server would otherwise refresh every configured provider's models and save changes.
+            .env("KIMI_CODE_MODEL_CATALOG_REFRESH_ON_START", "0")
+            .env("KIMI_DISABLE_TELEMETRY", "1")
+            .stdout(Stdio::piped());
+        let (pid, stdout) = {
+            let mut running = KIMI_SERVERS.lock().ok()?;
+            let servers = running.as_mut()?;
+            let mut child = spawn_group(&mut command).ok()?;
+            let stdout = child.stdout.take().expect("Kimi output requested a pipe");
+            let pid = child.id();
+            servers.insert(pid, child);
+            (pid, stdout)
+        };
+        // Bound startup as well as the request, and reap the server even if it never reports ready.
+        let (send, receive) = std::sync::mpsc::channel();
+        thread::spawn(move || {
+            let _ = send.send(kimi_quota(stdout));
+        });
+        let result = receive.recv_timeout(Duration::from_secs(5));
+        let mut running = KIMI_SERVERS.lock().ok()?;
+        stop_group(running.as_mut()?.remove(&pid)?);
+        drop(running);
+        let response = result.ok()??;
+        let usages = response.pointer("/data/quota/usages")?;
+        Some(
+            [("limit5h", 300), ("limit7d", 10080)]
+                .into_iter()
+                .filter_map(|(key, minutes)| {
+                    let limit = &usages[key];
+                    Some(UsageWindow {
+                        label: limit_label(Some(minutes)),
+                        used_percent: limit["usedRatio"].as_f64()? * 100.0,
+                        resets_at: quota_reset(&limit["resetAt"]),
+                        window_minutes: Some(minutes),
+                    })
+                })
+                .collect(),
+        )
+    })
+}
+
+fn kimi_custom_auth<R: Runtime>(app: &AppHandle<R>) -> Option<CliAuthMethod> {
     let home = provider_home(app, "kimi", None).ok()?;
-    // Check only whether Kimi has stored its sign-in.
-    if home.join("credentials/kimi-code.json").is_file() {
-        return Some(CliAuthMethod::Provider);
-    }
     if !home.join("config.toml").is_file() {
         return None;
     }
@@ -4889,7 +5004,7 @@ fn cli_auth<R: Runtime>(app: &AppHandle<R>, name: &str) -> Option<CliAuthMethod>
         return codex_provider_configured(app, &provider).then_some(CliAuthMethod::ApiKey);
     }
     match name {
-        "kimi" => kimi_auth(app),
+        "kimi" => kimi_custom_auth(app),
         "qwen" => provider_home(app, "qwen", None)
             .is_ok_and(|home| home.join("oauth_creds.json").is_file())
             .then_some(CliAuthMethod::Provider),
@@ -4987,6 +5102,14 @@ async fn provider_auth<R: Runtime>(
                     ),
                     week,
                 )
+            } else if name == "kimi" && kimi_signed_in(&app) {
+                let week = hint
+                    .is_none()
+                    .then(|| kimi_limits(&app, false))
+                    .into_iter()
+                    .flatten()
+                    .find(|window| window.label == "Week");
+                ((Some(CliAuthMethod::Provider), None), week)
             } else {
                 ((cli_auth(&app, name), None), None)
             };
@@ -5925,7 +6048,7 @@ fn cancel_install(installer: State<'_, Installer>) -> Result<(), String> {
     let mut slot = installer.0.lock().map_err(|error| error.to_string())?;
     if let InstallSlot::Running(child) = std::mem::replace(&mut *slot, InstallSlot::Cancelled) {
         drop(slot);
-        stop_installer(child);
+        stop_group(child);
     }
     Ok(())
 }
@@ -5967,15 +6090,7 @@ fn run_installer<R: Runtime>(
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped());
-    // A pipeline installer keeps stderr open through every process it spawned, so a cancel
-    // has to reach the whole group before this read can end.
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        command.process_group(0);
-    }
-    let mut child = command
-        .spawn()
+    let mut child = spawn_group(&mut command)
         .map_err(|error| format!("Could not run the {name} installer: {error}"))?;
     let mut stderr = child
         .stderr
@@ -5984,7 +6099,7 @@ fn run_installer<R: Runtime>(
     let installer = app.state::<Installer>();
     let mut slot = installer.0.lock().map_err(|error| error.to_string())?;
     if matches!(*slot, InstallSlot::Cancelled) {
-        stop_installer(child);
+        stop_group(child);
         return Ok(false);
     }
     *slot = InstallSlot::Running(child);
@@ -6087,10 +6202,8 @@ async fn prepare_github(app: AppHandle) -> Result<bool, String> {
         if executable_exists("gh") {
             return Ok(true);
         }
-        let _ = rustls::crypto::ring::default_provider().install_default();
         // The latest release redirects to its tag, which GitHub's API would ration by network address.
-        let release = reqwest::blocking::Client::builder()
-            .timeout(Duration::from_secs(10))
+        let release = http_client(Duration::from_secs(10))
             .build()
             .map_err(|error| error.to_string())?
             .get("https://github.com/cli/cli/releases/latest")
@@ -6164,9 +6277,7 @@ async fn agent_update_available(agent: String) -> Result<bool, String> {
         };
         let current = version_number(&agent_version(&agent)?)
             .ok_or("Could not read the installed version")?;
-        let _ = rustls::crypto::ring::default_provider().install_default();
-        let response = reqwest::blocking::Client::builder()
-            .timeout(Duration::from_secs(5))
+        let response = http_client(Duration::from_secs(5))
             .build()
             .map_err(|error| error.to_string())?
             .get(latest_url)
@@ -9184,22 +9295,7 @@ async fn read_usage<R: Runtime>(
                         usage.windows = windows;
                     }
                 }
-                let now = SystemTime::now()
-                    .duration_since(SystemTime::UNIX_EPOCH)
-                    .map_or(0, |duration| duration.as_secs());
-                usage
-                    .windows
-                    .retain(|window| window.resets_at.is_none_or(|reset| reset > now));
-                // A count recorded before a reset expired no longer holds.
-                if usage
-                    .banked_reset_expiries
-                    .iter()
-                    .flatten()
-                    .any(|&expiry| expiry <= now)
-                {
-                    usage.banked_resets = None;
-                }
-                Ok(usage.has_data().then_some(usage))
+                Ok(usage.current())
             }
             "codex" => {
                 // Custom providers and API-key sessions have local thread context without OpenAI plan limits.
@@ -9216,9 +9312,16 @@ async fn read_usage<R: Runtime>(
                 Ok(usage.has_data().then_some(usage))
             }
             "qwen" => Ok(qwen_session_path(&app, &session_id).and_then(|path| qwen_context(&path))),
-            "kimi" => Ok(provider_session_id
-                .as_deref()
-                .and_then(|id| kimi_context(&app, id))),
+            "kimi" => {
+                let mut usage = provider_session_id
+                    .as_deref()
+                    .and_then(|id| kimi_context(&app, id))
+                    .unwrap_or_default();
+                if uses_account && kimi_signed_in(&app) {
+                    usage.windows = kimi_limits(&app, fresh);
+                }
+                Ok(usage.current())
+            }
             "shell" => Ok(None),
             _ => Err("Unknown session type".into()),
         }
@@ -9241,6 +9344,13 @@ fn stop_runtime(app: &AppHandle) {
         .unwrap_or_default();
     for mut session in sessions {
         let _ = stop_pty(&mut session);
+    }
+    if let Ok(mut running) = KIMI_SERVERS.lock()
+        && let Some(servers) = running.take()
+    {
+        for child in servers.into_values() {
+            stop_group(child);
+        }
     }
     stop_codex_server(&app.state::<CodexServer>());
 }
