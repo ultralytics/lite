@@ -4936,6 +4936,8 @@ fn kimi_limits<R: Runtime>(app: &AppHandle<R>, fresh: bool) -> Vec<UsageWindow> 
         let mut command = agent_cli(app, "kimi", None)?;
         command
             .args(["web", "--json", "--port", "0"])
+            // A starting server would otherwise refresh every configured provider's models and save changes.
+            .env("KIMI_CODE_MODEL_CATALOG_REFRESH_ON_START", "0")
             .env("KIMI_DISABLE_TELEMETRY", "1")
             .stdout(Stdio::piped());
         let (pid, stdout) = {
