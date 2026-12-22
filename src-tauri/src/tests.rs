@@ -1265,6 +1265,7 @@ fn usage_reports_reach_the_page_and_are_deleted_with_the_session() {
         serde_json::json!({
             "email": "dev@example.com",
             "plan_tier": "Pro",
+            "banked_resets": { "total_remaining": 2, "claimable_count": 0, "soonest_expire_time": "2026-12-31T00:00:00.5Z" },
             "model": { "display_name": "Gemini Neon (High)", "effort": "high" },
             "cost": { "total_usd": 0.42 },
             "context_window": { "total_input_tokens": 25_000, "total_output_tokens": 80_000, "used_percentage": 5.0, "context_window_size": 1_000_000 },
@@ -1287,6 +1288,8 @@ fn usage_reports_reach_the_page_and_are_deleted_with_the_session() {
             quota.cost_usd,
             quota.identity.as_ref().and_then(|id| id.email.as_deref()),
             quota.identity.as_ref().and_then(|id| id.plan.as_deref()),
+            quota.banked_resets,
+            quota.banked_reset_expiries,
         ),
         (
             Some(25_000),
@@ -1296,6 +1299,8 @@ fn usage_reports_reach_the_page_and_are_deleted_with_the_session() {
             Some(0.42),
             Some("dev@example.com"),
             Some("Pro"),
+            Some(2),
+            vec![Some(1_798_675_200)],
         )
     );
     let empty_tokens = snapshot(

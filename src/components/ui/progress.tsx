@@ -24,8 +24,12 @@ function Progress({ className, children, value, ...props }: ProgressPrimitive.Ro
 
 function ProgressTrack({ className, ...props }: ProgressPrimitive.Track.Props) {
   return (
+    // Its own layer: at a fractional position WebKit misses the last row of a shrinking fill, leaving a line behind.
     <ProgressPrimitive.Track
-      className={cn("relative flex h-1 w-full items-center overflow-x-hidden rounded-full bg-muted", className)}
+      className={cn(
+        "relative flex h-1 w-full items-center overflow-x-hidden rounded-full bg-muted will-change-transform",
+        className,
+      )}
       data-slot="progress-track"
       {...props}
     />

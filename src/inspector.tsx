@@ -2341,11 +2341,11 @@ function UsagePanel({
                   })}
                   {usage.bankedResets != null ? (
                     <div className="flex flex-col gap-1">
-                      <p className="flex items-baseline gap-2 text-sm">
+                      <p className="flex items-center gap-2 text-sm">
                         Banked resets
-                        <span className="ml-auto text-muted-foreground tabular-nums">
+                        <Badge variant="success" className="ml-auto tabular-nums">
                           {usage.bankedResets} available
-                        </span>
+                        </Badge>
                       </p>
                       {usage.bankedResetExpiries.map((expiresAt, index) => (
                         <p key={index} className="text-xs text-muted-foreground">
