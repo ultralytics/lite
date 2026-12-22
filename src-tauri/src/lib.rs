@@ -9190,6 +9190,15 @@ async fn read_usage<R: Runtime>(
                 usage
                     .windows
                     .retain(|window| window.resets_at.is_none_or(|reset| reset > now));
+                // A count recorded before a reset expired no longer holds.
+                if usage
+                    .banked_reset_expiries
+                    .iter()
+                    .flatten()
+                    .any(|&expiry| expiry <= now)
+                {
+                    usage.banked_resets = None;
+                }
                 Ok(usage.has_data().then_some(usage))
             }
             "codex" => {
