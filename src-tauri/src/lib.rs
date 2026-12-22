@@ -1000,6 +1000,7 @@ pub struct UsageSnapshot {
     context_compact_percent: Option<f64>,
     cost_usd: Option<f64>,
     lifetime_tokens: Option<u64>,
+    // Limit resets the account holds and has yet to use, absent when it holds none.
     banked_resets: Option<u64>,
     #[serde(default)]
     banked_reset_expiries: Vec<Option<u64>>,
@@ -2372,11 +2373,6 @@ fn claude_reports(directory: &Path) -> [Option<(SystemTime, UsageWindow)>; 2] {
     latest
 }
 
-// Claude refreshes its account cache only when something asks for plan usage, as `/usage` does, so between
-// asks a model's week stands still however much of it is used. Lite asks through the CLI's own control
-// request, at most once a minute for an account: Claude answers a sooner ask from the same cache, and an
-// ask that fails leaves the cache as old as it was. No turn runs, so hooks, MCP servers and a transcript
-// stay out of it, and only an account that is signed in has plan usage to ask about.
 fn wait_with_timeout(
     child: &mut std::process::Child,
     limit: Duration,
@@ -2432,6 +2428,11 @@ fn cached_account<T: Clone + Default>(
     value
 }
 
+// Claude refreshes its account cache only when something asks for plan usage, as `/usage` does, so between
+// asks a model's week stands still however much of it is used. Lite asks through the CLI's own control
+// request, at most once a minute for an account: Claude answers a sooner ask from the same cache, and an
+// ask that fails leaves the cache as old as it was. No turn runs, so hooks, MCP servers and a transcript
+// stay out of it, and only an account that is signed in has plan usage to ask about.
 fn refresh_claude_usage<R: Runtime>(app: &AppHandle<R>, account: Option<&str>, fresh: bool) {
     static ASKED: Mutex<BTreeMap<Option<String>, (Instant, SystemTime, ())>> =
         Mutex::new(BTreeMap::new());
@@ -2754,6 +2755,18 @@ fn write_usage_snapshot(
             .pointer("/cost/total_cost_usd")
             .or_else(|| input.pointer("/cost/total_usd"))
             .and_then(serde_json::Value::as_f64),
+        banked_resets: input
+            .pointer("/banked_resets/total_remaining")
+            .and_then(serde_json::Value::as_u64)
+            .filter(|&held| held > 0),
+        // Antigravity dates only the reset that expires first.
+        banked_reset_expiries: input
+            .pointer("/banked_resets/soonest_expire_time")
+            .and_then(serde_json::Value::as_str)
+            .and_then(|at| chrono::DateTime::parse_from_rfc3339(at).ok())
+            .map(|at| at.timestamp().try_into().ok())
+            .into_iter()
+            .collect(),
         windows,
         conversation: input
             .get("session_id")
@@ -3906,7 +3919,8 @@ fn codex_usage<R: Runtime>(
             .and_then(serde_json::Value::as_u64),
         banked_resets: rates
             .and_then(|value| value.pointer("/rateLimitResetCredits/availableCount"))
-            .and_then(serde_json::Value::as_u64),
+            .and_then(serde_json::Value::as_u64)
+            .filter(|&held| held > 0),
         banked_reset_expiries,
         windows,
         ..context.unwrap_or_default()
@@ -9154,6 +9168,7 @@ async fn read_usage<R: Runtime>(
                     // Drop any subscription limits or identity cached before an API key was saved.
                     usage.identity = None;
                     usage.windows.clear();
+                    usage.banked_resets = None;
                 } else if agent == "claude" {
                     // Account limits are account-wide, while context and cost belong to this session.
                     usage.windows = claude_limits(&app, account.as_deref());
@@ -9175,6 +9190,15 @@ async fn read_usage<R: Runtime>(
                 usage
                     .windows
                     .retain(|window| window.resets_at.is_none_or(|reset| reset > now));
+                // A count recorded before a reset expired no longer holds.
+                if usage
+                    .banked_reset_expiries
+                    .iter()
+                    .flatten()
+                    .any(|&expiry| expiry <= now)
+                {
+                    usage.banked_resets = None;
+                }
                 Ok(usage.has_data().then_some(usage))
             }
             "codex" => {
