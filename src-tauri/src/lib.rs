@@ -6325,6 +6325,7 @@ async fn open_setup_docs(agent: String, provider: Option<String>) -> Result<(), 
 async fn open_url(
     url: String,
     root_id: Option<String>,
+    reveal: Option<bool>,
     app: AppHandle,
 ) -> Result<Option<String>, String> {
     tauri::async_runtime::spawn_blocking(move || {
@@ -6365,6 +6366,9 @@ async fn open_url(
         if !path.is_file() && !path.is_dir() {
             return Err("The link must name a file or directory".into());
         }
+        if reveal == Some(true) {
+            return reveal_path(&path).map(|_| None);
+        }
         // Pass paths directly to Explorer on Windows, never through cmd.exe.
         #[cfg(target_os = "windows")]
         return Command::new("explorer.exe")
@@ -6387,8 +6391,31 @@ fn open_directory(root_id: String, roots: State<'_, Roots>) -> Result<(), String
     open_external(&path_text(&path))
 }
 
-// Shows a Files entry in the system file manager, selected where the system can select it. Linux has
-// no one file manager to ask, so there it opens the folder that holds the entry.
+// Shows an entry in the system file manager, selected where the system can select it. Linux has no
+// one file manager to ask, so there it opens the folder that holds the entry.
+fn reveal_path(path: &Path) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    return Command::new("open")
+        .arg("-R")
+        .arg(path)
+        .status()
+        .map(|_| ())
+        .map_err(|error| format!("Could not show the file: {error}"));
+    // Explorer reads the path after the comma whole only when it is quoted, which Command would
+    // not do for a path without spaces, and a Windows path cannot hold a quote of its own.
+    #[cfg(target_os = "windows")]
+    return {
+        use std::os::windows::process::CommandExt;
+        Command::new("explorer.exe")
+            .raw_arg(format!("/select,\"{}\"", path_text(path)))
+            .spawn()
+            .map(|_| ())
+            .map_err(|error| format!("Could not show the file: {error}"))
+    };
+    #[cfg(all(unix, not(target_os = "macos")))]
+    open_external(&path_text(path.parent().unwrap_or(path)))
+}
+
 #[tauri::command]
 async fn reveal_entry(
     roots: State<'_, Roots>,
@@ -6396,30 +6423,9 @@ async fn reveal_entry(
     path: String,
 ) -> Result<(), String> {
     let path = scoped_entry(&root_path(&roots, &root_id)?, &path)?;
-    tauri::async_runtime::spawn_blocking(move || {
-        #[cfg(target_os = "macos")]
-        return Command::new("open")
-            .arg("-R")
-            .arg(&path)
-            .status()
-            .map(|_| ())
-            .map_err(|error| format!("Could not show the file: {error}"));
-        // Explorer reads the path after the comma whole only when it is quoted, which Command would
-        // not do for a path without spaces, and a Windows path cannot hold a quote of its own.
-        #[cfg(target_os = "windows")]
-        return {
-            use std::os::windows::process::CommandExt;
-            Command::new("explorer.exe")
-                .raw_arg(format!("/select,\"{}\"", path_text(&path)))
-                .spawn()
-                .map(|_| ())
-                .map_err(|error| format!("Could not show the file: {error}"))
-        };
-        #[cfg(all(unix, not(target_os = "macos")))]
-        open_external(&path_text(path.parent().unwrap_or(&path)))
-    })
-    .await
-    .map_err(|error| error.to_string())?
+    tauri::async_runtime::spawn_blocking(move || reveal_path(&path))
+        .await
+        .map_err(|error| error.to_string())?
 }
 
 fn open_external(url: &str) -> Result<(), String> {

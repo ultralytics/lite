@@ -378,7 +378,7 @@ type AppMenuContext = {
   collapseSessions: HTMLButtonElement | null;
   directory: HTMLButtonElement | null;
   deleteEntry: HTMLButtonElement | null;
-  revealEntry: HTMLButtonElement | null;
+  revealEntry: Pick<HTMLButtonElement, "click"> | null;
   editable: Editable | null;
   expandFiles: HTMLButtonElement | null;
   expandPanel: HTMLButtonElement | null;
@@ -474,7 +474,8 @@ function menuContext(target: EventTarget | null, terminalMenu: TerminalMenu | nu
     collapseSessions: surface?.querySelector<HTMLButtonElement>("[data-context-collapse-sessions]") ?? null,
     directory,
     deleteEntry: fileRow?.querySelector<HTMLButtonElement>("[data-context-delete-entry]") ?? null,
-    revealEntry: fileRow?.querySelector<HTMLButtonElement>("[data-context-reveal-entry]") ?? null,
+    revealEntry:
+      pane?.reveal.current ?? fileRow?.querySelector<HTMLButtonElement>("[data-context-reveal-entry]") ?? null,
     editable,
     expandFiles: files?.querySelector<HTMLButtonElement>("[data-context-expand-files]") ?? null,
     expandPanel: surface?.querySelector<HTMLButtonElement>("[data-context-expand-panel]") ?? null,
@@ -571,7 +572,8 @@ function AppContextMenu({
   const menuActions = useRef<ContextMenuRootActions | null>(null);
   const readonly = isReadOnly(context.editable);
   const session = sessions.find((item) => item.id === context.sessionId);
-  const linkGroup = Boolean(context.url || context.value);
+  const revealEntry = session?.host ? null : context.revealEntry;
+  const linkGroup = Boolean(context.url || context.value || revealEntry);
   const surfaceGroup = [
     context.collapseFiles || context.collapsePanel || context.collapseSessions,
     context.expandFiles || context.expandPanel || context.expandSessions,
@@ -713,7 +715,7 @@ function AppContextMenu({
               Zoom reset
               <ContextMenuShortcut>{shortcutText("zoomReset")}</ContextMenuShortcut>
             </ContextMenuItem>
-            {!session && (linkGroup || surfaceGroup) ? <ContextMenuSeparator /> : null}
+            {linkGroup || surfaceGroup ? <ContextMenuSeparator /> : null}
           </>
         ) : null}
         {context.url ? (
@@ -740,8 +742,8 @@ function AppContextMenu({
             {context.valueLabel}
           </ContextMenuItem>
         ) : null}
-        {context.revealEntry ? (
-          <ContextMenuItem onClick={() => context.revealEntry?.click()}>
+        {revealEntry ? (
+          <ContextMenuItem onClick={() => revealEntry.click()}>
             <FolderOpen />
             {REVEAL_LABEL}
           </ContextMenuItem>

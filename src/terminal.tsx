@@ -141,6 +141,7 @@ function terminalLinks(
   terminal: Terminal,
   y: number,
   open: (event: MouseEvent, path: string, line?: number) => void,
+  hover: (url?: string) => void,
 ): ILink[] {
   const buffer = terminal.buffer.active;
   const cell = buffer.getNullCell();
@@ -193,6 +194,8 @@ function terminalLinks(
         range: { start: point(start, false), end: point(end, true) },
         text: label,
         activate: (event) => open(event, target, line),
+        hover: () => hover(target),
+        leave: () => hover(),
       });
   };
   let offset = 0;
@@ -542,7 +545,11 @@ export function terminalSelection(terminal: Terminal, agent: Agent): { text: str
 
 const FONT_FAMILY = "ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace";
 
-export type TerminalMenu = { terminal: Terminal; selection: () => ReturnType<typeof terminalSelection> };
+export type TerminalMenu = {
+  terminal: Terminal;
+  selection: () => ReturnType<typeof terminalSelection>;
+  reveal: RefObject<Pick<HTMLButtonElement, "click"> | null>;
+};
 
 export function TerminalView({
   menu,
@@ -592,6 +599,8 @@ export function TerminalView({
   const recoverRef = useRef(onRecover);
   recoverRef.current = onRecover;
   const terminalRef = useRef<Terminal | null>(null);
+  // Shows the path under the pointer in the file manager, for the menu a right click opens.
+  const revealRef: TerminalMenu["reveal"] = useRef(null);
   const searchAddonRef = useRef<SearchAddon | null>(null);
   const searchInputRef = useRef<HTMLInputElement>(null);
   const [searchOpen, setSearchOpen] = useState(false);
@@ -625,14 +634,20 @@ export function TerminalView({
     if (!container) return;
     setScrolledUp(false);
 
-    const openLink = (event: MouseEvent, url: string, line?: number) => {
-      if (event.button !== 0 && agentRef.current === "codex") return;
-      event.preventDefault();
-      void invoke<string | null>("open_url", { url, rootId: rootIdRef.current })
+    const openUrl = (url: string, line?: number, reveal = false) =>
+      void invoke<string | null>("open_url", { url, rootId: rootIdRef.current, reveal })
         .then((path) => {
           if (path) openFileRef.current({ path, line });
         })
         .catch((reason) => toast.add({ title: "Could not open the link", description: String(reason), type: "error" }));
+    const openLink = (event: MouseEvent, url: string, line?: number) => {
+      // xterm activates links for every button, but a right click belongs to the menu.
+      if (event.button !== 0) return;
+      event.preventDefault();
+      openUrl(url, line);
+    };
+    const hoverLink = (url?: string) => {
+      revealRef.current = url && !/^https?:/.test(url) ? { click: () => openUrl(url, undefined, true) } : null;
     };
     const terminal = new Terminal({
       // The official search addon uses xterm decorations to count and mark every match.
@@ -643,7 +658,12 @@ export function TerminalView({
       lineHeight: 1.25,
       minimumContrastRatio: 4.5,
       overviewRuler: { width: 6 },
-      linkHandler: { activate: (event, url) => openLink(event, url), allowNonHttpProtocols: true },
+      linkHandler: {
+        activate: (event, url) => openLink(event, url),
+        hover: (_event, url) => hoverLink(url),
+        leave: () => hoverLink(),
+        allowNonHttpProtocols: true,
+      },
       scrollback: 5000,
       theme: themes[themeRef.current],
     });
@@ -660,7 +680,7 @@ export function TerminalView({
     terminal.loadAddon(new Unicode11Addon());
     terminal.unicode.activeVersion = "11";
     terminal.registerLinkProvider({
-      provideLinks: (y, callback) => callback(terminalLinks(terminal, y, openLink)),
+      provideLinks: (y, callback) => callback(terminalLinks(terminal, y, openLink, hoverLink)),
     });
     terminal.open(container);
     // xterm activates links on the screen, then reports the same click to Codex at the terminal root.
@@ -855,7 +875,7 @@ export function TerminalView({
     if (!active || !terminal) return;
     terminal.focus();
     // Snapshot the selection when the menu opens, before a live program can redraw it.
-    menu.current = { terminal, selection: () => terminalSelection(terminal, agentRef.current) };
+    menu.current = { terminal, selection: () => terminalSelection(terminal, agentRef.current), reveal: revealRef };
 
     // Panel and app shortcuts run first. Moving focus on keydown lets the webview deliver the
     // original text input to xterm, including the first character and keyboard composition.
