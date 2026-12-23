@@ -646,8 +646,12 @@ export function TerminalView({
       event.preventDefault();
       openUrl(url, line);
     };
+    let hoveredY = 0;
     const hoverLink = (url?: string) => {
-      revealRef.current = url && !/^https?:/.test(url) ? { click: () => openUrl(url, undefined, true) } : null;
+      hoveredY = terminal.buffer.active.viewportY;
+      // A scheme other than file: is not a path, and a Windows drive is a single letter.
+      revealRef.current =
+        url && !/^(?!file:)[a-z][a-z\d+.-]+:/i.test(url) ? { click: () => openUrl(url, undefined, true) } : null;
     };
     const terminal = new Terminal({
       // The official search addon uses xterm decorations to count and mark every match.
@@ -697,7 +701,11 @@ export function TerminalView({
         terminal.focus();
       }
     });
-    const scroll = terminal.onScroll((viewportY) => setScrolledUp(viewportY < terminal.buffer.active.baseY));
+    const scroll = terminal.onScroll((viewportY) => {
+      setScrolledUp(viewportY < terminal.buffer.active.baseY);
+      // xterm keeps a link hovered when a scroll or a screen switch takes its row out of view.
+      if (viewportY !== hoveredY) hoverLink();
+    });
     const disconnectTerminalOutput = connectTerminalOutput(sessionId, () => renderedOutput(terminal));
     // The addon waits for output to go quiet before rebuilding its result map, which a live TUI may
     // never do. Refresh at a bounded rate while it writes; the addon's own timer handles the final pass.
