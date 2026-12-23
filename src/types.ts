@@ -94,6 +94,17 @@ export function tilde(path: string): string {
   return path.replace(/^(\/Users\/[^/]+|\/home\/[^/]+|[A-Za-z]:\\Users\\[^\\]+)(?=[\\/]|$)/, "~");
 }
 
+export function linkedFilePath(currentPath: string, href: string) {
+  try {
+    const current = currentPath.replace(/\\/g, "/");
+    const encoded = current.split("/").map(encodeURIComponent).join("/");
+    const target = new URL(href, `file://${current.startsWith("/") ? "" : "/"}${encoded}`);
+    if (target.protocol === "file:") return decodeURIComponent(target.pathname).replace(/^\/([A-Za-z]:\/)/, "$1");
+  } catch {
+    // A malformed link is shown as authored but cannot name a local file.
+  }
+}
+
 // A session is named for its folder until someone or something names it better; a root path that
 // names no folder falls back to "Session". Creation and every is-it-still-the-default comparison
 // share this one spelling.

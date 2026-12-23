@@ -261,7 +261,7 @@ describe("app", () => {
     expect(fileRow("docs/guide/setup.md")).toBeNull();
     await contextMenu(fileRow("old.log"));
     await click(menuItem("Open containing folder"));
-    expect(await recorded("reveal_entry", from)).toMatchObject({ path: `${root}/old.log` });
+    expect(await recorded("open_url", from)).toMatchObject({ url: `${root}/old.log`, reveal: true });
     await contextMenu(fileRow("old.log"));
     await click(menuItem("Delete file"));
     await click(await waitFor(() => byText("Delete File"), "the delete confirmation"));

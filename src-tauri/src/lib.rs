@@ -6361,14 +6361,20 @@ async fn open_url(
         } else {
             root.join(&url)
         };
-        let path =
-            fs::canonicalize(path).map_err(|error| format!("Could not open the path: {error}"))?;
-        if !path.is_file() && !path.is_dir() {
+        let target =
+            fs::canonicalize(&path).map_err(|error| format!("Could not open the path: {error}"))?;
+        if !target.is_file() && !target.is_dir() {
             return Err("The link must name a file or directory".into());
         }
         if reveal == Some(true) {
-            return reveal_path(&path).map(|_| None);
+            // Show a symlink where it lives, not where it points.
+            let entry = match (path.parent().map(fs::canonicalize), path.file_name()) {
+                (Some(Ok(parent)), Some(name)) => parent.join(name),
+                _ => target,
+            };
+            return reveal_path(&entry).map(|_| None);
         }
+        let path = target;
         // Pass paths directly to Explorer on Windows, never through cmd.exe.
         #[cfg(target_os = "windows")]
         return Command::new("explorer.exe")
@@ -6414,18 +6420,6 @@ fn reveal_path(path: &Path) -> Result<(), String> {
     };
     #[cfg(all(unix, not(target_os = "macos")))]
     open_external(&path_text(path.parent().unwrap_or(path)))
-}
-
-#[tauri::command]
-async fn reveal_entry(
-    roots: State<'_, Roots>,
-    root_id: String,
-    path: String,
-) -> Result<(), String> {
-    let path = scoped_entry(&root_path(&roots, &root_id)?, &path)?;
-    tauri::async_runtime::spawn_blocking(move || reveal_path(&path))
-        .await
-        .map_err(|error| error.to_string())?
 }
 
 fn open_external(url: &str) -> Result<(), String> {
@@ -9762,7 +9756,6 @@ pub fn run() {
             open_setup_docs,
             open_url,
             open_directory,
-            reveal_entry,
             provider_auth,
             save_api_key,
             delete_api_key,

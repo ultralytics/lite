@@ -25,7 +25,7 @@ import {
 } from "@/output-store";
 import { eventCombo, IS_MAC, isWorkspaceShortcut, matchesShortcut } from "@/shortcuts";
 import type { Theme } from "@/theme";
-import type { Agent, FileEntry } from "@/types";
+import { type Agent, type FileEntry, linkedFilePath } from "@/types";
 
 // The pinned addon uses this option for its own automatic refresh, but omits it from its declarations.
 declare module "@xterm/addon-search" {
@@ -548,7 +548,7 @@ const FONT_FAMILY = "ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, mono
 export type TerminalMenu = {
   terminal: Terminal;
   selection: () => ReturnType<typeof terminalSelection>;
-  reveal: RefObject<Pick<HTMLButtonElement, "click"> | null>;
+  link: RefObject<string>;
 };
 
 export function TerminalView({
@@ -599,8 +599,8 @@ export function TerminalView({
   const recoverRef = useRef(onRecover);
   recoverRef.current = onRecover;
   const terminalRef = useRef<Terminal | null>(null);
-  // Shows the path under the pointer in the file manager, for the menu a right click opens.
-  const revealRef: TerminalMenu["reveal"] = useRef(null);
+  // The path or web address under the pointer, for the menu a right click opens.
+  const linkRef = useRef("");
   const searchAddonRef = useRef<SearchAddon | null>(null);
   const searchInputRef = useRef<HTMLInputElement>(null);
   const [searchOpen, setSearchOpen] = useState(false);
@@ -634,24 +634,21 @@ export function TerminalView({
     if (!container) return;
     setScrolledUp(false);
 
-    const openUrl = (url: string, line?: number, reveal = false) =>
-      void invoke<string | null>("open_url", { url, rootId: rootIdRef.current, reveal })
-        .then((path) => {
-          if (path) openFileRef.current({ path, line });
-        })
-        .catch((reason) => toast.add({ title: "Could not open the link", description: String(reason), type: "error" }));
     const openLink = (event: MouseEvent, url: string, line?: number) => {
       // xterm activates links for every button, but a right click belongs to the menu.
       if (event.button !== 0) return;
       event.preventDefault();
-      openUrl(url, line);
+      void invoke<string | null>("open_url", { url, rootId: rootIdRef.current })
+        .then((path) => {
+          if (path) openFileRef.current({ path, line });
+        })
+        .catch((reason) => toast.add({ title: "Could not open the link", description: String(reason), type: "error" }));
     };
     let hoveredY = 0;
-    const hoverLink = (url?: string) => {
+    const hoverLink = (url = "") => {
       hoveredY = terminal.buffer.active.viewportY;
-      // A scheme other than file: is not a path, and a Windows drive is a single letter.
-      revealRef.current =
-        url && !/^(?!file:)[a-z][a-z\d+.-]+:/i.test(url) ? { click: () => openUrl(url, undefined, true) } : null;
+      // Of the other schemes only file: names a path, and a Windows drive is a single letter.
+      linkRef.current = /^(?!https?:)[a-z][a-z\d+.-]+:/i.test(url) ? (linkedFilePath("", url) ?? "") : url;
     };
     const terminal = new Terminal({
       // The official search addon uses xterm decorations to count and mark every match.
@@ -883,7 +880,7 @@ export function TerminalView({
     if (!active || !terminal) return;
     terminal.focus();
     // Snapshot the selection when the menu opens, before a live program can redraw it.
-    menu.current = { terminal, selection: () => terminalSelection(terminal, agentRef.current), reveal: revealRef };
+    menu.current = { terminal, selection: () => terminalSelection(terminal, agentRef.current), link: linkRef };
 
     // Panel and app shortcuts run first. Moving focus on keydown lets the webview deliver the
     // original text input to xterm, including the first character and keyboard composition.
