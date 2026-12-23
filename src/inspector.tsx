@@ -955,7 +955,7 @@ function PreviewHeader({
   onClose,
   children,
 }: {
-  path: string;
+  path?: string;
   backLabel: string;
   closeLabel: string;
   icon: ReactNode;
@@ -1388,7 +1388,7 @@ function FilesPanel({
 
 function DiffViewer({
   path,
-  worktree,
+  file,
   source,
   error,
   loading,
@@ -1396,7 +1396,7 @@ function DiffViewer({
   onBack,
 }: {
   path: string;
-  worktree: string;
+  file?: string;
   source: string;
   error: string;
   loading: boolean;
@@ -1414,7 +1414,7 @@ function DiffViewer({
       onKeyDown={(event) => previewKeyDown(event, onBack)}
     >
       <PreviewHeader
-        path={`${worktree}/${path}`}
+        path={file}
         backLabel="Back to Git"
         closeLabel="Close diff"
         icon={<FileDiff aria-hidden="true" className="size-4 shrink-0 text-muted-foreground" />}
@@ -1461,6 +1461,11 @@ function changeKind(status: string): keyof typeof CHANGE_KIND {
   if (status.includes("D")) return "deleted";
   if (status.includes("A")) return "added";
   return "modified";
+}
+
+// Where a changed file is on disk, unless it was deleted.
+function changedFile(worktree: string | null, { status, path }: GitStatus["changes"][number]) {
+  return changeKind(status) === "deleted" ? undefined : `${worktree}/${path}`;
 }
 
 // Each list opens with its first few entries, so the tab reads as a summary first, as Usage does.
@@ -1685,7 +1690,7 @@ function RepositorySection({
                   className="flex w-full items-center gap-2 rounded-md px-1.5 py-1 text-left hover:bg-muted focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
                   aria-label={`View diff for ${change.path}`}
                   title={change.path}
-                  data-context-value={kind === "deleted" ? undefined : `${repository.path}/${change.path}`}
+                  data-context-value={changedFile(repository.path, change)}
                   onClick={() => onOpenDiff(change.path)}
                 >
                   <span
@@ -1981,6 +1986,7 @@ function GitPanel({
     };
   }, [active, onLoad, rootId, sessionId]);
 
+  const diffChange = status?.changes.find((change) => change.path === diffPath);
   const removedRepositories = new Set(
     [...removedGitHubItems(sessionId)].map((item) => item.slice(0, item.lastIndexOf("#"))),
   );
@@ -2015,7 +2021,7 @@ function GitPanel({
       {diffPath ? (
         <DiffViewer
           path={diffPath}
-          worktree={status?.worktree ?? ""}
+          file={diffChange && status ? changedFile(status.worktree, diffChange) : undefined}
           source={diffSource}
           error={diffError}
           loading={diffLoading}

@@ -573,10 +573,10 @@ function AppContextMenu({
   const menuActions = useRef<ContextMenuRootActions | null>(null);
   const readonly = isReadOnly(context.editable);
   const targetGroup = Boolean(context.url || context.value);
-  // A link in the terminal is what was clicked, not the session around it.
-  const session = targetGroup ? undefined : sessions.find((item) => item.id === context.sessionId);
+  // A link or a text field is what was clicked, not the session around it.
+  const session = targetGroup || context.editable ? undefined : sessions.find((item) => item.id === context.sessionId);
   // Every path on screen belongs to the selected session, and this computer can only show its own files.
-  const root = sessions.find((item) => item.id === selectedId && !item.host);
+  const root = sessions.find((item) => item.id === selectedId && item.rootId && !item.host);
   const surfaceGroup = [
     context.collapseFiles || context.collapsePanel || context.collapseSessions,
     context.expandFiles || context.expandPanel || context.expandSessions,

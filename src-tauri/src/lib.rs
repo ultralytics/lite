@@ -6361,20 +6361,23 @@ async fn open_url(
         } else {
             root.join(&url)
         };
-        let target =
-            fs::canonicalize(&path).map_err(|error| format!("Could not open the path: {error}"))?;
-        if !target.is_file() && !target.is_dir() {
+        if reveal == Some(true) {
+            // Show a symlink where it lives, even when what it points to is gone.
+            let entry = match (path.parent().map(fs::canonicalize), path.file_name()) {
+                (Some(Ok(parent)), Some(name)) => Ok(parent.join(name)),
+                _ => fs::canonicalize(&path),
+            };
+            return entry
+                .and_then(|entry| fs::symlink_metadata(&entry).map(|_| entry))
+                .map_err(|error| error.to_string())
+                .and_then(|entry| reveal_path(&entry))
+                .map(|_| None);
+        }
+        let path =
+            fs::canonicalize(path).map_err(|error| format!("Could not open the path: {error}"))?;
+        if !path.is_file() && !path.is_dir() {
             return Err("The link must name a file or directory".into());
         }
-        if reveal == Some(true) {
-            // Show a symlink where it lives, not where it points.
-            let entry = match (path.parent().map(fs::canonicalize), path.file_name()) {
-                (Some(Ok(parent)), Some(name)) => parent.join(name),
-                _ => target,
-            };
-            return reveal_path(&entry).map(|_| None);
-        }
-        let path = target;
         // Pass paths directly to Explorer on Windows, never through cmd.exe.
         #[cfg(target_os = "windows")]
         return Command::new("explorer.exe")
