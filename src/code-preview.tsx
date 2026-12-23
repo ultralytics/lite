@@ -27,6 +27,7 @@ import ReactMarkdown from "react-markdown";
 import rehypeRaw from "rehype-raw";
 import rehypeSanitize from "rehype-sanitize";
 import remarkGfm from "remark-gfm";
+import { linkedFilePath } from "@/types";
 
 const languages = {
   bash,
@@ -87,17 +88,6 @@ function highlighted(source: string, language?: string) {
 function HighlightedCode({ source, language, className }: { source: string; language?: string; className?: string }) {
   const html = useMemo(() => highlighted(source, language), [source, language]);
   return <code className={`hljs ${className ?? ""}`} dangerouslySetInnerHTML={{ __html: html }} />;
-}
-
-function linkedFilePath(currentPath: string, href: string) {
-  try {
-    const current = currentPath.replace(/\\/g, "/");
-    const encoded = current.split("/").map(encodeURIComponent).join("/");
-    const target = new URL(href, `file://${current.startsWith("/") ? "" : "/"}${encoded}`);
-    if (target.protocol === "file:") return decodeURIComponent(target.pathname).replace(/^\/([A-Za-z]:\/)/, "$1");
-  } catch {
-    // A malformed link is shown as authored but cannot name a local file.
-  }
 }
 
 function PreviewImage({

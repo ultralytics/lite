@@ -550,14 +550,12 @@ export function Meter({ label, value, className }: { label: string; value: numbe
 function FileTree({
   root,
   rootId,
-  remote,
   query,
   onOpen,
   onLoad,
 }: {
   root: string;
   rootId: string;
-  remote: boolean;
   query: string;
   onOpen: (entry: FileEntry) => void;
   onLoad: (tab: InspectorTab) => void;
@@ -762,7 +760,6 @@ function FileTree({
                   className="flex h-6 w-full items-center gap-1 rounded-sm pr-2 text-left text-[13px] hover:bg-muted"
                   style={{ paddingLeft: `${6 + depth * 12}px` }}
                   data-context-value={entry.path}
-                  data-context-label="Copy path"
                   data-context-directory={entry.isDirectory ? "" : undefined}
                   data-context-expanded={entry.isDirectory ? expanded.has(entry.path) : undefined}
                   onClick={() => (entry.isDirectory ? void toggle(entry.path) : onOpen(entry))}
@@ -797,14 +794,6 @@ function FileTree({
                     setDeleting(entry);
                   }}
                 />
-                {remote ? null : (
-                  <button
-                    type="button"
-                    hidden
-                    data-context-reveal-entry
-                    onClick={() => void invoke("reveal_entry", { rootId, path: entry.path })}
-                  />
-                )}
               </div>
               {open ? rows(entry.path, depth + 1) : null}
             </div>
@@ -871,7 +860,6 @@ function FileTree({
           type="button"
           className="flex h-6 min-w-0 flex-1 items-center gap-1 rounded-sm px-1.5 text-left text-[13px] font-medium hover:bg-muted"
           data-context-value={root}
-          data-context-label="Copy path"
           data-context-directory
           data-context-expanded={expanded.has(root)}
           onClick={() => void toggle(root)}
@@ -967,7 +955,7 @@ function PreviewHeader({
   onClose,
   children,
 }: {
-  path: string;
+  path?: string;
   backLabel: string;
   closeLabel: string;
   icon: ReactNode;
@@ -978,11 +966,7 @@ function PreviewHeader({
   children?: ReactNode;
 }) {
   return (
-    <div
-      className="flex h-9 shrink-0 items-center gap-2 border-b px-2 text-[13px]"
-      data-context-value={path}
-      data-context-label="Copy path"
-    >
+    <div className="flex h-9 shrink-0 items-center gap-2 border-b px-2 text-[13px]" data-context-value={path}>
       <ActionIconButton size="icon-sm" tooltip={backLabel} aria-label={backLabel} disabled={disabled} onClick={onClose}>
         <ArrowLeft />
       </ActionIconButton>
@@ -1215,7 +1199,6 @@ export function unsavedFile(sessionId?: string) {
 function FilesPanel({
   root,
   rootId,
-  remote,
   sessionId,
   fontSize,
   fileBrowserVersion,
@@ -1226,7 +1209,6 @@ function FilesPanel({
 }: {
   root: string;
   rootId: string;
-  remote: boolean;
   sessionId: string;
   fontSize: number;
   fileBrowserVersion: number;
@@ -1393,7 +1375,6 @@ function FilesPanel({
               key={`${rootId}:${fileBrowserVersion}`}
               root={root}
               rootId={rootId}
-              remote={remote}
               query={query}
               onOpen={(entry) => void openFile(entry)}
               onLoad={onLoad}
@@ -1407,6 +1388,7 @@ function FilesPanel({
 
 function DiffViewer({
   path,
+  file,
   source,
   error,
   loading,
@@ -1414,6 +1396,7 @@ function DiffViewer({
   onBack,
 }: {
   path: string;
+  file?: string;
   source: string;
   error: string;
   loading: boolean;
@@ -1431,7 +1414,7 @@ function DiffViewer({
       onKeyDown={(event) => previewKeyDown(event, onBack)}
     >
       <PreviewHeader
-        path={path}
+        path={file}
         backLabel="Back to Git"
         closeLabel="Close diff"
         icon={<FileDiff aria-hidden="true" className="size-4 shrink-0 text-muted-foreground" />}
@@ -1478,6 +1461,11 @@ function changeKind(status: string): keyof typeof CHANGE_KIND {
   if (status.includes("D")) return "deleted";
   if (status.includes("A")) return "added";
   return "modified";
+}
+
+// Where a changed file is on disk, unless it was deleted.
+function changedFile(worktree: string | null, { status, path }: GitStatus["changes"][number]) {
+  return changeKind(status) === "deleted" ? undefined : `${worktree}/${path}`;
 }
 
 // Each list opens with its first few entries, so the tab reads as a summary first, as Usage does.
@@ -1702,6 +1690,7 @@ function RepositorySection({
                   className="flex w-full items-center gap-2 rounded-md px-1.5 py-1 text-left hover:bg-muted focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
                   aria-label={`View diff for ${change.path}`}
                   title={change.path}
+                  data-context-value={changedFile(repository.path, change)}
                   onClick={() => onOpenDiff(change.path)}
                 >
                   <span
@@ -1997,6 +1986,7 @@ function GitPanel({
     };
   }, [active, onLoad, rootId, sessionId]);
 
+  const diffChange = status?.changes.find((change) => change.path === diffPath);
   const removedRepositories = new Set(
     [...removedGitHubItems(sessionId)].map((item) => item.slice(0, item.lastIndexOf("#"))),
   );
@@ -2031,6 +2021,7 @@ function GitPanel({
       {diffPath ? (
         <DiffViewer
           path={diffPath}
+          file={diffChange && status ? changedFile(status.worktree, diffChange) : undefined}
           source={diffSource}
           error={diffError}
           loading={diffLoading}
@@ -2543,7 +2534,6 @@ export const Inspector = memo(function Inspector({
                 key={`${session.rootId}:${reload.files}`}
                 root={session.cwd}
                 rootId={session.rootId}
-                remote={Boolean(session.host)}
                 sessionId={session.id}
                 fontSize={fontSize}
                 fileBrowserVersion={fileBrowserVersion}

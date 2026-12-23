@@ -378,7 +378,6 @@ type AppMenuContext = {
   collapseSessions: HTMLButtonElement | null;
   directory: HTMLButtonElement | null;
   deleteEntry: HTMLButtonElement | null;
-  revealEntry: HTMLButtonElement | null;
   editable: Editable | null;
   expandFiles: HTMLButtonElement | null;
   expandPanel: HTMLButtonElement | null;
@@ -392,7 +391,6 @@ type AppMenuContext = {
   sessionId: string;
   url: string;
   value: string;
-  valueLabel: string;
   zoomIn: HTMLButtonElement | null;
   zoomOut: HTMLButtonElement | null;
   zoomReset: HTMLButtonElement | null;
@@ -404,7 +402,6 @@ const EMPTY_MENU_CONTEXT: AppMenuContext = {
   collapseSessions: null,
   directory: null,
   deleteEntry: null,
-  revealEntry: null,
   editable: null,
   expandFiles: null,
   expandPanel: null,
@@ -417,7 +414,6 @@ const EMPTY_MENU_CONTEXT: AppMenuContext = {
   sessionId: "",
   url: "",
   value: "",
-  valueLabel: "",
   zoomIn: null,
   zoomOut: null,
   zoomReset: null,
@@ -447,7 +443,7 @@ function isReadOnly(element: HTMLElement | null): boolean {
 function menuContext(target: EventTarget | null, terminalMenu: TerminalMenu | null): AppMenuContext {
   if (!(target instanceof Element)) return EMPTY_MENU_CONTEXT;
   const editable = target.closest<HTMLElement>(EDITABLE);
-  const link = target.closest<HTMLElement>("a[href], [data-context-url]");
+  const link = target.closest<HTMLElement>("a[href^='http:' i], a[href^='https:' i], [data-context-url]");
   const value = target.closest<HTMLElement>("[data-context-value]");
   const directory = target.closest<HTMLButtonElement>("[data-context-directory]");
   const fileRow = target.closest<HTMLElement>("[data-context-file-row]");
@@ -463,6 +459,8 @@ function menuContext(target: EventTarget | null, terminalMenu: TerminalMenu | nu
   const zoom = target.closest<HTMLElement>("[data-context-zoom], [data-zoom-panel]");
   const pane = !editable && zoom?.hasAttribute("data-context-zoom") ? terminalMenu : null;
   const selection = pane?.selection();
+  const hovered = pane?.link.current ?? "";
+  const web = /^https?:/i.test(hovered);
   const selectedText = selection
     ? selection.text
     : editable instanceof HTMLInputElement || editable instanceof HTMLTextAreaElement
@@ -474,7 +472,6 @@ function menuContext(target: EventTarget | null, terminalMenu: TerminalMenu | nu
     collapseSessions: surface?.querySelector<HTMLButtonElement>("[data-context-collapse-sessions]") ?? null,
     directory,
     deleteEntry: fileRow?.querySelector<HTMLButtonElement>("[data-context-delete-entry]") ?? null,
-    revealEntry: fileRow?.querySelector<HTMLButtonElement>("[data-context-reveal-entry]") ?? null,
     editable,
     expandFiles: files?.querySelector<HTMLButtonElement>("[data-context-expand-files]") ?? null,
     expandPanel: surface?.querySelector<HTMLButtonElement>("[data-context-expand-panel]") ?? null,
@@ -486,9 +483,8 @@ function menuContext(target: EventTarget | null, terminalMenu: TerminalMenu | nu
     selectedHtml: selection?.html,
     selectedText,
     sessionId: session?.dataset.contextSession ?? "",
-    url: link instanceof HTMLAnchorElement ? link.href : (link?.dataset.contextUrl ?? ""),
-    value: value?.dataset.contextValue ?? "",
-    valueLabel: value?.dataset.contextLabel ?? "Copy",
+    url: web ? hovered : link instanceof HTMLAnchorElement ? link.href : (link?.dataset.contextUrl ?? ""),
+    value: web ? "" : hovered || (value?.dataset.contextValue ?? ""),
     zoomIn: zoom?.querySelector<HTMLButtonElement>("[data-context-zoom-in]") ?? null,
     zoomOut: zoom?.querySelector<HTMLButtonElement>("[data-context-zoom-out]") ?? null,
     zoomReset: zoom?.querySelector<HTMLButtonElement>("[data-context-zoom-reset]") ?? null,
@@ -521,6 +517,12 @@ function writeClipboard(text: string, html?: string) {
         ])
       : navigator.clipboard.writeText(text);
   void write.catch((error) => toast.add({ title: "Could not copy", description: String(error), type: "error" }));
+}
+
+function reveal(path: string, rootId: string) {
+  void invoke("open_url", { url: path, rootId, reveal: true }).catch((error) =>
+    toast.add({ title: "Could not show the file", description: String(error), type: "error" }),
+  );
 }
 
 function edit(context: Pick<AppMenuContext, "editable" | "terminal">, command: EditCommand) {
@@ -570,15 +572,19 @@ function AppContextMenu({
   const [context, setContext] = useState(EMPTY_MENU_CONTEXT);
   const menuActions = useRef<ContextMenuRootActions | null>(null);
   const readonly = isReadOnly(context.editable);
-  const session = sessions.find((item) => item.id === context.sessionId);
-  const linkGroup = Boolean(context.url || context.value);
+  const targetGroup = Boolean(context.url || context.value);
+  // A link or a text field is what was clicked, not the session around it.
+  const session = targetGroup || context.editable ? undefined : sessions.find((item) => item.id === context.sessionId);
+  // Every path on screen belongs to the selected session, and this computer can only show its own files.
+  const root = sessions.find((item) => item.id === selectedId && item.rootId && !item.host);
   const surfaceGroup = [
     context.collapseFiles || context.collapsePanel || context.collapseSessions,
     context.expandFiles || context.expandPanel || context.expandSessions,
     context.newSession || context.refresh,
   ].some(Boolean);
   const editGroup = Boolean(context.editable || context.selectedText || context.terminal);
-  const sessionsGroup = Boolean(session || context.newSession);
+  const restGroup = Boolean(session || surfaceGroup || context.zoomIn);
+  const sessionsGroup = Boolean((session && !context.terminal) || context.newSession);
   return (
     <ContextMenu
       actionsRef={menuActions}
@@ -595,6 +601,46 @@ function AppContextMenu({
     >
       <ContextMenuTrigger render={children} />
       <ContextMenuContent className="w-44" finalFocus={() => context.editable ?? context.terminal?.textarea ?? true}>
+        {context.url ? (
+          <>
+            <ContextMenuItem onClick={() => void invoke("open_url", { url: context.url })}>
+              <ExternalLink />
+              Open link
+            </ContextMenuItem>
+            <ContextMenuItem onClick={() => writeClipboard(context.url)}>
+              <Link />
+              Copy link
+            </ContextMenuItem>
+          </>
+        ) : null}
+        {context.directory ? (
+          <ContextMenuItem onClick={() => context.directory?.click()}>
+            <ChevronRight className={context.directory.dataset.contextExpanded === "true" ? "rotate-90" : undefined} />
+            {context.directory.dataset.contextExpanded === "true" ? "Collapse folder" : "Expand folder"}
+          </ContextMenuItem>
+        ) : null}
+        {context.value ? (
+          <ContextMenuItem onClick={() => writeClipboard(context.value)}>
+            <Copy />
+            Copy path
+          </ContextMenuItem>
+        ) : null}
+        {context.value && root ? (
+          <ContextMenuItem onClick={() => reveal(context.value, root.rootId)}>
+            <FolderOpen />
+            {REVEAL_LABEL}
+          </ContextMenuItem>
+        ) : null}
+        {context.deleteEntry ? (
+          <>
+            <ContextMenuSeparator />
+            <ContextMenuItem variant="destructive" onClick={() => context.deleteEntry?.click()}>
+              <Trash2 />
+              Delete {context.directory ? "folder" : "file"}
+            </ContextMenuItem>
+          </>
+        ) : null}
+        {targetGroup && (editGroup || restGroup) ? <ContextMenuSeparator /> : null}
         {context.editable ? (
           <ContextMenuItem disabled={!context.selectedText || readonly} onClick={() => edit(context, "cut")}>
             <Scissors />
@@ -640,7 +686,7 @@ function AppContextMenu({
             </ContextMenuItem>
           </>
         ) : null}
-        {(linkGroup || surfaceGroup || sessionsGroup || context.zoomIn) && editGroup ? <ContextMenuSeparator /> : null}
+        {editGroup && restGroup ? <ContextMenuSeparator /> : null}
         {context.revert ? (
           <ContextMenuItem onClick={() => context.revert?.click()}>
             <RotateCcw />
@@ -713,49 +759,9 @@ function AppContextMenu({
               Zoom reset
               <ContextMenuShortcut>{shortcutText("zoomReset")}</ContextMenuShortcut>
             </ContextMenuItem>
-            {!session && (linkGroup || surfaceGroup) ? <ContextMenuSeparator /> : null}
+            {surfaceGroup ? <ContextMenuSeparator /> : null}
           </>
         ) : null}
-        {context.url ? (
-          <>
-            <ContextMenuItem onClick={() => void invoke("open_url", { url: context.url })}>
-              <ExternalLink />
-              Open link
-            </ContextMenuItem>
-            <ContextMenuItem onClick={() => writeClipboard(context.url)}>
-              <Link />
-              Copy link
-            </ContextMenuItem>
-          </>
-        ) : null}
-        {context.directory ? (
-          <ContextMenuItem onClick={() => context.directory?.click()}>
-            <ChevronRight className={context.directory.dataset.contextExpanded === "true" ? "rotate-90" : undefined} />
-            {context.directory.dataset.contextExpanded === "true" ? "Collapse folder" : "Expand folder"}
-          </ContextMenuItem>
-        ) : null}
-        {context.value ? (
-          <ContextMenuItem onClick={() => writeClipboard(context.value)}>
-            <Copy />
-            {context.valueLabel}
-          </ContextMenuItem>
-        ) : null}
-        {context.revealEntry ? (
-          <ContextMenuItem onClick={() => context.revealEntry?.click()}>
-            <FolderOpen />
-            {REVEAL_LABEL}
-          </ContextMenuItem>
-        ) : null}
-        {context.deleteEntry ? (
-          <>
-            <ContextMenuSeparator />
-            <ContextMenuItem variant="destructive" onClick={() => context.deleteEntry?.click()}>
-              <Trash2 />
-              Delete {context.directory ? "folder" : "file"}
-            </ContextMenuItem>
-          </>
-        ) : null}
-        {linkGroup && surfaceGroup ? <ContextMenuSeparator /> : null}
         {context.refresh ? (
           <ContextMenuItem onClick={() => context.refresh?.click()}>
             <RefreshCw className={context.refresh.disabled ? "animate-spin" : undefined} />
@@ -3465,6 +3471,7 @@ function App() {
                             className="min-w-0 max-w-full overflow-hidden rounded-sm text-left font-mono text-[11px] text-muted-foreground enabled:hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
                             aria-label={selected.host ? undefined : `Open ${selected.cwd} in file browser`}
                             disabled={Boolean(selected.host)}
+                            data-context-value={selected.cwd}
                             title={selected.host ? hostPath(selected, selected.cwd) : undefined}
                             onClick={() => void invoke("open_directory", { rootId: selected.rootId })}
                           />

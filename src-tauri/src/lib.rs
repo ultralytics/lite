@@ -6325,6 +6325,7 @@ async fn open_setup_docs(agent: String, provider: Option<String>) -> Result<(), 
 async fn open_url(
     url: String,
     root_id: Option<String>,
+    reveal: Option<bool>,
     app: AppHandle,
 ) -> Result<Option<String>, String> {
     tauri::async_runtime::spawn_blocking(move || {
@@ -6360,6 +6361,18 @@ async fn open_url(
         } else {
             root.join(&url)
         };
+        if reveal == Some(true) {
+            // Show a symlink where it lives, even when what it points to is gone.
+            let entry = match (path.parent().map(fs::canonicalize), path.file_name()) {
+                (Some(Ok(parent)), Some(name)) => Ok(parent.join(name)),
+                _ => fs::canonicalize(&path),
+            };
+            return entry
+                .and_then(|entry| fs::symlink_metadata(&entry).map(|_| entry))
+                .map_err(|error| error.to_string())
+                .and_then(|entry| reveal_path(&entry))
+                .map(|_| None);
+        }
         let path =
             fs::canonicalize(path).map_err(|error| format!("Could not open the path: {error}"))?;
         if !path.is_file() && !path.is_dir() {
@@ -6387,39 +6400,29 @@ fn open_directory(root_id: String, roots: State<'_, Roots>) -> Result<(), String
     open_external(&path_text(&path))
 }
 
-// Shows a Files entry in the system file manager, selected where the system can select it. Linux has
-// no one file manager to ask, so there it opens the folder that holds the entry.
-#[tauri::command]
-async fn reveal_entry(
-    roots: State<'_, Roots>,
-    root_id: String,
-    path: String,
-) -> Result<(), String> {
-    let path = scoped_entry(&root_path(&roots, &root_id)?, &path)?;
-    tauri::async_runtime::spawn_blocking(move || {
-        #[cfg(target_os = "macos")]
-        return Command::new("open")
-            .arg("-R")
-            .arg(&path)
-            .status()
+// Shows an entry in the system file manager, selected where the system can select it. Linux has no
+// one file manager to ask, so there it opens the folder that holds the entry.
+fn reveal_path(path: &Path) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    return Command::new("open")
+        .arg("-R")
+        .arg(path)
+        .status()
+        .map(|_| ())
+        .map_err(|error| format!("Could not show the file: {error}"));
+    // Explorer reads the path after the comma whole only when it is quoted, which Command would
+    // not do for a path without spaces, and a Windows path cannot hold a quote of its own.
+    #[cfg(target_os = "windows")]
+    return {
+        use std::os::windows::process::CommandExt;
+        Command::new("explorer.exe")
+            .raw_arg(format!("/select,\"{}\"", path_text(path)))
+            .spawn()
             .map(|_| ())
-            .map_err(|error| format!("Could not show the file: {error}"));
-        // Explorer reads the path after the comma whole only when it is quoted, which Command would
-        // not do for a path without spaces, and a Windows path cannot hold a quote of its own.
-        #[cfg(target_os = "windows")]
-        return {
-            use std::os::windows::process::CommandExt;
-            Command::new("explorer.exe")
-                .raw_arg(format!("/select,\"{}\"", path_text(&path)))
-                .spawn()
-                .map(|_| ())
-                .map_err(|error| format!("Could not show the file: {error}"))
-        };
-        #[cfg(all(unix, not(target_os = "macos")))]
-        open_external(&path_text(path.parent().unwrap_or(&path)))
-    })
-    .await
-    .map_err(|error| error.to_string())?
+            .map_err(|error| format!("Could not show the file: {error}"))
+    };
+    #[cfg(all(unix, not(target_os = "macos")))]
+    open_external(&path_text(path.parent().unwrap_or(path)))
 }
 
 fn open_external(url: &str) -> Result<(), String> {
@@ -9756,7 +9759,6 @@ pub fn run() {
             open_setup_docs,
             open_url,
             open_directory,
-            reveal_entry,
             provider_auth,
             save_api_key,
             delete_api_key,
