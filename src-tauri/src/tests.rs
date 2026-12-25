@@ -2095,4 +2095,14 @@ LISTEN 0 128 0.0.0.0:8080 0.0.0.0:* users:((\"claude\",pid=1234,fd=8))
         summary(parse_ss(ss), 1234, "192.168.1.10:52344<->160.79.104.10:443"),
         ((1, 3), (1, 2), (9000, 4000))
     );
+    let args: Vec<_> = [
+        "/usr/bin/node",
+        "--port=3000",
+        "http_proxy=http://secret@proxy",
+        "TOKEN=abc",
+    ]
+    .into_iter()
+    .map(std::ffi::OsString::from)
+    .collect();
+    assert_eq!(format_command(&args).as_deref(), Some("node --port=3000"));
 }

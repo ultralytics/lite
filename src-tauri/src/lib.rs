@@ -9623,10 +9623,10 @@ fn is_physical_interface(name: &str) -> bool {
 }
 
 // Where a process has rewritten its title, macOS answers with environment variables in place of the
-// arguments the title replaced, so an assignment ends the command rather than show one.
-fn process_command(process: &Process) -> String {
-    let [program, arguments @ ..] = process.cmd() else {
-        return process.name().to_string_lossy().into_owned();
+// arguments the title replaced, so any non-flag assignment ends the command rather than expose one.
+fn format_command(cmd: &[std::ffi::OsString]) -> Option<String> {
+    let [program, arguments @ ..] = cmd else {
+        return None;
     };
     let program = Path::new(program).file_name().unwrap_or(program);
     let words: Vec<_> = std::iter::once(program)
@@ -9634,10 +9634,14 @@ fn process_command(process: &Process) -> String {
         .map(|word| word.to_string_lossy())
         .take_while(|word| {
             word.split_once('=')
-                .is_none_or(|(name, _)| name.contains(|c: char| c == '-' || c.is_lowercase()))
+                .is_none_or(|(name, _)| name.starts_with('-'))
         })
         .collect();
-    words.join(" ").chars().take(120).collect()
+    Some(words.join(" ").chars().take(120).collect())
+}
+
+fn process_command(process: &Process) -> String {
+    format_command(process.cmd()).unwrap_or_else(|| process.name().to_string_lossy().into_owned())
 }
 
 // The previous reading, which every speed is measured from.
@@ -9646,6 +9650,7 @@ struct Sampler {
     system: System,
     networks: Networks,
     sampled_at: Option<Instant>,
+    disk: Option<(u64, u64)>,
     cpu_times: HashMap<Pid, u64>,
     sockets: Option<Sockets>,
 }
@@ -9659,28 +9664,30 @@ impl Sampler {
         let links = ProcessRefreshKind::nothing().without_tasks();
         self.system.refresh_cpu_all();
         self.system.refresh_memory();
-        self.system
-            .refresh_processes_specifics(ProcessesToUpdate::All, true, links);
         let mut members = vec![Vec::new(); roots.len()];
-        for process in self.system.processes().values() {
-            // A command whose parent exited still belongs to the terminal session it started in.
-            let owner = process_lineage(&self.system, process.pid())
-                .chain(process.session_id())
-                .find_map(|pid| roots.iter().position(|(_, root)| *root == pid));
-            if let Some(owner) = owner {
-                members[owner].push(process.pid());
+        if !roots.is_empty() {
+            self.system
+                .refresh_processes_specifics(ProcessesToUpdate::All, true, links);
+            for process in self.system.processes().values() {
+                // A command whose parent exited still belongs to the terminal session it started in.
+                let owner = process_lineage(&self.system, process.pid())
+                    .chain(process.session_id())
+                    .find_map(|pid| roots.iter().position(|(_, root)| *root == pid));
+                if let Some(owner) = owner {
+                    members[owner].push(process.pid());
+                }
             }
+            // Only a session's own processes are read in full.
+            self.system.refresh_processes_specifics(
+                ProcessesToUpdate::Some(&members.concat()),
+                false,
+                links
+                    .with_cpu()
+                    .with_memory()
+                    .with_disk_usage()
+                    .with_cmd(UpdateKind::Always),
+            );
         }
-        // Only a session's own processes are read in full.
-        self.system.refresh_processes_specifics(
-            ProcessesToUpdate::Some(&members.concat()),
-            false,
-            links
-                .with_cpu()
-                .with_memory()
-                .with_disk_usage()
-                .with_cmd(UpdateKind::Always),
-        );
         self.networks.refresh(true);
         let now = Instant::now();
         let seconds = self
@@ -9759,12 +9766,16 @@ impl Sampler {
         };
         let received: u64 = interfaces().map(|(_, data)| data.received()).sum();
         let sent: u64 = interfaces().map(|(_, data)| data.transmitted()).sum();
-        // The disk that matters is the one holding the user's own files.
-        let disks = Disks::new_with_refreshed_list();
-        let disk = disks
-            .iter()
-            .filter(|disk| home.starts_with(disk.mount_point()))
-            .max_by_key(|disk| disk.mount_point().as_os_str().len());
+        // The disk that matters is the one holding the user's own files; read once per sampler reset.
+        let disk = *self.disk.get_or_insert_with(|| {
+            let disks = Disks::new_with_refreshed_list();
+            disks
+                .iter()
+                .filter(|disk| home.starts_with(disk.mount_point()))
+                .max_by_key(|disk| disk.mount_point().as_os_str().len())
+                .map_or((0, 0), |disk| (disk.total_space(), disk.available_space()))
+        });
+        let (disk_total, disk_available) = (disk.0 > 0).then_some(disk).unzip();
         let activity = Activity {
             host: Load {
                 cpu: self.system.global_cpu_usage().into(),
@@ -9787,8 +9798,8 @@ impl Sampler {
                 .unwrap_or_default(),
             cpu_count,
             memory_total: self.system.total_memory(),
-            disk_total: disk.map(|disk| disk.total_space()),
-            disk_available: disk.map(|disk| disk.available_space()),
+            disk_total,
+            disk_available,
             sessions,
         };
         self.cpu_times = members

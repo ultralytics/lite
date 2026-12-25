@@ -268,8 +268,12 @@ function summarizeHost({ host, sessions, ...snapshot }: Snapshot) {
   const disk =
     diskTotal != null && diskAvailable != null ? formatCapacity(diskTotal - diskAvailable, diskTotal, 1000) : undefined;
   const share = sum((item) => item.cpu);
-  const speed = formatRate(sum(networkSpeed));
-  const connections = formatConnections(sum((item) => item.connections?.total));
+  const liteNetwork = [
+    sessions.some((item) => networkSpeed(item) !== undefined) ? formatRate(sum(networkSpeed)) : "",
+    sessions.some((item) => item.connections != null) ? formatConnections(sum((item) => item.connections?.total)) : "",
+  ]
+    .filter(Boolean)
+    .join(" · ");
   const tiles: Record<Resource, Tile> = {
     cpu: {
       value: formatCpu(host.cpu),
@@ -285,7 +289,7 @@ function summarizeHost({ host, sessions, ...snapshot }: Snapshot) {
     },
     network: {
       value: formatTransfer(host.received ?? 0, host.sent ?? 0),
-      details: [...connectionDetails(host), [`Lite ${speed} · ${connections}`]],
+      details: [...connectionDetails(host), ...(liteNetwork ? [[`Lite ${liteNetwork}`]] : [])],
     },
   };
   return { cpu, load, tiles };
