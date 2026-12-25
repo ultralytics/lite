@@ -17,4 +17,14 @@ function Spinner({ className, ...props }: React.ComponentProps<"svg">) {
   );
 }
 
-export { Spinner };
+// A wait that is over at once is never announced: the label fades in only for one still under way.
+function Loading({ label }: { label: string }) {
+  return (
+    <div className="flex animate-in items-center gap-2 p-3 text-sm text-muted-foreground delay-200 fill-mode-both fade-in">
+      <Spinner />
+      {label}
+    </div>
+  );
+}
+
+export { Loading, Spinner };

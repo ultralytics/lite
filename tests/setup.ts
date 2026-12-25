@@ -30,26 +30,6 @@ export const ipc: Record<string, (args: Record<string, unknown>) => unknown> = {
   github_repositories: () => ({ signedIn: true, repositories: [] }),
   monospace_fonts: () => ["Menlo"],
   provider_auth: () => [],
-  read_activity: () => ({
-    host: {
-      cpu: 0,
-      memory: 0,
-      diskRead: 0,
-      diskWritten: 0,
-      received: 0,
-      sent: 0,
-      connections: { established: 0, pending: 0, total: 0 },
-    },
-    hostName: "lite-host",
-    osVersion: "macOS 15.4",
-    uptime: 3600,
-    cpuModel: "Apple M4 Pro",
-    cpuCount: 8,
-    memoryTotal: 16_000_000_000,
-    diskTotal: 500_000_000_000,
-    diskAvailable: 200_000_000_000,
-    sessions: [],
-  }),
   repositories_directory: () => "/home/lite/repos",
 };
 export const calls: [string, Record<string, unknown>][] = [];
