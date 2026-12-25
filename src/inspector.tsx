@@ -1758,8 +1758,8 @@ const gitStatusCache = new Map<string, { rootId: string; status: GitStatus | nul
 // tabs until Refresh. Checks still running, and an item GitHub could not be asked about, go stale sooner.
 let githubAnswers = new Map<string, { item: GitHubItem | null; at: number }>();
 function expired({ item, at }: { item: GitHubItem | null; at: number }) {
-  const settling = item && (!item.state || item.checks?.pending);
-  return item?.state !== "merged" && Date.now() - at > (settling ? 10_000 : 30_000);
+  const settling = Boolean(item && (!item.state || item.checks?.pending));
+  return (settling || item?.state !== "merged") && Date.now() - at > (settling ? 10_000 : 30_000);
 }
 
 export function clearInspectorCache(sessionId: string) {
@@ -1864,9 +1864,8 @@ function GitPanel({
     };
   }, [account, active, agent, host, remote, sessionId]);
 
-  // A listed item is asked again once its answer expires and the references change or the panel opens; a
-  // candidate for an ambiguous reference only once. Nothing being asked is asked again, so a busy session
-  // never overlaps its checks.
+  // Items and ambiguous candidates are asked again once their cached answer expires and the references
+  // change or the panel opens. Nothing being asked is asked again, so a busy session never overlaps its checks.
   const [answers, setAnswers] = useState(githubAnswers);
   const asking = useRef(new Set<string>());
 
@@ -1889,7 +1888,7 @@ function GitPanel({
     const keys = [...new Set(urls.map(itemKey))];
     const stale = (key: string) => {
       const answer = answers.get(key);
-      return !answer || (listed.has(key) && expired(answer));
+      return !answer || expired(answer);
     };
     const missing = urls.filter((url) => stale(itemKey(url)) && !asking.current.has(itemKey(url)));
     if (missing.length) {

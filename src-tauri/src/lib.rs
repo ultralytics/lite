@@ -18,7 +18,8 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 use sysinfo::{
-    Disks, Networks, Pid, Process, ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind,
+    DiskRefreshKind, Disks, Networks, Pid, Process, ProcessRefreshKind, ProcessesToUpdate, System,
+    UpdateKind,
 };
 use tauri::ipc::{Channel, InvokeResponseBody};
 use tauri::{AppHandle, Emitter, Manager, Runtime, State};
@@ -9435,6 +9436,7 @@ struct Socket {
 
 type Sockets = HashMap<String, Socket>;
 
+#[cfg(any(unix, test))]
 fn connection_pending(state: &str) -> Option<bool> {
     match state {
         "SynSent" | "SynReceived" | "SYN-SENT" | "SYN-RECV" => Some(true),
@@ -9460,13 +9462,22 @@ fn parse_nettop(output: &str) -> Sockets {
     let mut sockets = Sockets::new();
     let mut pid = None;
     for line in output.lines() {
-        let mut fields = line.strip_suffix(',').unwrap_or(line).rsplitn(4, ',');
-        let [Some(sent), Some(received), Some(state), Some(name)] = [(); 4].map(|()| fields.next())
+        let mut fields = line.strip_suffix(',').unwrap_or(line).rsplitn(5, ',');
+        let [
+            Some(sent),
+            Some(received),
+            Some(state),
+            Some(interface),
+            Some(name),
+        ] = [(); 5].map(|()| fields.next())
         else {
             continue;
         };
         if !name.contains("<->") {
             pid = name.rsplit_once('.').and_then(|(_, pid)| pid.parse().ok());
+            continue;
+        }
+        if interface == "lo0" {
             continue;
         }
         // Processes can share a TCP connection, which counts once, and each bind the same UDP port.
@@ -9531,7 +9542,7 @@ fn read_sockets() -> Option<Sockets> {
     let (program, arguments, parse): (_, _, fn(&str) -> Sockets) = if cfg!(target_os = "macos") {
         (
             "/usr/bin/nettop",
-            "-xnL1 -t external -J state,bytes_in,bytes_out",
+            "-xnL1 -J interface,state,bytes_in,bytes_out",
             parse_nettop,
         )
     } else {
@@ -9649,8 +9660,9 @@ fn process_command(process: &Process) -> String {
 struct Sampler {
     system: System,
     networks: Networks,
+    disks: Disks,
     sampled_at: Option<Instant>,
-    disk: Option<(u64, u64)>,
+    disks_at: Option<Instant>,
     cpu_times: HashMap<Pid, u64>,
     sockets: Option<Sockets>,
 }
@@ -9766,16 +9778,20 @@ impl Sampler {
         };
         let received: u64 = interfaces().map(|(_, data)| data.received()).sum();
         let sent: u64 = interfaces().map(|(_, data)| data.transmitted()).sum();
-        // The disk that matters is the one holding the user's own files; read once per sampler reset.
-        let disk = *self.disk.get_or_insert_with(|| {
-            let disks = Disks::new_with_refreshed_list();
-            disks
-                .iter()
-                .filter(|disk| home.starts_with(disk.mount_point()))
-                .max_by_key(|disk| disk.mount_point().as_os_str().len())
-                .map_or((0, 0), |disk| (disk.total_space(), disk.available_space()))
-        });
-        let (disk_total, disk_available) = (disk.0 > 0).then_some(disk).unzip();
+        // The disk that matters is the one holding the user's own files; refreshed every minute.
+        if self
+            .disks_at
+            .is_none_or(|at| at.elapsed() >= Duration::from_secs(60))
+        {
+            self.disks
+                .refresh_specifics(true, DiskRefreshKind::nothing().with_storage());
+            self.disks_at = Some(now);
+        }
+        let disk = self
+            .disks
+            .iter()
+            .filter(|disk| home.starts_with(disk.mount_point()))
+            .max_by_key(|disk| disk.mount_point().as_os_str().len());
         let activity = Activity {
             host: Load {
                 cpu: self.system.global_cpu_usage().into(),
@@ -9798,8 +9814,8 @@ impl Sampler {
                 .unwrap_or_default(),
             cpu_count,
             memory_total: self.system.total_memory(),
-            disk_total,
-            disk_available,
+            disk_total: disk.map(|disk| disk.total_space()),
+            disk_available: disk.map(|disk| disk.available_space()),
             sessions,
         };
         self.cpu_times = members
