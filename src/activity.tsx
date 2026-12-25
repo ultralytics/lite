@@ -97,7 +97,8 @@ export async function refreshActivity() {
     publish({ error: String(reason) });
   }
   reading = false;
-  timer = window.setTimeout(refreshActivity, POLL_INTERVAL);
+  if (listeners.size && !document.hidden) timer = window.setTimeout(refreshActivity, POLL_INTERVAL);
+  else if (!listeners.size) void invoke("clear_activity").catch(() => {});
 }
 document.addEventListener("visibilitychange", refreshActivity);
 
@@ -110,6 +111,10 @@ export function useActivity(enabled: boolean) {
       void refreshActivity();
       return () => {
         listeners.delete(listener);
+        if (!listeners.size) {
+          window.clearTimeout(timer);
+          if (!reading) void invoke("clear_activity").catch(() => {});
+        }
       };
     },
     [enabled],
@@ -132,7 +137,7 @@ export function useFrozenOrder(key: string, ids: string[]) {
     handlers: {
       onPointerMove: freeze,
       onPointerLeave: (event: PointerEvent<HTMLElement>) => {
-        if (!event.currentTarget.contains(document.activeElement)) setFrozen(undefined);
+        if (!event.currentTarget.querySelector(":focus-visible")) setFrozen(undefined);
       },
       onFocus: freeze,
       onBlur: (event: FocusEvent<HTMLElement>) => {
@@ -256,7 +261,16 @@ function connectionDetails({ connections }: Load) {
 function summarizeHost({ host, sessions, ...snapshot }: Snapshot) {
   const sum = (value: (load: Load) => number | undefined) =>
     sessions.reduce((total, load) => total + (value(load) ?? 0), 0);
-  const load = { ...host, diskRead: sum((item) => item.diskRead), diskWritten: sum((item) => item.diskWritten) };
+  const hasConnections = sessions.some((item) => item.connections != null);
+  const liteConnections = hasConnections
+    ? { total: sum((item) => item.connections?.total), pending: sum((item) => item.connections?.pending) }
+    : null;
+  const load = {
+    ...host,
+    diskRead: sum((item) => item.diskRead),
+    diskWritten: sum((item) => item.diskWritten),
+    connections: host.connections ?? liteConnections,
+  };
   // Core counts and clock speeds repeat what is shown beside the name.
   const cpu =
     snapshot.cpuModel
@@ -270,10 +284,16 @@ function summarizeHost({ host, sessions, ...snapshot }: Snapshot) {
   const share = sum((item) => item.cpu);
   const liteNetwork = [
     sessions.some((item) => networkSpeed(item) !== undefined) ? formatRate(sum(networkSpeed)) : "",
-    sessions.some((item) => item.connections != null) ? formatConnections(sum((item) => item.connections?.total)) : "",
+    liteConnections ? formatConnections(liteConnections.total) : "",
   ]
     .filter(Boolean)
     .join(" · ");
+  const liteNetworkRow = liteNetwork
+    ? [
+        `Lite ${liteNetwork}`,
+        ...(!host.connections && liteConnections?.pending ? [`${liteConnections.pending} connecting`] : []),
+      ]
+    : undefined;
   const tiles: Record<Resource, Tile> = {
     cpu: {
       value: formatCpu(host.cpu),
@@ -289,7 +309,7 @@ function summarizeHost({ host, sessions, ...snapshot }: Snapshot) {
     },
     network: {
       value: formatTransfer(host.received ?? 0, host.sent ?? 0),
-      details: [...connectionDetails(host), ...(liteNetwork ? [[`Lite ${liteNetwork}`]] : [])],
+      details: [...connectionDetails(host), ...(liteNetworkRow ? [liteNetworkRow] : [])],
     },
   };
   return { cpu, load, tiles };

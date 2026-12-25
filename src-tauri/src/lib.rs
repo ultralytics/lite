@@ -7,7 +7,6 @@ use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     fs,
     io::{BufRead, BufReader, Read, Seek, SeekFrom, Write},
-    net::IpAddr,
     path::{Component, Path, PathBuf},
     process::{Command, Stdio},
     sync::{
@@ -9457,7 +9456,7 @@ fn count_connections<'a>(sockets: impl Iterator<Item = &'a Socket>) -> Connectio
 
 // nettop names a process, then lists its sockets beneath it. Bytes are kept by socket because a
 // process's own total drops whenever one closes.
-#[cfg(any(unix, test))]
+#[cfg(any(target_os = "macos", test))]
 fn parse_nettop(output: &str) -> Sockets {
     let mut sockets = Sockets::new();
     let mut pid = None;
@@ -9497,13 +9496,17 @@ fn parse_nettop(output: &str) -> Sockets {
 }
 
 // ss prints each socket's counters on an indented line of their own.
-#[cfg(any(unix, test))]
+#[cfg(any(all(unix, not(target_os = "macos")), test))]
 fn parse_ss(output: &str) -> Sockets {
     let loopback = |endpoint: &str| {
         endpoint
             .rsplit_once(':')
             .and_then(|(host, _)| host.split('%').next())
-            .and_then(|host| host.trim_matches(['[', ']']).parse::<IpAddr>().ok())
+            .and_then(|host| {
+                host.trim_matches(['[', ']'])
+                    .parse::<std::net::IpAddr>()
+                    .ok()
+            })
             .is_some_and(|address| address.to_canonical().is_loopback())
     };
     let mut sockets = Sockets::new();
@@ -9537,30 +9540,48 @@ fn parse_ss(output: &str) -> Sockets {
     sockets
 }
 
-#[cfg(unix)]
-fn read_sockets() -> Option<Sockets> {
-    let (program, arguments, parse): (_, _, fn(&str) -> Sockets) = if cfg!(target_os = "macos") {
-        (
-            "/usr/bin/nettop",
-            "-xnL1 -J interface,state,bytes_in,bytes_out",
-            parse_nettop,
-        )
+#[cfg(target_os = "macos")]
+fn read_sockets(pids: &[Pid]) -> Option<Sockets> {
+    if pids.is_empty() {
+        return Some(Sockets::new());
+    }
+    // nettop over the whole host burns ~550 ms per sample; -p caps at 20 PIDs per call.
+    let chunks: Vec<&[Pid]> = if pids.len() > 160 {
+        vec![&[]]
     } else {
-        ("ss", "-Htanpi", parse_ss)
+        pids.chunks(20).collect()
     };
-    let output = Command::new(program)
-        .args(arguments.split(' '))
-        .output()
-        .ok()?;
+    let mut sockets = Sockets::new();
+    for chunk in chunks {
+        let mut command = Command::new("/usr/bin/nettop");
+        command.args(["-xnL1", "-J", "interface,state,bytes_in,bytes_out"]);
+        for pid in chunk {
+            command.args(["-p", &pid.as_u32().to_string()]);
+        }
+        let output = command.output().ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        for (key, socket) in parse_nettop(&String::from_utf8_lossy(&output.stdout)) {
+            sockets.entry(key).or_insert(socket);
+        }
+    }
+    Some(sockets)
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn read_sockets(_pids: &[Pid]) -> Option<Sockets> {
+    let output = Command::new("ss").arg("-Htanpi").output().ok()?;
     output
         .status
         .success()
-        .then(|| parse(&String::from_utf8_lossy(&output.stdout)))
+        .then(|| parse_ss(&String::from_utf8_lossy(&output.stdout)))
 }
 
 // netstat translates its states, so the table comes from Windows itself, which keeps no byte counts.
 #[cfg(windows)]
-fn read_sockets() -> Option<Sockets> {
+fn read_sockets(_pids: &[Pid]) -> Option<Sockets> {
+    use std::net::IpAddr;
     use windows::Win32::NetworkManagement::IpHelper::{
         GetExtendedTcpTable, TCP_TABLE_OWNER_PID_ALL,
     };
@@ -9677,6 +9698,7 @@ impl Sampler {
         self.system.refresh_cpu_all();
         self.system.refresh_memory();
         let mut members = vec![Vec::new(); roots.len()];
+        let mut owned = Vec::new();
         if !roots.is_empty() {
             self.system
                 .refresh_processes_specifics(ProcessesToUpdate::All, true, links);
@@ -9689,9 +9711,10 @@ impl Sampler {
                     members[owner].push(process.pid());
                 }
             }
+            owned = members.concat();
             // Only a session's own processes are read in full.
             self.system.refresh_processes_specifics(
-                ProcessesToUpdate::Some(&members.concat()),
+                ProcessesToUpdate::Some(&owned),
                 false,
                 links
                     .with_cpu()
@@ -9706,7 +9729,7 @@ impl Sampler {
             .sampled_at
             .replace(now)
             .map_or(1.0, |sampled_at| (now - sampled_at).as_secs_f64());
-        let sockets = read_sockets();
+        let sockets = read_sockets(&owned);
         // A speed needs two readings in a row, and Windows never counts a connection's bytes.
         let previous = self
             .sockets
@@ -9798,9 +9821,13 @@ impl Sampler {
                 memory: self.system.used_memory(),
                 received: Some(received as f64 / seconds),
                 sent: Some(sent as f64 / seconds),
-                connections: sockets
-                    .as_ref()
-                    .map(|sockets| count_connections(sockets.values())),
+                connections: (!cfg!(target_os = "macos"))
+                    .then(|| {
+                        sockets
+                            .as_ref()
+                            .map(|sockets| count_connections(sockets.values()))
+                    })
+                    .flatten(),
                 ..Load::default()
             },
             host_name: System::host_name().map(|name| name.trim_end_matches(".local").to_owned()),
@@ -9818,14 +9845,23 @@ impl Sampler {
             disk_available: disk.map(|disk| disk.available_space()),
             sessions,
         };
-        self.cpu_times = members
-            .concat()
+        self.cpu_times = owned
             .into_iter()
             .filter_map(|pid| Some((pid, self.system.process(pid)?.accumulated_cpu_time())))
             .collect();
         self.sockets = sockets;
         activity
     }
+}
+
+#[tauri::command]
+async fn clear_activity<R: Runtime>(app: AppHandle<R>) {
+    let _ = tauri::async_runtime::spawn_blocking(move || {
+        if let Ok(mut sampler) = app.state::<ActivitySampler>().0.lock() {
+            *sampler = Sampler::default();
+        }
+    })
+    .await;
 }
 
 #[tauri::command]
@@ -10279,6 +10315,7 @@ pub fn run() {
             forget_worktree,
             read_usage,
             read_activity,
+            clear_activity,
             agent_availability,
             agent_update_available,
             cancel_install,
