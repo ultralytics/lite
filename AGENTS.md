@@ -16,7 +16,7 @@ NEVER push to `main`. NEVER force push. Always start work in a new git worktree 
 
 Repo-specific rules that sharpen these principles here:
 
-- **Stay quiet**: no indexing, file watchers, telemetry, cloud service, or idle background work beyond the single release check a release build makes after launch. Read files, Git state, and provider usage only on explicit user interaction, and bound file and terminal memory.
+- **Stay quiet**: no indexing, file watchers, telemetry, cloud service, or idle background work beyond the single release check a release build makes after launch. Read files, Git state, and provider usage only on explicit user interaction, sample Activity only while the sidebar Activity view, Activity dialog, or Usage tab is visible, and bound file and terminal memory.
 - **Providers own their sign-in**: never read, copy, or proxy a CLI's credential store. A key the user hands to Lite is Lite's to keep — owner-only in the app data folder, handed to a session through the provider's environment variable, never written into provider configuration.
 - **Launch through the user's PATH**: a launched app inherits a bare PATH and the PATH given to a child does not locate the program, so resolve provider CLIs against the login shell's PATH and run them by full path.
 - **Platform behavior lives in Rust** and the interface stays platform-neutral, so macOS, Windows, and Linux share one codebase.

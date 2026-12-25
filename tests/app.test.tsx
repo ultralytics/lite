@@ -181,15 +181,19 @@ describe("app", () => {
     ipc.github_items = ({ urls }) =>
       (urls as string[]).map((url) => {
         const pull = url.includes("/pull/");
+        const checks = url.endsWith("/301")
+          ? { passed: 8, failed: 1, pending: 1 }
+          : { passed: 10, failed: 0, pending: 0 };
         return {
           url,
           title: pull ? "Speed up startup" : "Crash on resume",
-          state: pull ? "merged" : "open",
+          state: pull && !checks.failed ? "merged" : "open",
           occurredAt: new Date(Date.now() - 3600000).toISOString(),
           updatedAt: null,
           additions: pull ? 12 : null,
           deletions: pull ? 3 : null,
           headBranch: null,
+          checks: pull ? checks : null,
         };
       });
     ipc.git_diff = ({ path }) =>
@@ -200,15 +204,34 @@ describe("app", () => {
     await click(button("Git"));
     await waitFor(() => panel().includes("Speed up startup"), "the pull request");
     expect(await recorded("github_items", from)).toMatchObject({ urls: expect.arrayContaining([pull]) });
-    for (const shown of ["Uncommitted changes", "2 to push", "Crash on resume", "#300 · merged", "1 open"])
+    for (const shown of ["Uncommitted changes", "2 to push", "Crash on resume", "#300 · merged", "10/10", "1 open"])
       expect(panel()).toContain(shown);
     // A working agent redraws without pause, and a link it prints mid-turn still reaches the open panel
     await hurry(async () => {
       const working = setInterval(() => void print("\r"), 2);
       await print("https://github.com/ultralytics/lite/pull/301\r\n", "pull/301");
-      await waitFor(() => panel().includes("#301 · merged"), "the pull request printed mid-turn");
+      await waitFor(
+        () => panel().includes("#301 · opened") && panel().includes("8/10"),
+        "the pull request printed mid-turn",
+      );
       clearInterval(working);
     });
+    // Answers outlive a visit to another tab, and checks still running are asked about again once theirs expire
+    const lookups = () => calls.filter(([cmd]) => cmd === "github_items").length;
+    const asked = lookups();
+    await click(button("Usage"));
+    await click(button("Git"));
+    await settle(20);
+    expect(lookups()).toBe(asked);
+    const { now } = Date;
+    Date.now = () => now() + 11_000;
+    await click(button("Usage"));
+    await click(button("Git"));
+    await waitFor(() => lookups() > asked, "the expired answer to be asked for again");
+    Date.now = now;
+    expect(calls.findLast(([cmd]) => cmd === "github_items")?.[1]).toEqual({ urls: [pull.replace("300", "301")] });
+    await click(button("Refresh"));
+    await waitFor(() => lookups() > asked + 1, "Refresh to ask afresh");
     await click(document.querySelector(`button[data-context-url="${pull}"]`));
     expect(calls.findLast(([cmd]) => cmd === "open_url")?.[1]).toEqual({ url: pull });
     await click(button("View diff for src/app.ts"));
@@ -848,6 +871,93 @@ describe("app", () => {
     await waitFor(() => settings().includes("You have the latest version of Lite."), "the current state");
     await click(byText("Done"));
     await waitFor(() => !dialog(), "the dialog to close");
+  });
+
+  test("activity ranks running sessions in the sidebar, the dialog, and Usage, and stops reading once hidden", async () => {
+    const order = () =>
+      [...document.querySelectorAll<HTMLElement>('[data-slot="item"][data-context-session]:not([data-archived])')]
+        .map((item) => item.dataset.contextSession ?? "")
+        .filter((id) => row(id)?.querySelector('button[aria-label^="Archive"]'));
+    const [first, second] = order();
+    const GiB = 1024 ** 3;
+    const load = (
+      cpu: number,
+      memory: number,
+      diskWritten: number,
+      received: number,
+      pending: number,
+      total: number,
+    ) => ({
+      cpu,
+      memory: memory * GiB,
+      diskRead: 0,
+      diskWritten,
+      received,
+      sent: 0,
+      connections: { pending, total },
+    });
+    const rustc = load(24, 3, 41e6, 7e4, 0, 2);
+    const python = load(6, 1, 0, 6.1e6, 2, 12);
+    ipc.read_activity = () => ({
+      host: load(43, 21.4, 0, 6.5e6, 3, 84),
+      hostName: "MacBook-Pro",
+      osVersion: "macOS 15.4",
+      uptime: 4 * 86400 + 12 * 3600,
+      cpuModel: "Apple M4 Pro",
+      cpuCount: 12,
+      memoryTotal: 36 * GiB,
+      diskTotal: 994e9,
+      diskAvailable: 356e9,
+      sessions: [
+        { id: first, ...rustc, processes: [{ pid: 101, command: "rustc --crate-name lite", ...rustc }] },
+        { id: second, ...python, processes: [{ pid: 202, command: "python3 train.py", ...python }] },
+      ],
+    });
+
+    await click(row(first));
+    await click(button("Usage"));
+    await waitFor(() => panel().includes("rustc --crate-name lite"), "the session's own resources");
+    expect(panel()).toContain("3.0 / 36 GB");
+    expect(panel()).not.toContain("python3");
+    await click(button("Git"));
+
+    await click(button("Sidebar activity"));
+    const card = () => document.querySelector('[aria-label="Sessions"] [aria-label="Host activity"]');
+    await waitFor(() => card()?.textContent?.includes("43%"), "the sidebar card");
+    expect(row(first)?.textContent).toContain("24%");
+    await click(card()?.querySelector('[aria-label^="Network:"]'));
+    await waitFor(() => order()[0] === second, "sessions ranked by network");
+    expect(row(second)?.textContent).toContain("6.1 MB/s");
+    // Number shortcuts follow the ranking on screen
+    await press("1", "Digit1", mod);
+    await waitFor(() => row(second)?.querySelector('[aria-current="true"]'), "the top-ranked session to open");
+    await click(row(first));
+    await click(button("Sidebar activity"));
+    await waitFor(() => !card() && order()[0] === first, "the usual order");
+
+    await hurry(async () => {
+      const reads = () => calls.filter(([cmd]) => cmd === "read_activity").length;
+      await click(button("Activity"));
+      const from = reads();
+      await waitFor(() => reads() > from + 2, "repeated readings");
+      for (const shown of [
+        "MacBook-Pro · macOS 15.4 · up 4d 12h",
+        "21 / 36 GB15 GB available",
+        "638 / 994 GB356 GB available",
+        "Lite 41 MB/s written",
+        "84 connections3 connecting",
+        "12 (2…)",
+      ])
+        expect(dialog()?.textContent).toContain(shown);
+      const name = row(second)?.querySelector("[data-session-title]")?.textContent;
+      await click(dialog()?.querySelector(`button[aria-label="Show processes for ${name}"]`));
+      await waitFor(() => dialog()?.textContent?.includes("python3 train.py"), "the session's processes");
+      await click(dialog()?.querySelector(`button[aria-label="Hide processes for ${name}"] + button`));
+      await waitFor(() => !dialog() && row(second)?.querySelector('[aria-current="true"]'), "the chosen session");
+      const last = reads();
+      await settle(200);
+      expect(reads()).toBe(last);
+    });
   });
 
   test("dragging reorders and archives sessions, and Close all stops and cleans up the rest", async () => {

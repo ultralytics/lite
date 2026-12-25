@@ -38,11 +38,12 @@ import {
 import { Input } from "@/components/ui/input";
 import { Kbd } from "@/components/ui/kbd";
 import { Label } from "@/components/ui/label";
+import { Meter } from "@/components/ui/progress";
 import { Spinner } from "@/components/ui/spinner";
 import { Switch } from "@/components/ui/switch";
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { toast } from "@/components/ui/toast";
-import { Meter, relativeAge, SearchInput } from "@/inspector";
+import { relativeAge, SearchInput } from "@/inspector";
 import { cn } from "@/lib/utils";
 import {
   type AccountAgent,

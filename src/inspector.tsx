@@ -11,6 +11,8 @@ import {
   ChevronsUpDown,
   CircleCheck,
   CircleDot,
+  CircleX,
+  Clock,
   FileDiff,
   Folder,
   GitBranch,
@@ -41,6 +43,7 @@ import {
 } from "react";
 import { flushSync } from "react-dom";
 
+import { refreshActivity, SessionResources } from "@/activity";
 import { GitHubLogomark, ProviderIcon } from "@/brand-icons";
 import { Badge } from "@/components/ui/badge";
 import { ActionIconButton, Button } from "@/components/ui/button";
@@ -55,21 +58,19 @@ import {
 import { Empty, EmptyDescription, EmptyHeader } from "@/components/ui/empty";
 import { InputGroup, InputGroupAddon, InputGroupButton, InputGroupInput } from "@/components/ui/input-group";
 import { Item, ItemContent, ItemDescription, ItemGroup, ItemMedia, ItemTitle } from "@/components/ui/item";
-import { Progress } from "@/components/ui/progress";
+import { Meter, Progress } from "@/components/ui/progress";
 import { ScrollArea } from "@/components/ui/scroll-area";
-import { Spinner } from "@/components/ui/spinner";
+import { Loading, Spinner } from "@/components/ui/spinner";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { toast } from "@/components/ui/toast";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import {
-  type GitHubReferences,
   githubItemReferences,
   itemKey,
   likelyGitHubItems,
   mergeGitHubItems,
   type RememberedReferences,
 } from "@/github-items";
-import { SEMANTIC_PROGRESS_CLASSES, type SemanticTone } from "@/lib/semantic-styles";
 import { cn, including, without } from "@/lib/utils";
 import {
   readCodexTier,
@@ -154,6 +155,13 @@ interface GitHubItem {
   additions: number | null;
   deletions: number | null;
   headBranch: string | null;
+  checks: CheckCounts | null;
+}
+
+interface CheckCounts {
+  passed: number;
+  failed: number;
+  pending: number;
 }
 
 function pendingGitHubItem(url: string): GitHubItem {
@@ -166,6 +174,7 @@ function pendingGitHubItem(url: string): GitHubItem {
     additions: null,
     deletions: null,
     headBranch: null,
+    checks: null,
   };
 }
 
@@ -350,11 +359,29 @@ function repositoryGroups(remote: string, status: GitStatus | null, items: GitHu
   return [...groups.values()];
 }
 
+function CheckStatus({ passed, failed, pending }: CheckCounts) {
+  const total = passed + failed + pending;
+  const [Icon, tone] = failed
+    ? [CircleX, "text-destructive"]
+    : pending
+      ? [Clock, "text-warning"]
+      : [CircleCheck, "text-success"];
+  return (
+    <span
+      className={cn("inline-flex items-center gap-1 tabular-nums", tone)}
+      title={`${passed} of ${total} checks passed, ${failed} failing, ${pending} pending`}
+    >
+      <Icon aria-hidden="true" className="size-3" />
+      {passed}/{total}
+    </span>
+  );
+}
+
 // A quiet two-line row: the icon's color carries the state, so the line beneath can say when it happened.
 function GitHubItemList({ items }: { items: RepositoryGroup["items"] }) {
   return (
     <ItemGroup className="-mx-1.5 w-auto has-data-[size=xs]:gap-0">
-      {items.map(({ url, title, state, occurredAt, additions, deletions, kind, number }) => (
+      {items.map(({ url, title, state, occurredAt, additions, deletions, checks, kind, number }) => (
         <Item
           key={url}
           size="xs"
@@ -375,16 +402,11 @@ function GitHubItemList({ items }: { items: RepositoryGroup["items"] }) {
                   {state ? ` · ${state === "open" ? "opened" : state === "draft" ? "drafted" : state}` : ""}
                   {occurredAt ? ` ${relativeAge(occurredAt)}` : ""}
                 </ItemDescription>
-                {additions ? (
-                  <span className="ml-auto shrink-0 font-mono text-xs text-green-600 dark:text-green-400">
-                    +{additions}
-                  </span>
-                ) : null}
-                {deletions ? (
-                  <span className={cn("shrink-0 font-mono text-xs text-destructive", !additions && "ml-auto")}>
-                    -{deletions}
-                  </span>
-                ) : null}
+                <span className="ml-auto flex shrink-0 gap-2 font-mono text-xs">
+                  {checks ? <CheckStatus {...checks} /> : null}
+                  {additions ? <span className="text-green-600 dark:text-green-400">+{additions}</span> : null}
+                  {deletions ? <span className="text-destructive">-{deletions}</span> : null}
+                </span>
               </div>
             ) : null}
           </ItemContent>
@@ -473,21 +495,12 @@ function timeUntil(seconds: number) {
   return `${wait ? `in ${wait}` : "now"} · ${dayAndTime(seconds)}`;
 }
 
-// A wait that is over at once is never announced: the label fades in only for one still under way.
-function Loading({ label }: { label: string }) {
-  return (
-    <div className="flex animate-in items-center gap-2 p-3 text-sm text-muted-foreground delay-200 fill-mode-both fade-in">
-      <Spinner />
-      {label}
-    </div>
-  );
-}
-
 // The one field every panel narrows itself with: it names the panel and Escape empties it. The
 // sidebar places it in its own header row; the inspector panels give it a row of its own.
 export function SearchInput({
   value,
   placeholder,
+  ariaLabel = placeholder,
   onChange,
   inputRef,
   onKeyDown,
@@ -495,6 +508,7 @@ export function SearchInput({
 }: {
   value: string;
   placeholder: string;
+  ariaLabel?: string;
   onChange: (value: string) => void;
   inputRef: RefObject<HTMLInputElement | null>;
   onKeyDown?: (event: ReactKeyboardEvent<HTMLInputElement>) => void;
@@ -510,10 +524,10 @@ export function SearchInput({
           ref={inputRef}
           autoComplete="off"
           spellCheck={false}
-          className="md:text-[13px]"
+          className="text-ellipsis md:text-[13px]"
           value={value}
           placeholder={placeholder}
-          aria-label={placeholder}
+          aria-label={ariaLabel}
           onChange={(event) => onChange(event.target.value)}
           onKeyDown={(event) => {
             if (event.key === "Escape") onChange("");
@@ -538,13 +552,6 @@ export function SearchInput({
       </InputGroup>
     </div>
   );
-}
-
-// Capacity gets more urgent as it is spent; all consumers share these tones with status badges.
-export function Meter({ label, value, className }: { label: string; value: number; className?: string }) {
-  const bounded = Math.max(0, Math.min(100, value));
-  const tone: SemanticTone = bounded >= 90 ? "error" : bounded >= 75 ? "warning" : "success";
-  return <Progress value={bounded} aria-label={label} className={cn(SEMANTIC_PROGRESS_CLASSES[tone], className)} />;
 }
 
 function FileTree({
@@ -1747,6 +1754,14 @@ function RepositorySection({
 const usageCache = new Map<string, UsageSnapshot | null>();
 const gitStatusCache = new Map<string, { rootId: string; status: GitStatus | null }>();
 
+// What GitHub last said of each item, or null for one it says does not exist, kept across sessions and
+// tabs until Refresh. Checks still running, and an item GitHub could not be asked about, go stale sooner.
+let githubAnswers = new Map<string, { item: GitHubItem | null; at: number }>();
+function expired({ item, at }: { item: GitHubItem | null; at: number }) {
+  const settling = Boolean(item && (!item.state || item.checks?.pending));
+  return (settling || item?.state !== "merged") && Date.now() - at > (settling ? 10_000 : 30_000);
+}
+
 export function clearInspectorCache(sessionId: string) {
   usageCache.delete(sessionId);
   gitStatusCache.delete(sessionId);
@@ -1849,22 +1864,16 @@ function GitPanel({
     };
   }, [account, active, agent, host, remote, sessionId]);
 
-  // GitHub's answers since the panel was last opened or refreshed, by item, with the reference set each
-  // answered: what GitHub said, or null for an item it says does not exist. A listed item is asked again
-  // whenever the references change; a candidate for an ambiguous reference only once. Nothing being asked
-  // is asked again, so a busy session never overlaps its checks, and opening the panel asks afresh.
-  const [answers, setAnswers] = useState(
-    () => new Map<string, { item: GitHubItem | null; references: GitHubReferences }>(),
-  );
+  // Items and ambiguous candidates are asked again once their cached answer expires and the references
+  // change or the panel opens. Nothing being asked is asked again, so a busy session never overlaps its checks.
+  const [answers, setAnswers] = useState(githubAnswers);
   const asking = useRef(new Set<string>());
-  useEffect(() => {
-    if (active) setAnswers(new Map());
-  }, [active]);
 
   // A named item belongs to the session once. Later checks update its GitHub state, but never remove it.
   // A bare reference or an unqualified command first has to be confirmed as recent activity, and every
   // candidate is asked about, so a repository named later can still hold the most active one.
   useEffect(() => {
+    if (!active) return;
     const visible = sessionGitHubItems(sessionId);
     const known = new Set(visible.map((item) => itemKey(item.url)));
     const shown = mergeGitHubItems(
@@ -1879,7 +1888,7 @@ function GitPanel({
     const keys = [...new Set(urls.map(itemKey))];
     const stale = (key: string) => {
       const answer = answers.get(key);
-      return !answer || (listed.has(key) && answer.references !== references);
+      return !answer || expired(answer);
     };
     const missing = urls.filter((url) => stale(itemKey(url)) && !asking.current.has(itemKey(url)));
     if (missing.length) {
@@ -1890,11 +1899,10 @@ function GitPanel({
         .then((checked) => {
           const found = new Map(checked.map((item) => [itemKey(item.url), item]));
           for (const url of missing) asking.current.delete(itemKey(url));
-          setAnswers((current) => {
-            const next = new Map(current);
-            for (const url of missing) next.set(itemKey(url), { item: found.get(itemKey(url)) ?? null, references });
-            return next;
-          });
+          githubAnswers = new Map(githubAnswers);
+          for (const url of missing)
+            githubAnswers.set(itemKey(url), { item: found.get(itemKey(url)) ?? null, at: Date.now() });
+          setAnswers(githubAnswers);
         });
     }
     const pending = new Set(keys.filter((key) => !answers.has(key)));
@@ -1911,7 +1919,7 @@ function GitPanel({
     const disowned = new Set(keys.filter((key) => answers.get(key)?.item === null));
     setItems(retainGitHubItems(sessionId, updates, disowned));
     setLoadingUrls([]);
-  }, [answers, references, sessionId]);
+  }, [active, answers, references, sessionId]);
 
   async function openDiff(path: string) {
     const request = ++diffRequest.current;
@@ -2222,7 +2230,7 @@ function UsagePanel({
           ) : usage === undefined ? (
             <Loading label="Reading provider usage…" />
           ) : usage === null ? (
-            <Empty>
+            <Empty className={session.running ? "p-0 text-left *:items-start *:max-w-none" : undefined}>
               <EmptyHeader>
                 <EmptyDescription>{missingUsage(session, fromShell)}</EmptyDescription>
               </EmptyHeader>
@@ -2360,6 +2368,7 @@ function UsagePanel({
               ) : null}
             </div>
           )}
+          {session.running ? <SessionResources session={session} active={active} /> : null}
         </div>
       </ScrollArea>
     </div>
@@ -2410,6 +2419,8 @@ export const Inspector = memo(function Inspector({
   function refreshTab(value: InspectorTab, fresh = true) {
     setRefreshing(value);
     if (value === "usage") freshUsage.current = fresh;
+    if (value === "usage" && fresh) void refreshActivity();
+    if (value === "git" && fresh) githubAnswers = new Map();
     setReload((counts) => ({ ...counts, [value]: counts[value] + 1 }));
   }
 
@@ -2514,7 +2525,7 @@ export const Inspector = memo(function Inspector({
                 </Tooltip>
               ))}
             </TabsList>
-            {tab === "usage" && session.agent === "shell" && !agent ? null : (
+            {tab === "usage" && session.agent === "shell" && !agent && !session.running ? null : (
               <ActionIconButton
                 size="icon-sm"
                 className="ml-auto"

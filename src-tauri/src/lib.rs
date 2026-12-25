@@ -16,7 +16,10 @@ use std::{
     thread,
     time::{Duration, Instant, SystemTime},
 };
-use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
+use sysinfo::{
+    DiskRefreshKind, Disks, Networks, Pid, Process, ProcessRefreshKind, ProcessesToUpdate, System,
+    UpdateKind,
+};
 use tauri::ipc::{Channel, InvokeResponseBody};
 use tauri::{AppHandle, Emitter, Manager, Runtime, State};
 use tauri_plugin_dialog::DialogExt;
@@ -453,7 +456,7 @@ struct PtySession {
     backlog: Arc<Backlog>,
     agent_watch: Arc<AtomicU64>,
     // The processes of the agent `watch_shell_agent` found the shell running, while it runs.
-    agent_processes: Arc<Mutex<Vec<sysinfo::Pid>>>,
+    agent_processes: Arc<Mutex<Vec<Pid>>>,
 }
 
 // Output the page has been sent but not yet drawn. Kept under the page's own replay buffer, so a
@@ -2246,7 +2249,7 @@ fn claude_week(config: &ClaudeConfig, model: Option<&str>) -> Option<UsageWindow
 // under the config folder that process's own environment chose.
 fn claude_shell_context<R: Runtime>(
     app: &AppHandle<R>,
-    processes: &[sysinfo::Pid],
+    processes: &[Pid],
 ) -> Option<UsageSnapshot> {
     let mut system = System::new();
     system.refresh_processes_specifics(
@@ -2972,6 +2975,37 @@ struct GitHubItem {
     additions: Option<u64>,
     deletions: Option<u64>,
     head_branch: Option<String>,
+    checks: Option<CheckCounts>,
+}
+
+#[derive(Default, Serialize)]
+struct CheckCounts {
+    passed: u64,
+    failed: u64,
+    pending: u64,
+}
+
+// A pull request's CI checks by outcome, or nothing without any. Skipped and neutral ones are left out.
+fn check_counts(pull: &serde_json::Value) -> Option<CheckCounts> {
+    let contexts = &pull["commits"]["nodes"][0]["commit"]["statusCheckRollup"]["contexts"];
+    let mut checks = CheckCounts::default();
+    for entry in ["checkRunCountsByState", "statusContextCountsByState"]
+        .into_iter()
+        .filter_map(|kind| contexts[kind].as_array())
+        .flatten()
+    {
+        let count = entry["count"].as_u64().unwrap_or(0);
+        match entry["state"].as_str().unwrap_or_default() {
+            "SUCCESS" => checks.passed += count,
+            "FAILURE" | "ERROR" | "TIMED_OUT" | "STARTUP_FAILURE" | "ACTION_REQUIRED"
+            | "CANCELLED" => checks.failed += count,
+            "PENDING" | "QUEUED" | "IN_PROGRESS" | "EXPECTED" | "WAITING" => {
+                checks.pending += count;
+            }
+            _ => {}
+        }
+    }
+    (checks.passed + checks.failed + checks.pending > 0).then_some(checks)
 }
 
 // The repository and number a GitHub work-item link names, or nothing if the link is not one. Owner
@@ -3052,7 +3086,7 @@ fn check_github_items(urls: Vec<String>) -> Vec<GitHubItem> {
             ));
         }
         query.push_str(
-            "}\nfragment f on IssueOrPullRequest {\n__typename\n... on Issue { title state createdAt updatedAt closedAt }\n... on PullRequest { title state isDraft createdAt updatedAt closedAt mergedAt additions deletions headRefName isCrossRepository }\n}",
+            "}\nfragment f on IssueOrPullRequest {\n__typename\n... on Issue { title state createdAt updatedAt closedAt }\n... on PullRequest { title state isDraft createdAt updatedAt closedAt mergedAt additions deletions headRefName isCrossRepository commits(last: 1) { nodes { commit { statusCheckRollup { contexts { checkRunCountsByState { state count } statusContextCountsByState { state count } } } } } } }\n}",
         );
         let output = Command::new(gh)
             .args(["api", "graphql", "-f", &format!("query={query}")])
@@ -3122,6 +3156,7 @@ fn check_github_items(urls: Vec<String>) -> Vec<GitHubItem> {
                     head_branch: (item["isCrossRepository"].as_bool() == Some(false))
                         .then(|| item["headRefName"].as_str().map(str::to_owned))
                         .flatten(),
+                    checks: check_counts(item),
                 });
             }
             // GitHub has no such repository, or the number names nothing in it.
@@ -3135,6 +3170,7 @@ fn check_github_items(urls: Vec<String>) -> Vec<GitHubItem> {
                 additions: None,
                 deletions: None,
                 head_branch: None,
+                checks: None,
             }),
         }
     }
@@ -3159,6 +3195,7 @@ async fn github_items(urls: Vec<String>) -> Vec<GitHubItem> {
             additions: None,
             deletions: None,
             head_branch: None,
+            checks: None,
         })
         .collect();
     tauri::async_runtime::spawn_blocking(move || {
@@ -7115,7 +7152,7 @@ async fn spawn_session<R: Runtime>(
     Ok(provider_session_id)
 }
 
-fn is_agent_process(process: &sysinfo::Process, agent: &str) -> bool {
+fn is_agent_process(process: &Process, agent: &str) -> bool {
     let executable_name = agent_executable(agent).unwrap_or(agent);
     let name = process.name().to_string_lossy().to_ascii_lowercase();
     if name.strip_suffix(".exe").unwrap_or(&name) == executable_name {
@@ -7134,25 +7171,28 @@ fn is_agent_process(process: &sysinfo::Process, agent: &str) -> bool {
     })
 }
 
-fn agent_descendants(system: &System, root: sysinfo::Pid, agent: &str) -> Vec<sysinfo::Pid> {
+// A process and its ancestors, nearest first. Windows reuses a process id without checking its
+// children, so a parent that started after its child is a stranger, and a chain can loop.
+fn process_lineage(system: &System, start: Pid) -> impl Iterator<Item = Pid> + '_ {
+    std::iter::successors(Some(start), |pid| {
+        let child = system.process(*pid)?;
+        let parent = system.process(child.parent()?)?;
+        (parent.start_time() <= child.start_time()).then(|| parent.pid())
+    })
+    .take(64)
+}
+
+fn agent_descendants(system: &System, root: Pid, agent: &str) -> Vec<Pid> {
     system
         .processes()
         .iter()
-        .filter_map(|(pid, process)| {
-            if !is_agent_process(process, agent) {
-                return None;
-            }
-            let mut parent = process.parent();
-            while let Some(ancestor) = parent {
-                if ancestor == root {
-                    return Some(*pid);
-                }
-                parent = system
-                    .process(ancestor)
-                    .and_then(|process| process.parent());
-            }
-            None
+        .filter(|(pid, process)| {
+            is_agent_process(process, agent)
+                && process_lineage(system, **pid)
+                    .skip(1)
+                    .any(|pid| pid == root)
         })
+        .map(|(pid, _)| *pid)
         .collect()
 }
 
@@ -7160,7 +7200,6 @@ fn agent_descendants(system: &System, root: sysinfo::Pid, agent: &str) -> Vec<sy
 // nothing. Every harness runs commands through a shell it starts itself with a command argument, so
 // such a shell whose parent is the agent is work still in progress; a shell running a script, as an
 // MCP server's launcher does, is not. cmd.exe is left out because Windows MCP servers run through it.
-// Windows reuses a process id without checking its children, so a parent chain can loop.
 #[tauri::command]
 async fn agent_shells(sessions: State<'_, Sessions>, session_id: String) -> Result<bool, String> {
     let root = sessions
@@ -7173,7 +7212,7 @@ async fn agent_shells(sessions: State<'_, Sessions>, session_id: String) -> Resu
         return Ok(false);
     };
     tauri::async_runtime::spawn_blocking(move || {
-        let root = sysinfo::Pid::from_u32(root);
+        let root = Pid::from_u32(root);
         let mut system = System::new();
         system.refresh_processes_specifics(
             ProcessesToUpdate::All,
@@ -7197,11 +7236,7 @@ async fn agent_shells(sessions: State<'_, Sessions>, session_id: String) -> Resu
                 .and_then(|parent| system.process(parent))
                 .is_some_and(|parent| {
                     AGENTS.iter().any(|agent| is_agent_process(parent, agent))
-                        && std::iter::successors(Some(parent.pid()), |pid| {
-                            system.process(*pid)?.parent()
-                        })
-                        .take(64)
-                        .any(|pid| pid == root)
+                        && process_lineage(&system, parent.pid()).any(|pid| pid == root)
                 })
         })
     })
@@ -7227,7 +7262,7 @@ fn watch_shell_agent<R: Runtime>(
             .process_id()
             .ok_or("Session has no process id")?;
         (
-            sysinfo::Pid::from_u32(root),
+            Pid::from_u32(root),
             Arc::clone(&session.alive),
             Arc::clone(&session.agent_watch),
             Arc::clone(&session.agent_processes),
@@ -8353,20 +8388,25 @@ async fn git_status(roots: State<'_, Roots>, root_id: String) -> Result<Option<G
             path_text(scope)
         };
         let branch = command_output(&git, &path, &["branch", "--show-current"])?;
-        let (changes, changes_truncated) = bounded_git_changes(
-            &git,
-            &repository,
-            &[
-                "--literal-pathspecs",
-                "status",
-                "--porcelain=v1",
-                "-z",
-                "--no-renames",
-                "--untracked-files=all",
-                "--",
-                &scope_text,
-            ],
-        )?;
+        // The scan for untracked files is the slowest read, so everything else runs beside it.
+        let (status_git, status_path, status_scope) =
+            (git.clone(), repository.clone(), scope_text.clone());
+        let status = thread::spawn(move || {
+            bounded_git_changes(
+                &status_git,
+                &status_path,
+                &[
+                    "--literal-pathspecs",
+                    "status",
+                    "--porcelain=v1",
+                    "-z",
+                    "--no-renames",
+                    "--untracked-files=all",
+                    "--",
+                    &status_scope,
+                ],
+            )
+        });
         let base = git_diff_base(&git, &repository)?;
         let line_diffs = Command::new(&git)
             .arg("-C")
@@ -8439,6 +8479,8 @@ async fn git_status(roots: State<'_, Roots>, root_id: String) -> Result<Option<G
         let log =
             command_output(&git, &path, &["log", "-1", "--format=%cI%n%s"]).unwrap_or_default();
         let head = branch_head(&branch, &upstream, &counts, &log);
+        let (changes, changes_truncated) =
+            status.join().map_err(|_| "Could not read Git status")??;
         Ok(Some(git_status_result(
             root,
             branch,
@@ -9333,6 +9375,526 @@ async fn read_usage<R: Runtime>(
     .map_err(|error| error.to_string())?
 }
 
+#[derive(Default, Serialize)]
+struct Connections {
+    pending: usize,
+    total: usize,
+}
+
+#[derive(Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Load {
+    cpu: f64,
+    memory: u64,
+    disk_read: f64,
+    disk_written: f64,
+    received: Option<f64>,
+    sent: Option<f64>,
+    connections: Option<Connections>,
+}
+
+#[derive(Serialize)]
+struct ProcessLoad {
+    pid: u32,
+    command: String,
+    #[serde(flatten)]
+    load: Load,
+}
+
+#[derive(Serialize)]
+struct SessionLoad {
+    id: String,
+    #[serde(flatten)]
+    load: Load,
+    processes: Vec<ProcessLoad>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Activity {
+    // Disk speeds are measured only for sessions, never for the whole computer.
+    host: Load,
+    host_name: Option<String>,
+    os_version: Option<String>,
+    uptime: u64,
+    cpu_model: String,
+    cpu_count: usize,
+    memory_total: u64,
+    disk_total: Option<u64>,
+    disk_available: Option<u64>,
+    sessions: Vec<SessionLoad>,
+}
+
+struct Socket {
+    pid: Option<u32>,
+    // Whether the connection is still opening, or nothing for a socket that is not a live connection.
+    pending: Option<bool>,
+    received: u64,
+    sent: u64,
+}
+
+type Sockets = HashMap<String, Socket>;
+
+#[cfg(any(unix, test))]
+fn connection_pending(state: &str) -> Option<bool> {
+    match state {
+        "SynSent" | "SynReceived" | "SYN-SENT" | "SYN-RECV" => Some(true),
+        "Established" | "FinWait1" | "FinWait2" | "CloseWait" | "Closing" | "LastAck" | "ESTAB"
+        | "FIN-WAIT-1" | "FIN-WAIT-2" | "CLOSE-WAIT" | "CLOSING" | "LAST-ACK" => Some(false),
+        _ => None,
+    }
+}
+
+fn count_connections<'a>(sockets: impl Iterator<Item = &'a Socket>) -> Connections {
+    let mut connections = Connections::default();
+    for pending in sockets.filter_map(|socket| socket.pending) {
+        connections.total += 1;
+        connections.pending += usize::from(pending);
+    }
+    connections
+}
+
+// nettop names a process, then lists its sockets beneath it. Bytes are kept by socket because a
+// process's own total drops whenever one closes.
+#[cfg(any(target_os = "macos", test))]
+fn parse_nettop(output: &str) -> Sockets {
+    let mut sockets = Sockets::new();
+    let mut pid = None;
+    for line in output.lines() {
+        let mut fields = line.strip_suffix(',').unwrap_or(line).rsplitn(5, ',');
+        let [
+            Some(sent),
+            Some(received),
+            Some(state),
+            Some(interface),
+            Some(name),
+        ] = [(); 5].map(|()| fields.next())
+        else {
+            continue;
+        };
+        if !name.contains("<->") {
+            pid = name.rsplit_once('.').and_then(|(_, pid)| pid.parse().ok());
+            continue;
+        }
+        if interface == "lo0" {
+            continue;
+        }
+        // Processes can share a TCP connection, which counts once, and each bind the same UDP port.
+        let key = if name.starts_with("tcp") {
+            name.to_owned()
+        } else {
+            format!("{pid:?} {name}")
+        };
+        sockets.entry(key).or_insert(Socket {
+            pid,
+            pending: connection_pending(state),
+            received: received.parse().unwrap_or(0),
+            sent: sent.parse().unwrap_or(0),
+        });
+    }
+    sockets
+}
+
+// ss prints each socket's counters on an indented line of their own.
+#[cfg(any(all(unix, not(target_os = "macos")), test))]
+fn parse_ss(output: &str) -> Sockets {
+    let loopback = |endpoint: &str| {
+        endpoint
+            .rsplit_once(':')
+            .and_then(|(host, _)| host.split('%').next())
+            .and_then(|host| {
+                host.trim_matches(['[', ']'])
+                    .parse::<std::net::IpAddr>()
+                    .ok()
+            })
+            .is_some_and(|address| address.to_canonical().is_loopback())
+    };
+    let mut sockets = Sockets::new();
+    for record in output.replace("\n\t", " ").lines() {
+        let fields: Vec<&str> = record.split_whitespace().collect();
+        let [state, _, _, local, peer, ..] = fields[..] else {
+            continue;
+        };
+        if loopback(local) && loopback(peer) {
+            continue;
+        }
+        let counter = |name: &str| {
+            fields
+                .iter()
+                .find_map(|field| field.strip_prefix(name)?.parse().ok())
+        };
+        sockets.insert(
+            format!("{local}<->{peer}"),
+            Socket {
+                pid: record
+                    .split_once(",pid=")
+                    .and_then(|(_, rest)| rest.split(',').next()?.parse().ok()),
+                pending: connection_pending(state),
+                received: counter("bytes_received:").unwrap_or(0),
+                sent: counter("bytes_sent:")
+                    .or_else(|| counter("bytes_acked:"))
+                    .unwrap_or(0),
+            },
+        );
+    }
+    sockets
+}
+
+#[cfg(target_os = "macos")]
+fn read_sockets(pids: &[Pid]) -> Option<Sockets> {
+    if pids.is_empty() {
+        return Some(Sockets::new());
+    }
+    // nettop over the whole host burns ~550 ms per sample; -p caps at 20 PIDs per call.
+    let chunks: Vec<&[Pid]> = if pids.len() > 160 {
+        vec![&[]]
+    } else {
+        pids.chunks(20).collect()
+    };
+    let mut sockets = Sockets::new();
+    for chunk in chunks {
+        let mut command = Command::new("/usr/bin/nettop");
+        command.args(["-xnL1", "-J", "interface,state,bytes_in,bytes_out"]);
+        for pid in chunk {
+            command.args(["-p", &pid.as_u32().to_string()]);
+        }
+        let output = command.output().ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        for (key, socket) in parse_nettop(&String::from_utf8_lossy(&output.stdout)) {
+            sockets.entry(key).or_insert(socket);
+        }
+    }
+    Some(sockets)
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn read_sockets(_pids: &[Pid]) -> Option<Sockets> {
+    let output = Command::new("ss").arg("-Htanpi").output().ok()?;
+    output
+        .status
+        .success()
+        .then(|| parse_ss(&String::from_utf8_lossy(&output.stdout)))
+}
+
+// netstat translates its states, so the table comes from Windows itself, which keeps no byte counts.
+#[cfg(windows)]
+fn read_sockets(_pids: &[Pid]) -> Option<Sockets> {
+    use std::net::IpAddr;
+    use windows::Win32::NetworkManagement::IpHelper::{
+        GetExtendedTcpTable, TCP_TABLE_OWNER_PID_ALL,
+    };
+    let mut sockets = Sockets::new();
+    // Both tables are 32-bit words: a row count, then rows laid out as MIB_TCPROW_OWNER_PID for
+    // AF_INET and MIB_TCP6ROW_OWNER_PID for AF_INET6.
+    for (family, width) in [(2, 6), (23, 14)] {
+        let mut table = vec![0_u32];
+        let mut size = 4;
+        // The first call answers the size, and the table can grow before the next one reads it.
+        let read = (0..4).any(|_| {
+            table.resize(size as usize / 4 + 1, 0);
+            // SAFETY: `table` is writable for at least the `size` bytes passed beside it.
+            let code = unsafe {
+                GetExtendedTcpTable(
+                    Some(table.as_mut_ptr().cast()),
+                    &mut size,
+                    false,
+                    family,
+                    TCP_TABLE_OWNER_PID_ALL,
+                    0,
+                )
+            };
+            code == 0
+        });
+        if !read {
+            continue;
+        }
+        for row in table[1..].chunks_exact(width).take(table[0] as usize) {
+            let (state, pid, local, remote) = if width == 6 {
+                let address = |at: usize| IpAddr::from(row[at].to_ne_bytes());
+                (row[0], row[5], address(1), address(3))
+            } else {
+                let address = |at: usize| {
+                    IpAddr::from(std::array::from_fn::<u8, 16, _>(|byte| {
+                        row[at + byte / 4].to_ne_bytes()[byte % 4]
+                    }))
+                };
+                (row[12], row[13], address(0), address(6))
+            };
+            if local.to_canonical().is_loopback() && remote.to_canonical().is_loopback() {
+                continue;
+            }
+            sockets.insert(
+                sockets.len().to_string(),
+                Socket {
+                    pid: Some(pid),
+                    // MIB_TCP_STATE: 3-4 are opening, 5-10 established or closing.
+                    pending: (3..=10).contains(&state).then_some(state <= 4),
+                    received: 0,
+                    sent: 0,
+                },
+            );
+        }
+    }
+    (!sockets.is_empty()).then_some(sockets)
+}
+
+// Tunnels and bridges carry traffic a hardware interface already counts.
+fn is_physical_interface(name: &str) -> bool {
+    if cfg!(target_os = "macos") {
+        name.starts_with("en")
+    } else if cfg!(windows) {
+        !name.starts_with("vEthernet")
+    } else {
+        Path::new("/sys/class/net")
+            .join(name)
+            .join("device")
+            .exists()
+    }
+}
+
+// Where a process has rewritten its title, macOS answers with environment variables in place of the
+// arguments the title replaced, so any non-flag assignment ends the command rather than expose one.
+fn format_command(cmd: &[std::ffi::OsString]) -> Option<String> {
+    let [program, arguments @ ..] = cmd else {
+        return None;
+    };
+    let program = Path::new(program).file_name().unwrap_or(program);
+    let words: Vec<_> = std::iter::once(program)
+        .chain(arguments.iter().map(|argument| argument.as_os_str()))
+        .map(|word| word.to_string_lossy())
+        .take_while(|word| {
+            word.split_once('=')
+                .is_none_or(|(name, _)| name.starts_with('-'))
+        })
+        .collect();
+    Some(words.join(" ").chars().take(120).collect())
+}
+
+fn process_command(process: &Process) -> String {
+    format_command(process.cmd()).unwrap_or_else(|| process.name().to_string_lossy().into_owned())
+}
+
+// The previous reading, which every speed is measured from.
+#[derive(Default)]
+struct Sampler {
+    system: System,
+    networks: Networks,
+    disks: Disks,
+    sampled_at: Option<Instant>,
+    disks_at: Option<Instant>,
+    cpu_times: HashMap<Pid, u64>,
+    sockets: Option<Sockets>,
+}
+
+#[derive(Default)]
+struct ActivitySampler(Mutex<Sampler>);
+
+impl Sampler {
+    fn sample(&mut self, roots: &[(String, Pid)], home: &Path) -> Activity {
+        // Linux lists every thread as a process of its own unless told otherwise.
+        let links = ProcessRefreshKind::nothing().without_tasks();
+        self.system.refresh_cpu_all();
+        self.system.refresh_memory();
+        let mut members = vec![Vec::new(); roots.len()];
+        let mut owned = Vec::new();
+        if !roots.is_empty() {
+            self.system
+                .refresh_processes_specifics(ProcessesToUpdate::All, true, links);
+            for process in self.system.processes().values() {
+                // A command whose parent exited still belongs to the terminal session it started in.
+                let owner = process_lineage(&self.system, process.pid())
+                    .chain(process.session_id())
+                    .find_map(|pid| roots.iter().position(|(_, root)| *root == pid));
+                if let Some(owner) = owner {
+                    members[owner].push(process.pid());
+                }
+            }
+            owned = members.concat();
+            // Only a session's own processes are read in full.
+            self.system.refresh_processes_specifics(
+                ProcessesToUpdate::Some(&owned),
+                false,
+                links
+                    .with_cpu()
+                    .with_memory()
+                    .with_disk_usage()
+                    .with_cmd(UpdateKind::Always),
+            );
+        }
+        self.networks.refresh(true);
+        let now = Instant::now();
+        let seconds = self
+            .sampled_at
+            .replace(now)
+            .map_or(1.0, |sampled_at| (now - sampled_at).as_secs_f64());
+        let sockets = read_sockets(&owned);
+        // A speed needs two readings in a row, and Windows never counts a connection's bytes.
+        let previous = self
+            .sockets
+            .take()
+            .filter(|_| sockets.is_some() && !cfg!(windows));
+        let cpu_count = self.system.cpus().len().max(1);
+
+        // Whatever began since the last reading counts from zero, so a short command still shows.
+        let measure = |pids: &[Pid]| {
+            let sum = |value: &dyn Fn(&Process) -> u64| {
+                pids.iter()
+                    .filter_map(|pid| self.system.process(*pid))
+                    .map(value)
+                    .sum::<u64>()
+            };
+            let owned = || {
+                sockets
+                    .iter()
+                    .flatten()
+                    .filter(|(_, socket)| pids.iter().any(|pid| socket.pid == Some(pid.as_u32())))
+            };
+            let speed = |bytes: fn(&Socket) -> u64| {
+                let previous = previous.as_ref()?;
+                let moved = owned().map(|(key, socket)| {
+                    bytes(socket).saturating_sub(previous.get(key).map_or(0, bytes))
+                });
+                Some(moved.sum::<u64>() as f64 / seconds)
+            };
+            let cpu_time = sum(&|process| {
+                let before = self.cpu_times.get(&process.pid()).copied();
+                process
+                    .accumulated_cpu_time()
+                    .saturating_sub(before.unwrap_or(0))
+            });
+            Load {
+                cpu: (cpu_time as f64 / (seconds * 10.0 * cpu_count as f64)).min(100.0),
+                memory: sum(&|process| process.memory()),
+                disk_read: sum(&|process| process.disk_usage().read_bytes) as f64 / seconds,
+                disk_written: sum(&|process| process.disk_usage().written_bytes) as f64 / seconds,
+                received: speed(|socket| socket.received),
+                sent: speed(|socket| socket.sent),
+                connections: sockets
+                    .is_some()
+                    .then(|| count_connections(owned().map(|(_, socket)| socket))),
+            }
+        };
+        let sessions = roots
+            .iter()
+            .zip(&members)
+            .map(|((id, _), pids)| SessionLoad {
+                id: id.clone(),
+                load: measure(pids),
+                processes: pids
+                    .iter()
+                    .filter_map(|pid| self.system.process(*pid))
+                    .map(|process| ProcessLoad {
+                        pid: process.pid().as_u32(),
+                        command: process_command(process),
+                        load: measure(&[process.pid()]),
+                    })
+                    .collect(),
+            })
+            .collect();
+
+        let interfaces = || {
+            self.networks
+                .iter()
+                .filter(|(name, _)| is_physical_interface(name))
+        };
+        let received: u64 = interfaces().map(|(_, data)| data.received()).sum();
+        let sent: u64 = interfaces().map(|(_, data)| data.transmitted()).sum();
+        // The disk that matters is the one holding the user's own files; refreshed every minute.
+        if self
+            .disks_at
+            .is_none_or(|at| at.elapsed() >= Duration::from_secs(60))
+        {
+            self.disks
+                .refresh_specifics(true, DiskRefreshKind::nothing().with_storage());
+            self.disks_at = Some(now);
+        }
+        let disk = self
+            .disks
+            .iter()
+            .filter(|disk| home.starts_with(disk.mount_point()))
+            .max_by_key(|disk| disk.mount_point().as_os_str().len());
+        let activity = Activity {
+            host: Load {
+                cpu: self.system.global_cpu_usage().into(),
+                memory: self.system.used_memory(),
+                received: Some(received as f64 / seconds),
+                sent: Some(sent as f64 / seconds),
+                connections: (!cfg!(target_os = "macos"))
+                    .then(|| {
+                        sockets
+                            .as_ref()
+                            .map(|sockets| count_connections(sockets.values()))
+                    })
+                    .flatten(),
+                ..Load::default()
+            },
+            host_name: System::host_name().map(|name| name.trim_end_matches(".local").to_owned()),
+            os_version: System::long_os_version(),
+            uptime: System::uptime(),
+            cpu_model: self
+                .system
+                .cpus()
+                .first()
+                .map(|cpu| cpu.brand().trim().to_owned())
+                .unwrap_or_default(),
+            cpu_count,
+            memory_total: self.system.total_memory(),
+            disk_total: disk.map(|disk| disk.total_space()),
+            disk_available: disk.map(|disk| disk.available_space()),
+            sessions,
+        };
+        self.cpu_times = owned
+            .into_iter()
+            .filter_map(|pid| Some((pid, self.system.process(pid)?.accumulated_cpu_time())))
+            .collect();
+        self.sockets = sockets;
+        activity
+    }
+}
+
+#[tauri::command]
+async fn clear_activity<R: Runtime>(app: AppHandle<R>) {
+    let _ = tauri::async_runtime::spawn_blocking(move || {
+        if let Ok(mut sampler) = app.state::<ActivitySampler>().0.lock() {
+            *sampler = Sampler::default();
+        }
+    })
+    .await;
+}
+
+#[tauri::command]
+async fn read_activity<R: Runtime>(app: AppHandle<R>) -> Result<Activity, String> {
+    let roots: Vec<(String, Pid)> = app
+        .state::<Sessions>()
+        .0
+        .lock()
+        .map_err(|error| error.to_string())?
+        .iter()
+        .filter_map(|(id, session)| Some((id.clone(), Pid::from_u32(session.child.process_id()?))))
+        .collect();
+    tauri::async_runtime::spawn_blocking(move || {
+        let home = app.path().home_dir().map_err(|error| error.to_string())?;
+        let state = app.state::<ActivitySampler>();
+        let mut sampler = state.0.lock().map_err(|error| error.to_string())?;
+        // Speeds since a view was last open say nothing about now, so a stale reading is taken again.
+        if sampler
+            .sampled_at
+            .is_none_or(|sampled_at| sampled_at.elapsed() > Duration::from_secs(10))
+        {
+            // Linux would otherwise hold a file open for every process between readings.
+            sysinfo::set_open_files_limit(0);
+            *sampler = Sampler::default();
+            sampler.sample(&roots, &home);
+            thread::sleep(Duration::from_millis(500));
+        }
+        Ok(sampler.sample(&roots, &home))
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
 fn stop_runtime(app: &AppHandle) {
     let sessions = app
         .state::<Sessions>()
@@ -9683,6 +10245,7 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_updater::Builder::new().build())
         .manage(Sessions::default())
+        .manage(ActivitySampler::default())
         .manage(WakeLock::default())
         .manage(PendingNotification::default())
         .manage(Installer::default())
@@ -9751,6 +10314,8 @@ pub fn run() {
             remove_worktree,
             forget_worktree,
             read_usage,
+            read_activity,
+            clear_activity,
             agent_availability,
             agent_update_available,
             cancel_install,

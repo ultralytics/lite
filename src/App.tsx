@@ -8,6 +8,7 @@ import { getCurrentWindow } from "@tauri-apps/api/window";
 import type { ITerminalDimensions } from "@xterm/addon-fit";
 import type { Terminal } from "@xterm/xterm";
 import {
+  Activity,
   Archive,
   ArchiveRestore,
   ArrowDown,
@@ -58,6 +59,7 @@ import {
 } from "react";
 import { flushSync } from "react-dom";
 
+import { ActivityDialog, loadScore, SessionMetric, SidebarActivityCard, useActivity, useFrozenOrder } from "@/activity";
 import { ProviderIcon, UltralyticsLogomark } from "@/brand-icons";
 import { Badge } from "@/components/ui/badge";
 import { ActionIconButton, Button } from "@/components/ui/button";
@@ -163,6 +165,7 @@ const SESSION_VIEW_KEY = "lite.sessionView.v1";
 const REMOTE_SSH_KEY = "lite.remoteSsh.v1";
 type SessionGrouping = "none" | "repository" | "directory" | "state";
 type SessionSort = "newest" | "oldest" | "name-asc" | "name-desc" | "manual";
+type SessionView = { grouping: SessionGrouping; sort: SessionSort; activity: boolean };
 const SESSION_GROUPINGS: { value: SessionGrouping; label: string }[] = [
   { value: "none", label: "None" },
   { value: "repository", label: "Repository" },
@@ -188,27 +191,18 @@ const SESSION_SORT_LABELS: Record<SessionSort, string> = {
   manual: "Manual",
 };
 
-function loadSessionView(): { grouping: SessionGrouping; sort: SessionSort } {
+function loadSessionView(): SessionView {
   try {
-    const stored = JSON.parse(localStorage.getItem(SESSION_VIEW_KEY) ?? "{}") as {
-      grouping?: SessionGrouping;
-      sort?: SessionSort;
-    };
+    const stored = JSON.parse(localStorage.getItem(SESSION_VIEW_KEY) ?? "{}") as Partial<SessionView>;
     const grouping = SESSION_GROUPINGS.find(({ value }) => value === stored.grouping)?.value ?? "none";
     const sort = stored.sort && stored.sort in SESSION_SORT_LABELS ? stored.sort : "newest";
-    return { grouping, sort };
+    return { grouping, sort, activity: Boolean(stored.activity) };
   } catch {
-    return { grouping: "none", sort: "newest" };
+    return { grouping: "none", sort: "newest", activity: false };
   }
 }
 
-function SessionViewOptions({
-  view,
-  onChange,
-}: {
-  view: { grouping: SessionGrouping; sort: SessionSort };
-  onChange: (view: { grouping: SessionGrouping; sort: SessionSort }) => void;
-}) {
+function SessionViewOptions({ view, onChange }: { view: SessionView; onChange: (view: SessionView) => void }) {
   const label = `${SESSION_SORT_LABELS[view.sort]} · ${SESSION_GROUPINGS.find(({ value }) => value === view.grouping)?.label}`;
   const trigger = (
     <DropdownMenuTrigger
@@ -1413,6 +1407,7 @@ function SessionRow({
   renaming,
   textZoom,
   groupBounded,
+  metric,
   onSelect,
   onRename,
   onRenamingChange,
@@ -1431,11 +1426,12 @@ function SessionRow({
   renaming: boolean;
   textZoom: CSSProperties;
   groupBounded: boolean;
+  metric?: ReactNode;
   onSelect: () => void;
   onRename: (name: string) => void;
   onRenamingChange: (renaming: boolean) => void;
-  onReorder: (targetId: string, after: boolean) => void;
-  onMove: (direction: -1 | 1) => void;
+  onReorder?: (targetId: string, after: boolean) => void;
+  onMove?: (direction: -1 | 1) => void;
   onRestart?: () => void;
   onArchive?: () => void;
   onClose: () => void;
@@ -1506,6 +1502,7 @@ function SessionRow({
       drop.current = { row: archive, after: false };
       return;
     }
+    if (!onReorder) return clearDrop();
     // Reordering stays on the same side of the archive boundary.
     const rows = [
       ...((groupBounded ? pointer.row.parentElement : list)?.querySelectorAll<HTMLElement>(
@@ -1611,7 +1608,7 @@ function SessionRow({
         const after = drop.current?.after;
         clearDrag(pointer.row);
         if (dragging.current && archiving) onArchive?.();
-        if (dragging.current && targetId && after !== undefined) onReorder(targetId, after);
+        if (dragging.current && targetId && after !== undefined) onReorder?.(targetId, after);
         window.setTimeout(() => {
           dragging.current = false;
         });
@@ -1670,13 +1667,13 @@ function SessionRow({
               className="size-4 rounded-sm opacity-0 transition-opacity group-hover/title:opacity-100 focus-visible:opacity-100"
               tooltip="Rename"
               aria-label={`Rename ${session.name}`}
-              aria-keyshortcuts="Alt+ArrowUp Alt+ArrowDown"
+              aria-keyshortcuts={onMove && "Alt+ArrowUp Alt+ArrowDown"}
               onClick={(event) => {
                 event.stopPropagation();
                 onRenamingChange(true);
               }}
               onKeyDown={(event) => {
-                if (!event.altKey || (event.key !== "ArrowUp" && event.key !== "ArrowDown")) return;
+                if (!onMove || !event.altKey || (event.key !== "ArrowUp" && event.key !== "ArrowDown")) return;
                 event.preventDefault();
                 onMove(event.key === "ArrowUp" ? -1 : 1);
               }}
@@ -1693,6 +1690,7 @@ function SessionRow({
           </div>
         </div>
       )}
+      {!renaming && metric}
       {/* Narrow rows trade the path for actions so the title never moves out from under the pointer. */}
       {!renaming && (
         <ItemActions
@@ -1792,6 +1790,7 @@ function App() {
   const terminalMenu = useRef<TerminalMenu>(null);
   // A sign-in tab temporarily hides the dialog without discarding its draft or directory grant.
   const [draft, setDraft] = useState<{ choice?: string; path?: string; login?: string; auth?: ProviderAuth[] }>();
+  const [activityOpen, setActivityOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState<boolean | string>(false);
   // A tab asked for from elsewhere, such as the new-session dialog's key setup; otherwise Settings opens on its first.
   const [settingsTab, setSettingsTab] = useState<string>();
@@ -1952,6 +1951,26 @@ function App() {
     () => groupSessions(sortSessions(visible, sessionView.sort), sessionView.grouping, attentionIds, working),
     [attentionIds, sessionView.grouping, sessionView.sort, visible, working],
   );
+  // Activity ranks each group by the picked resource; manual order waits until it is off again.
+  const sidebarActivity = sessionView.activity && !shut.sidebar;
+  const { snapshot, resource } = useActivity(sidebarActivity);
+  const loads = new Map(snapshot?.sessions.map((load) => [load.id, load]));
+  const loadOf = ({ id, running }: Session) => (running ? loads.get(id) : undefined);
+  const score = (session: Session) => {
+    const load = loadOf(session);
+    return load ? loadScore(load, resource) : -1;
+  };
+  const rankedGroups = snapshot
+    ? listedGroups.map((group) => ({
+        ...group,
+        sessions: [...group.sessions].sort((left, right) => score(right) - score(left)),
+      }))
+    : listedGroups;
+  const { arrange, handlers: freezeHandlers } = useFrozenOrder(
+    sidebarActivity ? resource : "",
+    rankedGroups.flatMap(({ sessions }) => sessions.map(({ id }) => id)),
+  );
+  const renderedGroups = rankedGroups.map((group) => ({ ...group, sessions: arrange(group.sessions) }));
   const selectedGroupKey = selected
     ? `${sessionView.grouping}:${sessionGroupKey(selected, sessionView.grouping, attentionIds, working)}`
     : "";
@@ -1966,7 +1985,7 @@ function App() {
   }, [selectedGroupKey]);
   // The archive is left out of what the number and cycling shortcuts count, since reaching an archived
   // row brings it back.
-  const displayed = listedGroups.flatMap((group) =>
+  const displayed = renderedGroups.flatMap((group) =>
     group.key !== "archived" && (query.trim() || !collapsedGroups.has(group.key)) ? group.sessions : [],
   );
   // Keep the current session first. Restoring a background session does not count as visiting it.
@@ -1982,6 +2001,11 @@ function App() {
   switcherSessions.push(...remaining.values());
   recentSessions.current = switcherSessions.map((session) => session.id);
   visibleRef.current = shut.sidebar ? active : displayed;
+  const changeSessionView = (view: SessionView) => {
+    localStorage.setItem(SESSION_VIEW_KEY, JSON.stringify(view));
+    if (view.grouping !== sessionView.grouping) setCollapsedGroups(new Set(["archived"]));
+    setSessionView(view);
+  };
   sessionsRef.current = sessions;
   shellAgentsRef.current = shellAgents;
   workingRef.current = working;
@@ -3506,6 +3530,14 @@ function App() {
               </Button>
             ) : null}
             <div className="mr-3 ml-2 flex shrink-0 items-center gap-0.5 pl-2">
+              <ActionIconButton
+                size="icon-sm"
+                tooltip="Activity"
+                aria-label="Activity"
+                onClick={() => setActivityOpen(true)}
+              >
+                <Activity />
+              </ActionIconButton>
               <Tooltip>
                 <TooltipTrigger
                   render={
@@ -3624,7 +3656,8 @@ function App() {
                       <SearchInput
                         inputRef={sessionSearch}
                         value={query}
-                        placeholder="Search sessions"
+                        placeholder="Search"
+                        ariaLabel="Search sessions"
                         onChange={setQuery}
                         className="min-w-0 flex-1 @max-[15.5rem]/sessions:basis-full"
                       />
@@ -3637,14 +3670,17 @@ function App() {
                       >
                         <Plus />
                       </ActionIconButton>
-                      <SessionViewOptions
-                        view={sessionView}
-                        onChange={(view) => {
-                          localStorage.setItem(SESSION_VIEW_KEY, JSON.stringify(view));
-                          if (view.grouping !== sessionView.grouping) setCollapsedGroups(new Set(["archived"]));
-                          setSessionView(view);
-                        }}
-                      />
+                      <ActionIconButton
+                        size="icon-sm"
+                        tooltip={sessionView.activity ? "Hide activity" : "Show activity"}
+                        aria-label="Sidebar activity"
+                        aria-pressed={sessionView.activity}
+                        className="aria-pressed:bg-sidebar-accent aria-pressed:text-sidebar-accent-foreground"
+                        onClick={() => changeSessionView({ ...sessionView, activity: !sessionView.activity })}
+                      >
+                        <Activity />
+                      </ActionIconButton>
+                      <SessionViewOptions view={sessionView} onChange={changeSessionView} />
                       <ActionIconButton
                         size="icon-sm"
                         tooltip="Collapse sessions"
@@ -3655,7 +3691,8 @@ function App() {
                         <ChevronLeft />
                       </ActionIconButton>
                     </div>
-                    <ScrollArea className="min-h-0 flex-1">
+                    {sidebarActivity ? <SidebarActivityCard snapshot={snapshot} resource={resource} /> : null}
+                    <ScrollArea className="min-h-0 flex-1" {...freezeHandlers}>
                       {/* Clipped so a dragged row's transform never lengthens what edge scrolling can reach. */}
                       <div className="flex min-h-full flex-col space-y-0.5 overflow-clip px-2 pb-2" data-session-list>
                         {query && !visible.length ? (
@@ -3663,7 +3700,7 @@ function App() {
                             No session matches “{query}”.
                           </p>
                         ) : null}
-                        {listedGroups.map((group) => {
+                        {renderedGroups.map((group) => {
                           const archive = group.key === "archived";
                           const open = Boolean(query.trim()) || !collapsedGroups.has(group.key);
                           return (
@@ -3735,6 +3772,9 @@ function App() {
                                       renaming={renamingId === session.id}
                                       textZoom={sidebarZoom}
                                       groupBounded={sessionView.grouping === "state"}
+                                      metric={
+                                        <SessionMetric load={loadOf(session)} resource={resource} style={sidebarZoom} />
+                                      }
                                       onSelect={() => openRef.current(session)}
                                       onRename={(name) =>
                                         setSessions((current) =>
@@ -3744,13 +3784,15 @@ function App() {
                                         )
                                       }
                                       onRenamingChange={(renaming) => setRenamingId(renaming ? session.id : "")}
-                                      onReorder={(targetId, after) => reorderSession(session.id, targetId, after)}
-                                      onMove={(direction) => {
-                                        const rows = archive ? group.sessions : displayed;
-                                        const index = rows.findIndex((item) => item.id === session.id);
-                                        const target = rows[index + direction];
-                                        if (target) reorderSession(session.id, target.id, direction > 0);
-                                      }}
+                                      {...(!sidebarActivity && {
+                                        onReorder: (targetId, after) => reorderSession(session.id, targetId, after),
+                                        onMove: (direction) => {
+                                          const rows = archive ? group.sessions : displayed;
+                                          const index = rows.findIndex((item) => item.id === session.id);
+                                          const target = rows[index + direction];
+                                          if (target) reorderSession(session.id, target.id, direction > 0);
+                                        },
+                                      })}
                                       onRestart={archive ? undefined : () => void restartSession(session)}
                                       onArchive={archive || session.mode ? undefined : () => archiveSession(session)}
                                       onClose={() => closeSession(session)}
@@ -4369,11 +4411,22 @@ function App() {
                 label: theme === "dark" ? "Switch to light theme" : "Switch to dark theme",
                 run: () => setTheme(theme === "dark" ? "light" : "dark"),
               },
+              { id: "activity", label: "Open activity", run: () => setActivityOpen(true) },
               { id: "settings", label: "Open settings", shortcut: "settings", run: () => setSettingsOpen(true) },
               { id: "check-updates", label: "Check for updates", run: () => void checkForUpdates() },
             ]}
             onOpenChange={setSessionSwitcherOpen}
             onSelect={(session) => openRef.current(session)}
+          />
+          <ActivityDialog
+            open={activityOpen}
+            onOpenChange={setActivityOpen}
+            sessions={active}
+            selectedId={selectedId}
+            onSelectSession={(session) => {
+              setActivityOpen(false);
+              openRef.current(session);
+            }}
           />
           <SettingsDialog
             open={settingsOpen === true}

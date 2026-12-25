@@ -39,8 +39,9 @@ Lite is a fast, local workspace for [Claude Code](https://code.claude.com/docs/e
 - Or save API keys for supported providers in Lite and skip their sign-in flows entirely
 - Browse files on demand with language icons, then edit them with automatic saving, search, replace, multi-cursor, and clickable Git change bars
 - Preview rendered Markdown safely alongside source files
-- See the active Git branch, worktree, and changed files
-- Inspect per-session context and provider usage reported by Claude, Codex, Antigravity, or Kimi Code
+- See the active Git branch, worktree, changed files, and PR CI check status
+- Inspect per-session context, provider usage (Claude, Codex, Antigravity, Kimi Code), and live CPU, memory, disk, network, and connection load
+- Open the Activity view (top bar or left sidebar) to compare live host hardware and per-session load across all running sessions
 - Install signed updates from inside Lite
 - Switch between light and dark themes, terminal and code preview included
 - Rebind any keyboard shortcut from Settings
