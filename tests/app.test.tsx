@@ -181,15 +181,21 @@ describe("app", () => {
     ipc.github_items = ({ urls }) =>
       (urls as string[]).map((url) => {
         const pull = url.includes("/pull/");
+        const failing = url.endsWith("/301");
         return {
           url,
           title: pull ? "Speed up startup" : "Crash on resume",
-          state: pull ? "merged" : "open",
+          state: pull ? (failing ? "open" : "merged") : "open",
           occurredAt: new Date(Date.now() - 3600000).toISOString(),
           updatedAt: null,
           additions: pull ? 12 : null,
           deletions: pull ? 3 : null,
           headBranch: null,
+          checks: pull
+            ? failing
+              ? { state: "failure", passed: 8, failed: 1, pending: 1, total: 10 }
+              : { state: "success", passed: 10, failed: 0, pending: 0, total: 10 }
+            : null,
         };
       });
     ipc.git_diff = ({ path }) =>
@@ -200,15 +206,29 @@ describe("app", () => {
     await click(button("Git"));
     await waitFor(() => panel().includes("Speed up startup"), "the pull request");
     expect(await recorded("github_items", from)).toMatchObject({ urls: expect.arrayContaining([pull]) });
-    for (const shown of ["Uncommitted changes", "2 to push", "Crash on resume", "#300 · merged", "1 open"])
+    for (const shown of ["Uncommitted changes", "2 to push", "Crash on resume", "#300 · merged", "10/10", "1 open"])
       expect(panel()).toContain(shown);
     // A working agent redraws without pause, and a link it prints mid-turn still reaches the open panel
     await hurry(async () => {
       const working = setInterval(() => void print("\r"), 2);
       await print("https://github.com/ultralytics/lite/pull/301\r\n", "pull/301");
-      await waitFor(() => panel().includes("#301 · merged"), "the pull request printed mid-turn");
+      await waitFor(
+        () => panel().includes("#301 · opened") && panel().includes("8/10"),
+        "the pull request printed mid-turn",
+      );
       clearInterval(working);
     });
+    // Switching away and back reuses cached answers without calling GitHub again until Refresh is clicked
+    const githubCallsBeforeSwitch = calls.filter(([cmd]) => cmd === "github_items").length;
+    await click(button("Usage"));
+    await click(button("Git"));
+    await settle(20);
+    expect(calls.filter(([cmd]) => cmd === "github_items").length).toBe(githubCallsBeforeSwitch);
+    await click(button("Refresh"));
+    await waitFor(
+      () => calls.filter(([cmd]) => cmd === "github_items").length > githubCallsBeforeSwitch,
+      "Refresh to bypass cached GitHub answers",
+    );
     await click(document.querySelector(`button[data-context-url="${pull}"]`));
     expect(calls.findLast(([cmd]) => cmd === "open_url")?.[1]).toEqual({ url: pull });
     await click(button("View diff for src/app.ts"));
@@ -848,6 +868,150 @@ describe("app", () => {
     await waitFor(() => settings().includes("You have the latest version of Lite."), "the current state");
     await click(byText("Done"));
     await waitFor(() => !dialog(), "the dialog to close");
+  });
+
+  test("activity surfaces show per-session resources in Usage, sidebar toggle, and header dialog, and stay quiet when closed", async () => {
+    const activeIds = [
+      ...document.querySelectorAll<HTMLElement>('[data-slot="item"][data-context-session]:not([data-archived])'),
+    ]
+      .map((item) => item.dataset.contextSession ?? "")
+      .filter((id) => Boolean(row(id)?.querySelector('button[aria-label^="Archive"]')));
+    const [firstId, secondId] = activeIds;
+    expect(firstId && secondId).toBeTruthy();
+
+    const GiB = 1024 ** 3;
+    ipc.read_activity = () => ({
+      host: {
+        cpu: 43,
+        memory: Math.round(21.4 * GiB),
+        diskRead: 3_200_000,
+        diskWritten: 41_000_000,
+        received: 6_100_000,
+        sent: 400_000,
+        connections: { established: 81, pending: 3, total: 84 },
+      },
+      hostName: "MacBook-Pro",
+      osVersion: "macOS 15.4",
+      uptime: 4 * 86400 + 12 * 3600,
+      cpuModel: "Apple M4 Pro",
+      cpuCount: 12,
+      memoryTotal: 36 * GiB,
+      diskTotal: 994_000_000_000,
+      diskAvailable: 356_000_000_000,
+      sessions: [
+        {
+          id: firstId,
+          cpu: 24,
+          memory: 3 * GiB,
+          diskRead: 0,
+          diskWritten: 41_000_000,
+          received: 50_000,
+          sent: 20_000,
+          connections: { established: 2, pending: 0, total: 2 },
+          processes: [
+            {
+              pid: 101,
+              command: "rustc --crate-name lite_lib",
+              cpu: 19,
+              memory: 2 * GiB,
+              diskRead: 0,
+              diskWritten: 41_000_000,
+              received: 0,
+              sent: 0,
+              connections: { established: 0, pending: 0, total: 0 },
+            },
+          ],
+        },
+        {
+          id: secondId,
+          cpu: 6,
+          memory: GiB,
+          diskRead: 0,
+          diskWritten: 0,
+          received: 5_800_000,
+          sent: 300_000,
+          connections: { established: 10, pending: 2, total: 12 },
+          processes: [
+            {
+              pid: 202,
+              command: "python3 drain_history.py",
+              cpu: 5,
+              memory: 400 * 1024 ** 2,
+              diskRead: 0,
+              diskWritten: 0,
+              received: 5_800_000,
+              sent: 300_000,
+              connections: { established: 10, pending: 2, total: 12 },
+            },
+          ],
+        },
+      ],
+    });
+
+    // 1. Session-scoped Resources inside the Usage tab
+    await click(row(firstId));
+    await click(button("Usage"));
+    await waitFor(
+      () => panel().includes("Resources") && panel().includes("rustc --crate-name lite_lib"),
+      "session resources in Usage",
+    );
+    expect(panel()).toContain("3.0 / 36 GB");
+    expect(panel()).toContain("Apple M4 Pro");
+    expect(panel()).not.toContain("python3 drain_history.py");
+    await click(button("Git"));
+
+    // 2. Left-sidebar Activity toggle: compact 2x2 host card + ranked rows with inline values
+    const sidebarOrder = () =>
+      [...document.querySelectorAll<HTMLElement>('[data-slot="item"][data-context-session]:not([data-archived])')]
+        .map((item) => item.dataset.contextSession ?? "")
+        .filter((id) => id === firstId || id === secondId);
+    await click(button("Sidebar activity"));
+    await waitFor(
+      () =>
+        document
+          .querySelector('aside[aria-label="Sessions"] [aria-label="Host activity"]')
+          ?.textContent?.includes("43%"),
+      "sidebar activity card",
+    );
+    expect(sidebarOrder()).toEqual([firstId, secondId]);
+    expect(row(firstId)?.textContent).toContain("24%");
+    await click(document.querySelector<HTMLElement>('aside[aria-label="Sessions"] button[aria-label^="Network:"]'));
+    await waitFor(() => sidebarOrder()[0] === secondId, "sidebar ranking by network");
+    expect(row(secondId)?.textContent).toContain("6.1 MB/s");
+    await click(button("Sidebar activity"));
+    await waitFor(
+      () => !document.querySelector('aside[aria-label="Sessions"] [aria-label="Host activity"]'),
+      "sidebar activity card to close",
+    );
+
+    // 3. Top-right Activity dialog: wide 2x2 host card + multi-column table + click session to open
+    await click(button("Activity"));
+    await waitFor(() => dialog()?.textContent?.includes("84 connections, 3 connecting"), "the activity dialog");
+    expect(dialog()?.textContent).toContain("Apple M4 Pro");
+    expect(dialog()?.textContent).toContain("21 / 36 GB");
+    expect(dialog()?.textContent).toContain("15 GB available");
+    expect(dialog()?.textContent).toContain("356 GB available");
+    expect(dialog()?.textContent).toContain("MacBook-Pro · macOS 15.4 · up 4d 12h");
+    expect(dialog()?.textContent).toContain("12 (2…)");
+    await click(dialog()?.querySelector<HTMLElement>('button[aria-label^="Show processes"]'));
+    await waitFor(() => dialog()?.textContent?.includes("python3 drain_history.py"), "the expanded process list");
+    const targetName = row(secondId)?.querySelector("[data-session-title]")?.textContent ?? "";
+    const sessionButton = [...(dialog()?.querySelectorAll<HTMLButtonElement>("fieldset button") ?? [])].find((btn) =>
+      btn.textContent?.includes(targetName),
+    );
+    await click(sessionButton);
+    await waitFor(() => !dialog(), "the activity dialog to close");
+    await waitFor(
+      () => row(secondId)?.querySelector("button[data-session-title]")?.getAttribute("aria-current") === "true",
+      "switching to the clicked session",
+    );
+
+    // Zero polling once every Activity surface is closed
+    const readsAfterClose = calls.filter(([cmd]) => cmd === "read_activity").length;
+    await hurry(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 2500));
+    });
+    expect(calls.filter(([cmd]) => cmd === "read_activity").length).toBe(readsAfterClose);
   });
 
   test("dragging reorders and archives sessions, and Close all stops and cleans up the rest", async () => {

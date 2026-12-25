@@ -367,7 +367,7 @@ case "${0##*/} $*" in
     ln -s "$HOME/.codex/app-server-control/app-server-control.sock" "${3#unix://}" && exec sleep 60 ;;
 "codex debug models --bundled") echo '{"models":[{"slug":"gpt-5.5","display_name":"GPT-5.5"}]}' ;;
 "gh api graphql "*issueOrPullRequest*)
-    echo '{"data":{"q0":{"issueOrPullRequest":{"__typename":"PullRequest","state":"MERGED","headRefName":"fix","isCrossRepository":false}}},"errors":[{"type":"NOT_FOUND","path":["q1"]}]}' ;;
+    echo '{"data":{"r0":{"q0":{"__typename":"PullRequest","state":"MERGED","headRefName":"fix","isCrossRepository":false,"commits":{"nodes":[{"commit":{"statusCheckRollup":{"state":"SUCCESS","contexts":{"checkRunCountsByState":[{"state":"SUCCESS","count":5},{"state":"SKIPPED","count":1}],"statusContextCountsByState":[{"state":"SUCCESS","count":5}]}}}}]}}}},"errors":[{"type":"NOT_FOUND","path":["r1"]}]}' ;;
 "gh api graphql "*) echo '{"data":{"viewer":{"repositories":{"nodes":[{"name":"lite","owner":{"login":"ultralytics"}}]}}}}' ;;
 "gh repo clone "*) git init -q "$4" && git -C "$4" remote add origin "https://github.com/$3" ;;
 *) echo "${0##*/} $*" >> "$HOME/calls"; printf '%s' "${0##*/}"; printf ' [%s]' "$@"; echo; env | grep -E '^[A-Z_]+_(HOME|DIR|KEY|STORAGE)='; echo ran; read -r _ || true ;;
@@ -513,6 +513,7 @@ impl Workspace {
             .manage(Roots::default())
             .manage(FileBrowserSettings::default())
             .manage(Sessions::default())
+            .manage(ActivitySampler::default())
             .manage(ProviderSessions::default())
             .manage(Installer::default())
             .build(context)
@@ -1063,6 +1064,20 @@ fn terminal_sessions_run_reattach_watch_agents_and_exit() {
     workspace.type_text(&id, "printf 're%s' attached\r");
     second.wait_for("reattached");
     assert!(!first.text().contains("reattached"));
+
+    let activity = block_on(read_activity(workspace.handle())).unwrap();
+    assert!(activity.cpu_count >= 1);
+    assert!(activity.cpu_model.as_deref().is_some_and(|s| !s.is_empty()));
+    assert!(activity.memory_total > 0);
+    assert!(activity.host.memory <= activity.memory_total);
+    assert!(activity.disk_total.is_some_and(|total| total > 0));
+    assert!(activity.disk_available <= activity.disk_total);
+    let measured = activity
+        .sessions
+        .iter()
+        .find(|session| session.id == id)
+        .expect("running session is measured");
+    assert!(!measured.processes.is_empty());
 
     // Only the current run may record the conversation an Antigravity title names
     let conversation = uuid::Uuid::new_v4().to_string();
@@ -2010,7 +2025,8 @@ fn github_items_repositories_and_clones_come_through_gh() {
     assert_eq!(
         items,
         serde_json::json!([{ "url": urls[0], "title": null, "state": "merged", "occurredAt": null,
-        "updatedAt": null, "additions": null, "deletions": null, "headBranch": "fix" }])
+        "updatedAt": null, "additions": null, "deletions": null, "headBranch": "fix",
+        "checks": { "state": "success", "passed": 10, "failed": 0, "pending": 0, "total": 10 } }])
     );
 
     workspace.commit();
@@ -2042,4 +2058,72 @@ fn github_items_repositories_and_clones_come_through_gh() {
     assert_eq!(clone("ultralytics"), Ok(path.clone()));
     assert_eq!(clone("ultralytics"), Ok(path));
     assert!(clone("someone").is_err());
+}
+
+#[test]
+fn activity_parsers_attribute_connections_and_bytes() {
+    let nettop = "\
+,state,bytes_in,bytes_out,
+2.1.357.73761,,1024,2048,
+tcp4 192.168.3.79:51461<->160.79.104.10:443,Established,1024,2048,
+tcp4 192.168.3.79:56510<->192.0.2.1:80,SynSent,0,0,
+tcp4 192.168.3.79:56431<->184.193.43.18:443,CloseWait,100,50,
+tcp4 192.168.3.79:55500<->184.193.43.18:443,TimeWait,100,50,
+tcp4 *:8080<->*:*,Listen,0,0,
+Slack Helper.47365,,500,600,
+udp4 *:5353<->*:*, ,500,600,
+";
+    let mac = parse_nettop_output(nettop);
+    assert_eq!(
+        (
+            mac.host_connections.established,
+            mac.host_connections.pending,
+            mac.host_connections.total,
+        ),
+        (1, 1, 3)
+    );
+    let claude = mac.by_pid_connections.get(&73761).unwrap();
+    assert_eq!(
+        (claude.established, claude.pending, claude.total),
+        (1, 1, 3)
+    );
+    let mac_socks = mac.by_socket_bytes.as_ref().unwrap();
+    assert_eq!(
+        mac_socks.get("tcp4 192.168.3.79:51461<->160.79.104.10:443"),
+        Some(&(73761, 1024, 2048))
+    );
+    assert_eq!(
+        mac_socks.get("47365:udp4 *:5353<->*:*"),
+        Some(&(47365, 500, 600))
+    );
+
+    let ss = "\
+ESTAB 0 0 192.168.1.10:52344 160.79.104.10:443 users:((\"claude\",pid=1234,fd=14)) cubic bytes_sent:4000 bytes_received:9000
+SYN-SENT 0 1 192.168.1.10:52350 192.0.2.1:80 users:((\"claude\",pid=1234,fd=15))
+ESTAB 0 0 192.168.1.10:52360 1.1.1.1:443 users:((\"node\",pid=5678,fd=9))
+\t cubic bytes_acked:700 bytes_received:300
+ESTAB 0 0 127.0.0.1:50000 127.0.0.1:8080 users:((\"node\",pid=5678,fd=10)) cubic bytes_sent:9999 bytes_received:9999
+LISTEN 0 128 127.0.0.1:8080 0.0.0.0:* users:((\"node\",pid=5678,fd=8))
+TIME-WAIT 0 0 192.168.1.10:52361 1.1.1.1:443
+";
+    let linux = parse_ss_output(ss);
+    assert_eq!(
+        (
+            linux.host_connections.established,
+            linux.host_connections.pending,
+            linux.host_connections.total,
+        ),
+        (2, 1, 3)
+    );
+    let c = linux.by_pid_connections.get(&1234).unwrap();
+    assert_eq!((c.established, c.pending, c.total), (1, 1, 2));
+    let socks = linux.by_socket_bytes.as_ref().unwrap();
+    assert_eq!(
+        socks.get("192.168.1.10:52344<->160.79.104.10:443"),
+        Some(&(1234, 9000, 4000))
+    );
+    assert_eq!(
+        socks.get("192.168.1.10:52360<->1.1.1.1:443"),
+        Some(&(5678, 300, 700))
+    );
 }

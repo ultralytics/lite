@@ -2010,7 +2010,7 @@ checksum = "32a66949e030da00e8c7d4434b251670a91556f4144941d37452769c25d58a53"
 
 [[package]]
 name = "lite"
-version = "0.1.36"
+version = "0.1.37"
 dependencies = [
  "atomicwrites",
  "block2",

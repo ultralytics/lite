@@ -4,6 +4,7 @@
 
 import { Progress as ProgressPrimitive } from "@base-ui/react/progress";
 
+import { SEMANTIC_PROGRESS_CLASSES, type SemanticTone } from "@/lib/semantic-styles";
 import { cn } from "@/lib/utils";
 
 function Progress({ className, children, value, ...props }: ProgressPrimitive.Root.Props) {
@@ -65,4 +66,11 @@ function ProgressValue({ className, ...props }: ProgressPrimitive.Value.Props) {
   );
 }
 
-export { Progress, ProgressLabel, ProgressValue };
+// Capacity gets more urgent as it is spent; all consumers share these tones with status badges.
+function Meter({ label, value, className }: { label: string; value: number; className?: string }) {
+  const bounded = Math.max(0, Math.min(100, value));
+  const tone: SemanticTone = bounded >= 90 ? "error" : bounded >= 75 ? "warning" : "success";
+  return <Progress value={bounded} aria-label={label} className={cn(SEMANTIC_PROGRESS_CLASSES[tone], className)} />;
+}
+
+export { Meter, Progress, ProgressLabel, ProgressValue };
