@@ -205,6 +205,7 @@ pub(crate) struct AdapterState {
     ready: bool,
     codex_models_ready: bool,
     codex_thread_ready: bool,
+    codex_reasoning_streamed: bool,
 }
 
 impl AdapterState {
@@ -346,7 +347,11 @@ fn text_from_blocks(value: &Value) -> (Option<String>, Vec<ChatEvent>) {
     let (mut parts, mut images) = (Vec::new(), Vec::new());
     if let Some(text) = value.as_str().filter(|s| !s.is_empty()) {
         parts.push(text.to_owned());
-    } else if let Some(blocks) = value.as_array() {
+    } else if let Some(blocks) = value
+        .as_array()
+        .map(Vec::as_slice)
+        .or_else(|| value.is_object().then(|| std::slice::from_ref(value)))
+    {
         for block in blocks {
             match block["type"].as_str() {
                 Some("image") => images.extend(image_from_block(block)),
@@ -354,6 +359,14 @@ fn text_from_blocks(value: &Value) -> (Option<String>, Vec<ChatEvent>) {
                     let (t, imgs) = text_from_blocks(&block["content"]);
                     parts.extend(t);
                     images.extend(imgs);
+                }
+                Some("diff") => {
+                    parts.extend(
+                        pstr(block, "/patch/text")
+                            .or_else(|| block["newText"].as_str())
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_owned),
+                    );
                 }
                 _ => parts.extend(
                     block["text"]
@@ -506,9 +519,17 @@ fn parse_claude(state: &mut AdapterState, msg: &Value) -> ParseOut {
                     && let Some(id) = b["id"].as_str()
                 {
                     let name = b["name"].as_str().unwrap_or("Tool");
-                    let summary = pstr(b, "/input/command")
-                        .or_else(|| pstr(b, "/input/file_path"))
-                        .or_else(|| pstr(b, "/input/path"));
+                    let input = &b["input"];
+                    let summary = [
+                        "command",
+                        "file_path",
+                        "path",
+                        "pattern",
+                        "query",
+                        "description",
+                    ]
+                    .into_iter()
+                    .find_map(|key| input[key].as_str().filter(|s| !s.is_empty()));
                     let title = summary.map_or_else(|| name.into(), |s| format!("{name}: {s}"));
                     events.push(ChatEvent::Tool {
                         id: id.into(),
@@ -581,6 +602,18 @@ fn parse_claude(state: &mut AdapterState, msg: &Value) -> ParseOut {
     (events, Vec::new(), discovered)
 }
 
+fn codex_command_title(cmd: &str) -> String {
+    if let Ok(parts) = shell_words::split(cmd)
+        && let [shell, flag, inner] = parts.as_slice()
+        && matches!(flag.as_str(), "-lc" | "-c")
+        && let Some(name) = Path::new(shell).file_name().and_then(|n| n.to_str())
+        && matches!(name, "sh" | "bash" | "zsh" | "fish" | "dash" | "ksh")
+    {
+        return format!("Shell: {inner}");
+    }
+    cmd.into()
+}
+
 fn codex_item_event(item: &Value, completed: bool) -> Option<ChatEvent> {
     let id = item["id"].as_str()?;
     let failed = item["status"] == "failed" || item["exitCode"].as_i64().is_some_and(|c| c != 0);
@@ -594,7 +627,7 @@ fn codex_item_event(item: &Value, completed: bool) -> Option<ChatEvent> {
     match item["type"].as_str()? {
         "commandExecution" => Some(ChatEvent::Tool {
             id: id.into(),
-            title: item["command"].as_str().unwrap_or("Command").into(),
+            title: codex_command_title(item["command"].as_str().unwrap_or("Command")),
             input: item["cwd"].as_str().map(str::to_owned),
             output: item["aggregatedOutput"]
                 .as_str()
@@ -602,6 +635,17 @@ fn codex_item_event(item: &Value, completed: bool) -> Option<ChatEvent> {
             append: false,
             status,
         }),
+        "webSearch" => {
+            let query = item["query"].as_str().filter(|s| !s.is_empty());
+            Some(ChatEvent::Tool {
+                id: id.into(),
+                title: query.map_or_else(|| "Web search".into(), |q| format!("Web search: {q}")),
+                input: None,
+                output: None,
+                append: false,
+                status,
+            })
+        }
         "fileChange" => {
             let paths = item["changes"]
                 .as_array()
@@ -687,11 +731,52 @@ fn parse_codex(state: &mut AdapterState, msg: &Value) -> ParseOut {
         match method {
             "turn/started" => state.active_turn_id = pstr(params, "/turn/id").map(str::to_owned),
             "item/agentMessage/delta" => events.extend(delta("text", params["delta"].as_str())),
-            "item/reasoning/summaryTextDelta" | "item/reasoning/textDelta" => {
-                events.extend(delta("thinking", params["delta"].as_str()));
+            "item/reasoning/summaryPartAdded" => {
+                if state.codex_reasoning_streamed
+                    && params["summaryIndex"].as_u64().is_some_and(|i| i > 0)
+                {
+                    events.push(ChatEvent::Delta {
+                        kind: "thinking",
+                        text: "\n\n".into(),
+                    });
+                }
             }
-            "item/started" => events.extend(codex_item_event(&params["item"], false)),
-            "item/completed" => events.extend(codex_item_event(&params["item"], true)),
+            "item/reasoning/summaryTextDelta" | "item/reasoning/textDelta" => {
+                if let Some(ev) = delta("thinking", params["delta"].as_str()) {
+                    state.codex_reasoning_streamed = true;
+                    events.push(ev);
+                }
+            }
+            "item/started" => {
+                if params["item"]["type"] == "reasoning" {
+                    state.codex_reasoning_streamed = false;
+                } else {
+                    events.extend(codex_item_event(&params["item"], false));
+                }
+            }
+            "item/completed" => {
+                let item = &params["item"];
+                if item["type"] == "reasoning" {
+                    let streamed = std::mem::take(&mut state.codex_reasoning_streamed);
+                    if !streamed
+                        && let Some(text) = ["summary", "content"].into_iter().find_map(|key| {
+                            let parts: Vec<&str> = item[key]
+                                .as_array()?
+                                .iter()
+                                .filter_map(|v| v.as_str().filter(|s| !s.is_empty()))
+                                .collect();
+                            (!parts.is_empty()).then(|| parts.join("\n\n"))
+                        })
+                    {
+                        events.push(ChatEvent::Delta {
+                            kind: "thinking",
+                            text,
+                        });
+                    }
+                } else {
+                    events.extend(codex_item_event(item, true));
+                }
+            }
             "item/commandExecution/outputDelta" => {
                 if let (Some(id), Some(out)) = (params["itemId"].as_str(), params["delta"].as_str())
                     && !out.is_empty()
@@ -708,6 +793,7 @@ fn parse_codex(state: &mut AdapterState, msg: &Value) -> ParseOut {
             }
             "turn/completed" => {
                 state.active_turn_id = None;
+                state.codex_reasoning_streamed = false;
                 state.pending_approvals.clear();
                 let error = (pstr(params, "/turn/status") == Some("failed")).then(|| {
                     pstr(params, "/turn/error/message")
@@ -856,29 +942,44 @@ fn parse_acp(state: &mut AdapterState, msg: &Value) -> ParseOut {
                 Some("agent_message_chunk") => {
                     events.extend(delta("text", pstr(u, "/content/text")))
                 }
-                Some("tool_call" | "tool_call_update") => {
+                Some(kind @ ("tool_call_content_chunk" | "tool_call" | "tool_call_update")) => {
                     if let Some(id) = u["toolCallId"].as_str() {
+                        let append = kind == "tool_call_content_chunk";
                         let (mut output, images) = text_from_blocks(&u["content"]);
-                        output = output
-                            .or_else(|| json_str(&u["rawOutput"]))
-                            .map(|o| tail_utf8(&o, MAX_TOOL_OUTPUT_BYTES));
-                        let status = match u["status"].as_str() {
-                            Some("completed") => "done",
-                            Some("failed" | "error") => "error",
-                            _ => "running",
-                        };
-                        events.push(ChatEvent::Tool {
-                            id: id.into(),
-                            title: u["title"]
-                                .as_str()
-                                .or_else(|| u["name"].as_str())
-                                .unwrap_or_default()
-                                .into(),
-                            input: json_str(&u["rawInput"]).or_else(|| json_str(&u["args"])),
-                            output,
-                            append: false,
-                            status,
-                        });
+                        if !append {
+                            output = output.or_else(|| json_str(&u["rawOutput"]));
+                        }
+                        if !append || output.is_some() {
+                            let status = if append {
+                                "running"
+                            } else {
+                                match u["status"].as_str() {
+                                    Some("completed") => "done",
+                                    Some("failed" | "error") => "error",
+                                    _ => "running",
+                                }
+                            };
+                            events.push(ChatEvent::Tool {
+                                id: id.into(),
+                                title: if append {
+                                    String::new()
+                                } else {
+                                    u["title"]
+                                        .as_str()
+                                        .or_else(|| u["name"].as_str())
+                                        .unwrap_or_default()
+                                        .into()
+                                },
+                                input: (!append)
+                                    .then(|| {
+                                        json_str(&u["rawInput"]).or_else(|| json_str(&u["args"]))
+                                    })
+                                    .flatten(),
+                                output: output.map(|o| tail_utf8(&o, MAX_TOOL_OUTPUT_BYTES)),
+                                append,
+                                status,
+                            });
+                        }
                         events.extend(images);
                     }
                 }
@@ -1140,6 +1241,9 @@ fn build_chat_command<R: Runtime>(
                 "--settings",
                 r#"{"showThinkingSummaries":true}"#,
             ]);
+            if !has_flag(&["--thinking-display"]) {
+                command.arg("--thinking-display=summarized");
+            }
             match resume_id {
                 Some(id) => command.args(["--resume", id]),
                 None => command.args([
@@ -1525,7 +1629,7 @@ pub async fn chat_send<R: Runtime>(
                     }
                     input.extend(temp_paths.iter().map(|p| json!({"type":"localImage","path":path_text(p)})));
                     state.temp_images.extend(std::mem::take(&mut temp_paths));
-                    let mut params = json!({"threadId": tid, "input": input});
+                    let mut params = json!({"threadId": tid, "input": input, "summary": "auto"});
                     if let Some(m) = next_model.as_deref().or(state.current_model.as_deref()) {
                         params["model"] = json!(m);
                         model_sent = changed_model.is_some();

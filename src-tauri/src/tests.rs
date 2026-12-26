@@ -2238,6 +2238,9 @@ fn chat_parsers_and_base64_handle_all_protocols() {
         matches!(parse_line(Protocol::Claude, &mut claude, &json!({"type":"assistant","message":{"content":[{"type":"tool_use","id":"t1","name":"Bash","input":{"command":"ls"}}]}})).0.as_slice(), [ChatEvent::Tool { id, status: "running", .. }] if id == "t1")
     );
     assert!(
+        matches!(parse_line(Protocol::Claude, &mut claude, &json!({"type":"assistant","message":{"content":[{"type":"tool_use","id":"t2","name":"Grep","input":{"pattern":"foo"}}]}})).0.as_slice(), [ChatEvent::Tool { title, .. }] if title == "Grep: foo")
+    );
+    assert!(
         matches!(parse_line(Protocol::Claude, &mut claude, &json!({"type":"control_request","request_id":"r1","request":{"subtype":"can_use_tool","tool_name":"Bash","input":{"command":"rm x"}}})).0.as_slice(), [ChatEvent::Approval { request_id, .. }] if request_id == "r1")
     );
     let (ev, _, sid) = parse_line(
@@ -2271,6 +2274,33 @@ fn chat_parsers_and_base64_handle_all_protocols() {
         matches!(parse_line(Protocol::Codex, &mut codex, &json!({"method":"item/agentMessage/delta","params":{"delta":"hi"}})).0.as_slice(), [ChatEvent::Delta { kind: "text", text }] if text == "hi")
     );
     assert!(
+        matches!(parse_line(Protocol::Codex, &mut codex, &json!({"method":"item/reasoning/summaryTextDelta","params":{"delta":"a"}})).0.as_slice(), [ChatEvent::Delta { kind: "thinking", text }] if text == "a")
+    );
+    assert!(
+        matches!(parse_line(Protocol::Codex, &mut codex, &json!({"method":"item/reasoning/summaryPartAdded","params":{"summaryIndex":1}})).0.as_slice(), [ChatEvent::Delta { kind: "thinking", text }] if text == "\n\n")
+    );
+    assert!(
+        parse_line(
+            Protocol::Codex,
+            &mut codex,
+            &json!({"method":"item/started","params":{"item":{"type":"reasoning","id":"r1"}}})
+        )
+        .0
+        .is_empty()
+    );
+    assert!(
+        matches!(parse_line(Protocol::Codex, &mut codex, &json!({"method":"item/completed","params":{"item":{"type":"reasoning","id":"r1","summary":["step 1","step 2"]}}})).0.as_slice(), [ChatEvent::Delta { kind: "thinking", text }] if text == "step 1\n\nstep 2")
+    );
+    assert!(
+        matches!(parse_line(Protocol::Codex, &mut codex, &json!({"method":"item/started","params":{"item":{"type":"commandExecution","id":"c1","command":"/bin/zsh -lc 'ls -la'"}}})).0.as_slice(), [ChatEvent::Tool { title, status: "running", .. }] if title == "Shell: ls -la")
+    );
+    assert!(
+        matches!(parse_line(Protocol::Codex, &mut codex, &json!({"method":"item/started","params":{"item":{"type":"commandExecution","id":"c2","command":"/usr/bin/grep -c foo src/main.rs"}}})).0.as_slice(), [ChatEvent::Tool { title, .. }] if title == "/usr/bin/grep -c foo src/main.rs")
+    );
+    assert!(
+        matches!(parse_line(Protocol::Codex, &mut codex, &json!({"method":"item/completed","params":{"item":{"type":"webSearch","id":"w1","query":"rust serde","status":"completed"}}})).0.as_slice(), [ChatEvent::Tool { title, status: "done", .. }] if title == "Web search: rust serde")
+    );
+    assert!(
         matches!(parse_line(Protocol::Codex, &mut AdapterState::default(), &json!({"id":4,"error":{"message":"auth failed"}})).0.as_slice(), [ChatEvent::TurnDone { error: Some(msg) }] if msg == "auth failed")
     );
 
@@ -2292,6 +2322,12 @@ fn chat_parsers_and_base64_handle_all_protocols() {
     assert!(!acp.model_uses_config && !acp.mode_uses_config);
     assert!(
         matches!(parse_line(Protocol::Acp, &mut acp, &json!({"id":7,"method":"session/request_permission","params":{"toolCall":{"title":"Run ls"},"options":[{"optionId":"y","kind":"allow_once"},{"optionId":"n","kind":"reject_once"}]}})).0.as_slice(), [ChatEvent::Approval { request_id, .. }] if request_id == "7")
+    );
+    assert!(
+        matches!(parse_line(Protocol::Acp, &mut acp, &json!({"method":"session/update","params":{"update":{"sessionUpdate":"tool_call_content_chunk","toolCallId":"tc1","content":{"type":"diff","patch":{"text":"+line"}}}}})).0.as_slice(), [ChatEvent::Tool { id, output, append: true, .. }] if id == "tc1" && output.as_deref() == Some("+line"))
+    );
+    assert!(
+        matches!(parse_line(Protocol::Acp, &mut acp, &json!({"method":"session/update","params":{"update":{"sessionUpdate":"tool_call_content_chunk","toolCallId":"tc1","content":{"type":"image","data":"AAAA","mimeType":"image/png"}}}})).0.as_slice(), [ChatEvent::Image { .. }])
     );
     assert!(
         matches!(parse_line(Protocol::Acp, &mut AdapterState::default(), &json!({"id":4,"error":{"message":"quota exceeded"}})).0.as_slice(), [ChatEvent::TurnDone { error: Some(msg) }] if msg == "quota exceeded")

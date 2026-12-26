@@ -136,7 +136,19 @@ const ChatRow = memo(function ChatRow({
       );
     case "thinking":
       return (
-        <Disclosure className="-ml-2" summary={live ? "Thinking..." : "Thought"}>
+        <Disclosure
+          className="-ml-2"
+          summary={
+            live ? (
+              <>
+                <Spinner aria-hidden="true" className="size-3.5" />
+                Thinking...
+              </>
+            ) : (
+              "Thought"
+            )
+          }
+        >
           <p className="mt-1 ml-3.5 border-l pl-4 text-sm leading-6 whitespace-pre-wrap text-muted-foreground wrap-anywhere">
             {item.text}
           </p>
