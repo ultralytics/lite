@@ -928,7 +928,9 @@ function usePreviewViewer<T extends HTMLElement>(onBack: () => void) {
       const target = event.target;
       if (
         target instanceof Element &&
-        target.closest("input, textarea, [contenteditable=true], [role=dialog], [role=menu], [data-context-session]")
+        target.closest(
+          "input, textarea, [contenteditable=true], [role=dialog], [role=menu], [data-context-session], [data-chat-pane]",
+        )
       )
         return;
       event.preventDefault();

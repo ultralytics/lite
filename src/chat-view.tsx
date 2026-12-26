@@ -21,7 +21,6 @@ import {
   type Attachment,
   type ChatItem,
   decideApproval,
-  handleChatEvent,
   pushed,
   readChat,
   subscribeChat,
@@ -206,10 +205,10 @@ const ChatRow = memo(function ChatRow({
       );
     case "approval": {
       const answer = (decision: "allow" | "deny") => {
-        decideApproval(sessionId, item.requestId, decision);
+        decideApproval(sessionId, item.key, decision);
         void invoke("chat_approve", { sessionId, requestId: item.requestId, allow: decision === "allow" }).catch(
           (reason) => {
-            decideApproval(sessionId, item.requestId);
+            decideApproval(sessionId, item.key);
             toast.add({ title: "Could not answer the request", description: String(reason), type: "error" });
           },
         );
@@ -328,7 +327,10 @@ function ChatComposer({
   const picker = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
-    if (active) input.current?.focus();
+    const focused = document.activeElement;
+    if (active && (!focused || focused === document.body || focused.closest("[data-chat-pane]"))) {
+      input.current?.focus();
+    }
   }, [active]);
 
   // biome-ignore lint/correctness/useExhaustiveDependencies: the draft is what changes the height being measured
@@ -387,17 +389,18 @@ function ChatComposer({
   const sendable = Boolean(text || images.length);
 
   const send = () => {
-    if (working || !sendable) return;
+    if (working || !ready || !sendable) return;
     const sentDraft = draft;
     const sentImages = images;
+    let optimisticKey: number | undefined;
     onSend();
-    updateChat(sessionId, (chat) => ({
-      working: true,
-      items: pushed(chat.items, { kind: "user", text, images: sentImages }),
-    }));
+    updateChat(sessionId, (chat) => {
+      const next = pushed(chat.items, { kind: "user", text, images: sentImages });
+      optimisticKey = next[next.length - 1]?.key;
+      return { working: true, items: next };
+    });
     setDraft("");
     setImages([]);
-    if (text) onPrompt(text);
     void invoke("chat_send", {
       sessionId,
       text,
@@ -408,11 +411,21 @@ function ChatComposer({
       })),
       model: session.model || null,
       reasoningEffort: chosenEffort,
-    }).catch((reason) => {
-      handleChatEvent(sessionId, { type: "turnDone", error: String(reason) });
-      setDraft((current) => current || sentDraft);
-      setImages((current) => (current.length ? current : sentImages));
-    });
+    })
+      .then(() => {
+        if (text) onPrompt(text);
+      })
+      .catch((reason) => {
+        updateChat(sessionId, (chat) => ({
+          working: false,
+          items: pushed(
+            chat.items.filter((item) => item.key !== optimisticKey),
+            { kind: "error", text: String(reason) },
+          ),
+        }));
+        setDraft((current) => current || sentDraft);
+        setImages((current) => (current.length ? current : sentImages));
+      });
   };
 
   return (
@@ -532,7 +545,7 @@ function ChatComposer({
               <Square className="size-3 fill-current" />
             </Button>
           ) : (
-            <Button size="icon-sm" aria-label="Send message" disabled={!sendable} onClick={send}>
+            <Button size="icon-sm" aria-label="Send message" disabled={!ready || !sendable} onClick={send}>
               <ArrowUp />
             </Button>
           )}
@@ -584,11 +597,7 @@ export const ChatView = memo(function ChatView({
 
   const last = items[items.length - 1];
   return (
-    <section
-      aria-label="Chat"
-      data-context-session={sessionId}
-      className="flex h-full min-w-0 flex-col bg-background pt-11"
-    >
+    <section aria-label="Chat" data-chat-pane={sessionId} className="flex h-full min-w-0 flex-col bg-background pt-11">
       <ScrollArea
         className="min-h-0 flex-1"
         onScrollCapture={({ target }) => {

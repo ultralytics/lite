@@ -122,6 +122,7 @@ export function handleChatEvent(sessionId: string, event: ChatEvent): void {
           const { id, title, input, output, append, status } = event;
           let index = -1;
           for (let i = items.length - 1; i >= 0; i--) {
+            if (items[i].kind === "divider") break;
             if (items[i].kind === "tool" && (items[i] as Extract<ChatItem, { kind: "tool" }>).id === id) {
               index = i;
               break;
@@ -187,10 +188,8 @@ export function appendChatDivider(sessionId: string, label: string): void {
   updateChat(sessionId, ({ items }) => ({ ...EMPTY, items: pushed(items, { kind: "divider", text: label }) }));
 }
 
-export function decideApproval(sessionId: string, requestId: string, decision?: "allow" | "deny") {
+export function decideApproval(sessionId: string, key: number, decision?: "allow" | "deny") {
   updateChat(sessionId, ({ items }) => ({
-    items: items.map((item) =>
-      item.kind === "approval" && item.requestId === requestId ? { ...item, decision } : item,
-    ),
+    items: items.map((item) => (item.kind === "approval" && item.key === key ? { ...item, decision } : item)),
   }));
 }

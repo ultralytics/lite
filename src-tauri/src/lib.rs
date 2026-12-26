@@ -5605,23 +5605,37 @@ struct SessionCommand<'a> {
     pick: bool,
 }
 
-fn antigravity_settings(title: &str, api_key: bool) -> String {
-    let mut settings = serde_json::json!({
-        "title": { "type": "command", "command": title, "enabled": true }
-    });
+pub(crate) fn antigravity_settings(title: Option<&str>, api_key: bool) -> String {
+    let mut settings = serde_json::json!({});
+    if let Some(title) = title {
+        settings["title"] =
+            serde_json::json!({ "type": "command", "command": title, "enabled": true });
+    }
     if api_key {
         settings["modelProvider"] = "gemini".into();
     }
     settings.to_string()
 }
 
+pub(crate) fn uses_account_profile(agent: &str, account: Option<&str>, flags: &[String]) -> bool {
+    agent == "codex"
+        && account.is_some()
+        && !flags.iter().any(|flag| {
+            flag == "--profile" || flag.starts_with("--profile=") || flag.starts_with("-p")
+        })
+}
+
+pub(crate) fn codex_profile_args(account_home: Option<&Path>) -> &'static [&'static str] {
+    if account_home.is_some_and(|home| home.join(ACCOUNT_PROFILE_FILE).is_symlink()) {
+        &["--profile", ACCOUNT_PROFILE]
+    } else {
+        &[]
+    }
+}
+
 impl SessionCommand<'_> {
     fn uses_account_profile(&self) -> bool {
-        self.agent == "codex"
-            && self.account.is_some()
-            && !self.flags.iter().any(|flag| {
-                flag == "--profile" || flag.starts_with("--profile=") || flag.starts_with("-p")
-            })
+        uses_account_profile(self.agent, self.account, self.flags)
     }
 }
 
@@ -5782,12 +5796,8 @@ fn agent_command<R: Runtime>(
                     resuming,
                     key.is_some(),
                 ));
-            } else if launch.uses_account_profile()
-                && account_home
-                    .as_ref()
-                    .is_some_and(|home| home.join(ACCOUNT_PROFILE_FILE).is_symlink())
-            {
-                command.args(["--profile", ACCOUNT_PROFILE]);
+            } else if launch.uses_account_profile() {
+                command.args(codex_profile_args(account_home.as_deref()));
             }
             command.args(session_arguments(launch)?);
             command
@@ -5817,7 +5827,10 @@ fn agent_command<R: Runtime>(
             "{} --antigravity-title",
             shell_quote(&path_text(&executable))
         );
-        command.args(["--settings", &antigravity_settings(&title, key.is_some())]);
+        command.args([
+            "--settings",
+            &antigravity_settings(Some(&title), key.is_some()),
+        ]);
         // The title command inherits the snapshot path: a second quoted argument breaks Windows `cmd /c`.
         let usage_dir = usage_directory(app, "gemini", launch.account)?;
         fs::create_dir_all(&usage_dir).map_err(|error| error.to_string())?;
@@ -6570,7 +6583,10 @@ fn ssh_session_command(
             } else if launch.agent == "gemini" {
                 // The remote host has no Lite executable. Extract the CLI's UUID using its POSIX shell.
                 let title = r#"sed -n 's/.*"conversation_id"[[:space:]]*:[[:space:]]*"\([0-9a-fA-F-]\{36\}\)".*/lite-agy:\1/p'"#;
-                args.extend(["--settings".into(), antigravity_settings(title, false)]);
+                args.extend([
+                    "--settings".into(),
+                    antigravity_settings(Some(title), false),
+                ]);
             }
         }
         args.extend_from_slice(launch.flags);

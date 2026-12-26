@@ -29,12 +29,15 @@ fn antigravity_restores_the_recorded_conversation() {
         ["--conversation", "12345678-abcd-ef01-2345-6789abcdef01"]
     );
     let settings: serde_json::Value =
-        serde_json::from_str(&antigravity_settings("title command", true)).unwrap();
+        serde_json::from_str(&antigravity_settings(Some("title command"), true)).unwrap();
     assert_eq!(settings["modelProvider"], "gemini");
     assert_eq!(settings["title"]["command"], "title command");
     let account: serde_json::Value =
-        serde_json::from_str(&antigravity_settings("title command", false)).unwrap();
+        serde_json::from_str(&antigravity_settings(Some("title command"), false)).unwrap();
     assert!(account.get("modelProvider").is_none());
+    let acp: serde_json::Value = serde_json::from_str(&antigravity_settings(None, true)).unwrap();
+    assert_eq!(acp["modelProvider"], "gemini");
+    assert!(acp.get("title").is_none());
 }
 
 #[test]
@@ -2116,7 +2119,10 @@ LISTEN 0 128 0.0.0.0:8080 0.0.0.0:* users:((\"claude\",pid=1234,fd=8))
 
 #[test]
 fn chat_parsers_and_base64_handle_all_protocols() {
-    use chat::{AdapterState, ChatEvent, Protocol, decode_base64, parse_line, tail_utf8};
+    use chat::{
+        AdapterState, ChatEvent, Protocol, ReadLine, decode_base64, parse_line, read_bounded_line,
+        tail_utf8,
+    };
     use serde_json::json;
 
     assert_eq!(
@@ -2125,7 +2131,21 @@ fn chat_parsers_and_base64_handle_all_protocols() {
     );
     assert!(decode_base64("abc").is_err());
     assert!(decode_base64("ab=c").is_err());
+    assert!(decode_base64("AA==AAAA").is_err());
     assert_eq!(tail_utf8("ééé", 3), "é");
+
+    let huge = format!("{}\nnext\n", "x".repeat(chat::MAX_CHAT_LINE_BYTES + 32));
+    let mut reader = std::io::BufReader::new(huge.as_bytes());
+    let mut buf = Vec::new();
+    assert_eq!(
+        read_bounded_line(&mut reader, &mut buf).unwrap(),
+        ReadLine::TooLong
+    );
+    assert_eq!(
+        read_bounded_line(&mut reader, &mut buf).unwrap(),
+        ReadLine::Line
+    );
+    assert_eq!(buf, b"next\n");
 
     let mut claude = AdapterState::default();
     let (ev, _, _) = parse_line(
@@ -2264,5 +2284,25 @@ fn chat_parsers_and_base64_handle_all_protocols() {
     );
     assert!(
         matches!(ev.as_slice(), [ChatEvent::Approval { request_id, title, .. }] if request_id == "7" && title == "Run ls")
+    );
+
+    let mut codex_err = AdapterState::default();
+    let (ev, _, _) = parse_line(
+        Protocol::Codex,
+        &mut codex_err,
+        &json!({"id":4,"error":{"message":"auth failed"}}),
+    );
+    assert!(
+        matches!(ev.as_slice(), [ChatEvent::TurnDone { error: Some(msg) }] if msg == "auth failed")
+    );
+
+    let mut acp_err = AdapterState::default();
+    let (ev, _, _) = parse_line(
+        Protocol::Acp,
+        &mut acp_err,
+        &json!({"id":4,"error":{"message":"quota exceeded"}}),
+    );
+    assert!(
+        matches!(ev.as_slice(), [ChatEvent::TurnDone { error: Some(msg) }] if msg == "quota exceeded")
     );
 }

@@ -2,10 +2,10 @@
 
 use crate::{
     MAX_IMAGE_BYTES, MISSING_DIRECTORY, ProviderSessions, Roots, WorkspaceRoot, agent_executable,
-    api_key_env, claude_launch_id, codex_provider, codex_provider_args, path_text,
-    prepare_account_home, provider_home_parts, resolve_executable, root_path, saved_api_key,
-    session_flags, spawn_group, stop_group, update_provider_session, update_roots, user_path,
-    validate_account,
+    antigravity_settings, api_key_env, claude_launch_id, codex_profile_args, codex_provider,
+    codex_provider_args, path_text, prepare_account_home, provider_home_parts, resolve_executable,
+    root_path, saved_api_key, session_flags, spawn_group, stop_group, update_provider_session,
+    update_roots, user_path, uses_account_profile, validate_account,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -21,7 +21,7 @@ use std::{
 use sysinfo::Pid;
 use tauri::{AppHandle, Manager, Runtime, ipc::Channel};
 
-const MAX_CHAT_LINE_BYTES: usize = 8 * 1024 * 1024;
+pub(crate) const MAX_CHAT_LINE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_TOOL_OUTPUT_BYTES: usize = 200_000;
 const RETAINED_BUF_CAP: usize = 64 * 1024;
 const CLAUDE_EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
@@ -140,6 +140,7 @@ pub(crate) struct AdapterState {
     pub cwd: PathBuf,
     pub resume: bool,
     pub temp_images: Vec<PathBuf>,
+    ready: bool,
     codex_models_ready: bool,
     codex_thread_ready: bool,
 }
@@ -353,12 +354,14 @@ fn parse_claude(
             if !models.is_empty() {
                 state.models = models;
             }
+            state.ready = true;
             events.push(state.ready_event());
         }
         "system" if msg["subtype"] == "init" => {
             if state.current_model.is_none() {
                 state.current_model = msg["model"].as_str().map(str::to_owned);
             }
+            state.ready = true;
             events.push(state.ready_event());
         }
         "stream_event" if msg["event"]["type"] == "content_block_delta" => {
@@ -645,12 +648,22 @@ fn parse_codex(
             }
             state.codex_models_ready = true;
             if state.codex_thread_ready {
+                state.ready = true;
                 events.push(state.ready_event());
             }
         }
-        Some(3) if msg.get("error").is_some() => {
+        Some(3) if state.resume && msg.get("error").is_some() => {
             state.provider_session_id = None;
+            state.resume = false;
             replies.push(rpc(Some(4), "thread/start", codex_start_params(state)));
+        }
+        Some(3 | 4) if msg.get("error").is_some() => {
+            let error = msg
+                .pointer("/error/message")
+                .and_then(Value::as_str)
+                .unwrap_or("Could not start Codex thread")
+                .to_owned();
+            events.push(ChatEvent::TurnDone { error: Some(error) });
         }
         Some(3 | 4) => {
             if let Some(tid) = msg.pointer("/result/thread/id").and_then(Value::as_str) {
@@ -665,6 +678,7 @@ fn parse_codex(
             }
             state.codex_thread_ready = true;
             if state.codex_models_ready {
+                state.ready = true;
                 events.push(state.ready_event());
             }
         }
@@ -775,13 +789,21 @@ fn parse_acp(
             ),
         };
         replies.push(req);
-    } else if req_id == Some(2) && msg.get("error").is_some() {
+    } else if req_id == Some(2) && state.resume && msg.get("error").is_some() {
         state.provider_session_id = None;
+        state.resume = false;
         replies.push(rpc(
             Some(4),
             "session/new",
             json!({"cwd": path_text(&state.cwd), "mcpServers": []}),
         ));
+    } else if matches!(req_id, Some(2 | 4)) && msg.get("error").is_some() {
+        let error = msg
+            .pointer("/error/message")
+            .and_then(Value::as_str)
+            .unwrap_or("Could not start session")
+            .to_owned();
+        events.push(ChatEvent::TurnDone { error: Some(error) });
     } else if matches!(req_id, Some(2 | 4)) {
         let result = &msg["result"];
         if let Some(sid) = result["sessionId"].as_str() {
@@ -839,6 +861,7 @@ fn parse_acp(
         if state.current_effort.is_none() {
             state.current_effort = default_effort;
         }
+        state.ready = true;
         events.push(state.ready_event());
     } else if req_id.is_some() && req_id == state.prompt_req_id {
         state.prompt_req_id = None;
@@ -854,6 +877,12 @@ fn parse_acp(
     (events, replies, discovered)
 }
 
+fn remove_temp_images(paths: impl IntoIterator<Item = PathBuf>) {
+    for path in paths {
+        let _ = fs::remove_file(path);
+    }
+}
+
 fn stop_entry(entry: &ChatSession) {
     if let Ok(mut child) = entry.child.lock()
         && let Some(child) = child.take()
@@ -861,9 +890,19 @@ fn stop_entry(entry: &ChatSession) {
         stop_group(child);
     }
     if let Ok(mut state) = entry.state.lock() {
-        for path in state.temp_images.drain(..) {
-            let _ = fs::remove_file(path);
-        }
+        remove_temp_images(state.temp_images.drain(..));
+    }
+}
+
+fn stop_if_current(sessions: &ChatSessions, session_id: &str, expected: &Arc<ChatSession>) {
+    let removed = sessions.0.lock().ok().and_then(|mut map| {
+        map.get(session_id)
+            .is_some_and(|cur| Arc::ptr_eq(cur, expected))
+            .then(|| map.remove(session_id))
+            .flatten()
+    });
+    if let Some(removed) = removed {
+        stop_entry(&removed);
     }
 }
 
@@ -907,6 +946,7 @@ fn build_chat_command<R: Runtime>(
     app: &AppHandle<R>,
     launch: &ChatLaunch,
     protocol: Protocol,
+    provider_session_id: Option<&str>,
     resume_id: Option<&str>,
 ) -> Result<(Command, Vec<ChatModel>), String> {
     let agent = launch.agent.as_str();
@@ -925,7 +965,7 @@ fn build_chat_command<R: Runtime>(
         .and_then(|(_, variable)| {
             saved_api_key(app, agent, launch.provider.as_deref()).map(|key| (variable, key))
         });
-    if let Some(account) = launch.account.as_deref() {
+    let account_home = if let Some(account) = launch.account.as_deref() {
         let home = prepare_account_home(app, agent, account)?;
         if agent == "gemini" {
             command
@@ -934,12 +974,16 @@ fn build_chat_command<R: Runtime>(
         } else {
             command.env(
                 provider_home_parts(agent).ok_or("Unknown session type")?.0,
-                home,
+                &home,
             );
         }
-    } else if let Some((variable, value)) = &key {
-        command.env(variable, value);
-    }
+        Some(home)
+    } else {
+        if let Some((variable, value)) = &key {
+            command.env(variable, value);
+        }
+        None
+    };
     match protocol {
         Protocol::Claude => {
             command.args([
@@ -953,7 +997,10 @@ fn build_chat_command<R: Runtime>(
             ]);
             match resume_id {
                 Some(id) => command.args(["--resume", id]),
-                None => command.args(["--session-id", &launch.session_id]),
+                None => command.args([
+                    "--session-id",
+                    provider_session_id.unwrap_or(&launch.session_id),
+                ]),
             };
             if let Some(model) = launch.model.as_deref().filter(|s| !s.is_empty()) {
                 command.args(["--model", model]);
@@ -988,11 +1035,16 @@ fn build_chat_command<R: Runtime>(
                         default_effort: efforts.first().cloned(),
                     })
                     .collect();
+            } else if uses_account_profile(agent, launch.account.as_deref(), &flags) {
+                command.args(codex_profile_args(account_home.as_deref()));
             }
         }
         Protocol::Acp => match agent {
             "gemini" => {
                 command.args(["acp", "--stdio"]);
+                if key.is_some() {
+                    command.args(["--settings", &antigravity_settings(None, true)]);
+                }
             }
             "kimi" => {
                 command.arg("acp");
@@ -1006,7 +1058,17 @@ fn build_chat_command<R: Runtime>(
     Ok((command, custom_models))
 }
 
-fn read_bounded_line(reader: &mut impl BufRead, buf: &mut Vec<u8>) -> std::io::Result<bool> {
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum ReadLine {
+    Eof,
+    Line,
+    TooLong,
+}
+
+pub(crate) fn read_bounded_line(
+    reader: &mut impl BufRead,
+    buf: &mut Vec<u8>,
+) -> std::io::Result<ReadLine> {
     if buf.capacity() > RETAINED_BUF_CAP {
         *buf = Vec::new();
     } else {
@@ -1015,19 +1077,27 @@ fn read_bounded_line(reader: &mut impl BufRead, buf: &mut Vec<u8>) -> std::io::R
     let limit = MAX_CHAT_LINE_BYTES as u64 + 1;
     let n = reader.by_ref().take(limit).read_until(b'\n', buf)?;
     if n == 0 {
-        return Ok(false);
+        return Ok(ReadLine::Eof);
     }
-    if buf.len() > MAX_CHAT_LINE_BYTES && !buf.ends_with(b"\n") {
-        let mut discard = Vec::new();
-        while reader.read_until(b'\n', &mut discard)? > 0 {
-            if discard.ends_with(b"\n") {
-                break;
+    if buf.len() > MAX_CHAT_LINE_BYTES {
+        if !buf.ends_with(b"\n") {
+            loop {
+                let chunk = reader.fill_buf()?;
+                if chunk.is_empty() {
+                    break;
+                }
+                if let Some(pos) = chunk.iter().position(|&b| b == b'\n') {
+                    reader.consume(pos + 1);
+                    break;
+                }
+                let len = chunk.len();
+                reader.consume(len);
             }
-            discard.clear();
         }
         buf.clear();
+        return Ok(ReadLine::TooLong);
     }
-    Ok(true)
+    Ok(ReadLine::Line)
 }
 
 #[tauri::command]
@@ -1077,52 +1147,86 @@ pub async fn start_chat<R: Runtime>(
             if alive {
                 *existing.events.lock().map_err(|e| e.to_string())? = events;
                 let state = existing.state.lock().map_err(|e| e.to_string())?;
-                emit_event(&existing.events, state.ready_event());
+                if state.ready {
+                    emit_event(&existing.events, state.ready_event());
+                }
                 return Ok(state.provider_session_id.clone());
             }
-            let _ = stop_session(&chat_sessions, &launch.session_id);
+            stop_if_current(&chat_sessions, &launch.session_id, &existing);
         }
 
         let provider_sessions = app.state::<ProviderSessions>();
-        let mut provider_session_id = provider_sessions
-            .get(&launch.session_id)?
-            .or_else(|| launch.provider_session_id.clone());
-        let resume_id = if launch.resume && launch.agent == "claude" {
-            let held = provider_sessions.0.lock();
-            let (id, has_history) = claude_launch_id(
-                &app,
-                launch.account.as_deref(),
-                &launch.session_id,
-                provider_session_id.as_deref(),
-                |candidate| {
-                    !held
-                        .iter()
-                        .flat_map(|map| map.iter())
-                        .any(|(tab, claimed)| tab != &launch.session_id && claimed == candidate)
-                },
-            );
-            drop(held);
-            let claimed = update_provider_session(
-                &app,
-                &provider_sessions,
-                &launch.session_id,
-                Some(id.clone()),
-            )?;
-            let chosen = if claimed {
-                id
-            } else {
-                uuid::Uuid::new_v4().to_string()
-            };
-            provider_session_id = Some(chosen.clone());
-            (claimed && has_history).then_some(chosen)
-        } else if launch.resume {
-            provider_session_id.clone()
-        } else {
-            None
+        let (provider_session_id, resume_id) = match (launch.resume, launch.agent == "claude") {
+            (true, true) => {
+                let saved = provider_sessions
+                    .get(&launch.session_id)?
+                    .or_else(|| launch.provider_session_id.clone());
+                let held = provider_sessions.0.lock();
+                let (id, has_history) = claude_launch_id(
+                    &app,
+                    launch.account.as_deref(),
+                    &launch.session_id,
+                    saved.as_deref(),
+                    |candidate| {
+                        !held
+                            .iter()
+                            .flat_map(|map| map.iter())
+                            .any(|(tab, claimed)| tab != &launch.session_id && claimed == candidate)
+                    },
+                );
+                drop(held);
+                let claimed = update_provider_session(
+                    &app,
+                    &provider_sessions,
+                    &launch.session_id,
+                    Some(id.clone()),
+                )?;
+                let chosen = if claimed {
+                    id
+                } else {
+                    uuid::Uuid::new_v4().to_string()
+                };
+                (Some(chosen.clone()), (claimed && has_history).then_some(chosen))
+            }
+            (true, false) => {
+                let saved = provider_sessions
+                    .get(&launch.session_id)?
+                    .or_else(|| launch.provider_session_id.clone());
+                let id = match saved.as_deref() {
+                    Some(known) => update_provider_session(
+                        &app,
+                        &provider_sessions,
+                        &launch.session_id,
+                        Some(known.to_owned()),
+                    )?
+                    .then(|| known.to_owned()),
+                    None => None,
+                };
+                (id.clone(), id)
+            }
+            (false, true) => {
+                let fresh = uuid::Uuid::new_v4().to_string();
+                update_provider_session(
+                    &app,
+                    &provider_sessions,
+                    &launch.session_id,
+                    Some(fresh.clone()),
+                )?;
+                (Some(fresh), None)
+            }
+            (false, false) => {
+                update_provider_session(&app, &provider_sessions, &launch.session_id, None)?;
+                (None, None)
+            }
         };
 
-        let (mut command, custom_models) =
-            build_chat_command(&app, &launch, protocol, resume_id.as_deref())?;
+        let (mut command, custom_models) = build_chat_command(
+            &app,
+            &launch,
+            protocol,
+            provider_session_id.as_deref(),
+            resume_id.as_deref(),
+        )?;
         command
             .current_dir(&cwd)
             .stdin(Stdio::piped())
@@ -1131,11 +1235,15 @@ pub async fn start_chat<R: Runtime>(
         let mut child = spawn_group(&mut command)
             .map_err(|e| format!("Could not start {}: {e}", launch.agent))?;
         let pid = child.id();
-        let stdin = Mutex::new(child.stdin.take().ok_or("Could not open session input pipe")?);
-        let stdout = child
-            .stdout
-            .take()
-            .ok_or("Could not open session output pipe")?;
+        let Some(stdin) = child.stdin.take() else {
+            stop_group(child);
+            return Err("Could not open session input pipe".into());
+        };
+        let Some(stdout) = child.stdout.take() else {
+            stop_group(child);
+            return Err("Could not open session output pipe".into());
+        };
+        let stdin = Mutex::new(stdin);
         let state = Mutex::new(AdapterState {
             provider_session_id: provider_session_id.clone(),
             models: custom_models,
@@ -1160,7 +1268,10 @@ pub async fn start_chat<R: Runtime>(
                 json!({"protocolVersion":1,"clientCapabilities":{}}),
             ),
         };
-        send_json(&stdin, &init)?;
+        if let Err(err) = send_json(&stdin, &init) {
+            stop_group(child);
+            return Err(err);
+        }
 
         let session_id = launch.session_id.clone();
         let entry = Arc::new(ChatSession {
@@ -1171,17 +1282,43 @@ pub async fn start_chat<R: Runtime>(
             events: Mutex::new(events),
             state,
         });
-        chat_sessions
-            .0
-            .lock()
-            .map_err(|e| e.to_string())?
-            .insert(session_id.clone(), Arc::clone(&entry));
+        let displaced = match chat_sessions.0.lock() {
+            Ok(mut map) => map.insert(session_id.clone(), Arc::clone(&entry)),
+            Err(err) => {
+                stop_entry(&entry);
+                return Err(err.to_string());
+            }
+        };
+        if let Some(displaced) = displaced {
+            stop_entry(&displaced);
+        }
 
         let reader_app = app.clone();
         thread::spawn(move || {
             let mut reader = BufReader::new(stdout);
             let mut buf = Vec::new();
-            while read_bounded_line(&mut reader, &mut buf).unwrap_or(false) {
+            loop {
+                let Ok(status) = read_bounded_line(&mut reader, &mut buf) else {
+                    break;
+                };
+                match status {
+                    ReadLine::Eof => break,
+                    ReadLine::TooLong => {
+                        if let Ok(mut guard) = entry.state.lock() {
+                            guard.pending_approvals.clear();
+                            guard.active_turn_id = None;
+                            guard.prompt_req_id = None;
+                        }
+                        emit_event(
+                            &entry.events,
+                            ChatEvent::TurnDone {
+                                error: Some("Agent response exceeded the 8 MB line limit".into()),
+                            },
+                        );
+                        continue;
+                    }
+                    ReadLine::Line => {}
+                }
                 if !buf.is_empty()
                     && let Ok(text) = std::str::from_utf8(&buf)
                     && let Ok(msg) = serde_json::from_str::<Value>(text.trim())
@@ -1209,20 +1346,7 @@ pub async fn start_chat<R: Runtime>(
                     }
                 }
             }
-            let removed = reader_app
-                .state::<ChatSessions>()
-                .0
-                .lock()
-                .ok()
-                .and_then(|mut map| {
-                    map.get(&session_id)
-                        .is_some_and(|cur| Arc::ptr_eq(cur, &entry))
-                        .then(|| map.remove(&session_id))
-                        .flatten()
-                });
-            if let Some(removed) = removed {
-                stop_entry(&removed);
-            }
+            stop_if_current(&reader_app.state::<ChatSessions>(), &session_id, &entry);
             emit_event(&entry.events, ChatEvent::Exit);
         });
 
@@ -1240,7 +1364,7 @@ fn write_temp_image<R: Runtime>(
     let ext = Path::new(&image.name)
         .extension()
         .and_then(|s| s.to_str())
-        .filter(|s| s.chars().all(|c| c.is_ascii_alphanumeric()))
+        .filter(|s| !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric()))
         .unwrap_or("png");
     let dir = app
         .path()
@@ -1274,8 +1398,22 @@ pub async fn chat_send<R: Runtime>(
 ) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || {
         let entry = app.state::<ChatSessions>().get(&session_id)?;
+        let starting_error = if entry.protocol == Protocol::Codex {
+            "Codex thread is still starting"
+        } else {
+            "Session is still starting"
+        };
+        if entry.protocol == Protocol::Codex
+            && entry
+                .state
+                .lock()
+                .map_err(|e| e.to_string())?
+                .provider_session_id
+                .is_none()
+        {
+            return Err(starting_error.into());
+        }
         let max_encoded = MAX_IMAGE_BYTES.div_ceil(3) * 4;
-        let mut temp_paths = Vec::new();
         for image in &images {
             let non_ws = image
                 .data_base64
@@ -1285,17 +1423,38 @@ pub async fn chat_send<R: Runtime>(
             if non_ws > max_encoded {
                 return Err("Image is larger than 10 MB".into());
             }
-            if entry.protocol == Protocol::Codex {
-                let bytes = decode_base64(&image.data_base64)?;
-                if bytes.len() as u64 > MAX_IMAGE_BYTES {
-                    return Err("Image is larger than 10 MB".into());
+        }
+        let mut temp_paths = Vec::new();
+        if entry.protocol == Protocol::Codex {
+            for image in &images {
+                let result = decode_base64(&image.data_base64).and_then(|bytes| {
+                    if bytes.len() as u64 > MAX_IMAGE_BYTES {
+                        return Err("Image is larger than 10 MB".into());
+                    }
+                    write_temp_image(&app, image, &bytes)
+                });
+                match result {
+                    Ok(path) => temp_paths.push(path),
+                    Err(err) => {
+                        remove_temp_images(temp_paths);
+                        return Err(err);
+                    }
                 }
-                temp_paths.push(write_temp_image(&app, image, &bytes)?);
             }
         }
         let mut messages = Vec::new();
-        {
+        let locked = (|| -> Result<(), String> {
             let mut state = entry.state.lock().map_err(|e| e.to_string())?;
+            let provider_id = if matches!(entry.protocol, Protocol::Codex | Protocol::Acp) {
+                Some(
+                    state
+                        .provider_session_id
+                        .clone()
+                        .ok_or(starting_error)?,
+                )
+            } else {
+                None
+            };
             let next_model = model.filter(|s| !s.is_empty());
             let next_effort = reasoning_effort.filter(|s| !s.is_empty());
             let model_changed = next_model.is_some() && next_model != state.current_model;
@@ -1303,7 +1462,9 @@ pub async fn chat_send<R: Runtime>(
             if let Some(m) = &next_model {
                 state.current_model = Some(m.clone());
             }
-            if let Some(e) = &next_effort {
+            if entry.protocol != Protocol::Claude
+                && let Some(e) = &next_effort
+            {
                 state.current_effort = Some(e.clone());
             }
             match entry.protocol {
@@ -1326,10 +1487,7 @@ pub async fn chat_send<R: Runtime>(
                     messages.push(json!({"type":"user","message":{"role":"user","content":content}}));
                 }
                 Protocol::Codex => {
-                    let tid = state
-                        .provider_session_id
-                        .clone()
-                        .ok_or("Codex thread is still starting")?;
+                    let tid = provider_id.ok_or(starting_error)?;
                     let mut input = Vec::new();
                     if !text.is_empty() || temp_paths.is_empty() {
                         input.push(json!({"type":"text","text":text}));
@@ -1337,7 +1495,7 @@ pub async fn chat_send<R: Runtime>(
                     for path in &temp_paths {
                         input.push(json!({"type":"localImage","path":path_text(path)}));
                     }
-                    state.temp_images.extend(temp_paths);
+                    state.temp_images.extend(std::mem::take(&mut temp_paths));
                     let mut params = json!({"threadId": tid, "input": input});
                     if let Some(m) = &state.current_model {
                         params["model"] = json!(m);
@@ -1349,10 +1507,7 @@ pub async fn chat_send<R: Runtime>(
                     messages.push(rpc(Some(id), "turn/start", params));
                 }
                 Protocol::Acp => {
-                    let sid = state
-                        .provider_session_id
-                        .clone()
-                        .ok_or("Session is still starting")?;
+                    let sid = provider_id.ok_or(starting_error)?;
                     if model_changed && let Some(m) = &next_model {
                         let id = state.alloc_id();
                         messages.push(rpc(
@@ -1385,6 +1540,11 @@ pub async fn chat_send<R: Runtime>(
                     ));
                 }
             }
+            Ok(())
+        })();
+        if let Err(err) = locked {
+            remove_temp_images(temp_paths);
+            return Err(err);
         }
         for message in messages {
             send_json(&entry.stdin, &message)?;
@@ -1486,7 +1646,11 @@ pub(crate) fn decode_base64(input: &str) -> Result<Vec<u8>, String> {
     let mut out = Vec::with_capacity(input.len() / 4 * 3);
     let mut q = [0_u8; 4];
     let mut len = 0;
+    let mut saw_pad = false;
     for byte in input.bytes().filter(|b| !b.is_ascii_whitespace()) {
+        if saw_pad {
+            return Err("Invalid base64 image data".into());
+        }
         q[len] = byte;
         len += 1;
         if len == 4 {
@@ -1503,6 +1667,7 @@ pub(crate) fn decode_base64(input: &str) -> Result<Vec<u8>, String> {
             } else if q[3] != b'=' {
                 return Err("Invalid base64 image data".into());
             }
+            saw_pad = q[3] == b'=';
             len = 0;
         }
     }
