@@ -1349,7 +1349,12 @@ pub async fn start_chat<R: Runtime>(
                         Err(_) => break,
                     };
                     if let Some(id) = discovered {
-                        let _ = update_provider_session(&reader_app, &reader_app.state::<ProviderSessions>(), &session_id, Some(id));
+                        let sessions = reader_app.state::<ChatSessions>();
+                        if let Ok(map) = sessions.0.lock()
+                            && map.get(&session_id).is_some_and(|cur| Arc::ptr_eq(cur, &entry))
+                        {
+                            let _ = update_provider_session(&reader_app, &reader_app.state::<ProviderSessions>(), &session_id, Some(id));
+                        }
                     }
                     if replies.iter().any(|reply| send_json(&entry.stdin, reply).is_err()) {
                         break;
