@@ -1680,6 +1680,10 @@ fn ssh_native_session_state(
             "{home}; file=$(find \"$home/sessions\" -type f -name {} -print -quit 2>/dev/null); test -n \"$file\" && grep -m 1 -E -q '\"type\":\"turn_context\"|\"role\":\"assistant\"' \"$file\" && printf 1 || printf 0",
             posix_quote(&format!("rollout-*-{id}.jsonl")),
         ),
+        "gemini" => format!(
+            "{home}; test -f \"$home/antigravity-cli/conversations/\"{} && printf 1 || printf 0",
+            posix_quote(&format!("{id}.db")),
+        ),
         _ => return Ok(RemoteSessionState::Missing),
     };
     match ssh_text(root, &script)?.as_str() {
@@ -2646,7 +2650,7 @@ pub fn capture_claude_status(path: &str, activity_path: &str) -> Result<(), Stri
 fn antigravity_quota_window(
     key: &str,
     entry: &serde_json::Value,
-    resets_at: Option<u64>,
+    fallback_reset: Option<u64>,
 ) -> Option<UsageWindow> {
     let remaining = entry["remaining_fraction"]
         .as_f64()
@@ -2664,7 +2668,7 @@ fn antigravity_quota_window(
     Some(UsageWindow {
         label: format!("{family} · {}", window.replace("weekly", "Week")),
         used_percent: (1.0 - remaining) * 100.0,
-        resets_at,
+        resets_at: quota_reset(&entry["reset_time"]).or(fallback_reset),
         window_minutes: None,
     })
 }
@@ -2793,9 +2797,8 @@ fn write_usage_snapshot(
         // Antigravity dates only the reset that expires first.
         banked_reset_expiries: input
             .pointer("/banked_resets/soonest_expire_time")
-            .and_then(serde_json::Value::as_str)
-            .and_then(|at| chrono::DateTime::parse_from_rfc3339(at).ok())
-            .map(|at| at.timestamp().try_into().ok())
+            .and_then(quota_reset)
+            .map(Some)
             .into_iter()
             .collect(),
         windows,
@@ -4843,43 +4846,64 @@ fn codex_identity(
     }
 }
 
+// Runs an Antigravity CLI probe with a 5s timeout: `None` on spawn/timeout/I/O error,
+// `Some(None)` on non-zero exit, and `Some(Some(stdout))` on success.
+fn antigravity_output<R: Runtime>(
+    app: &AppHandle<R>,
+    account: Option<&str>,
+    args: &[&str],
+) -> Option<Option<Vec<u8>>> {
+    let mut child = agent_cli(app, "gemini", account)?
+        .args(args)
+        .stdout(Stdio::piped())
+        .spawn()
+        .ok()?;
+    if !wait_with_timeout(&mut child, Duration::from_secs(5))?.success() {
+        return Some(None);
+    }
+    let mut stdout = Vec::new();
+    child.stdout.take()?.read_to_end(&mut stdout).ok()?;
+    Some(Some(stdout))
+}
+
 fn antigravity_identity<R: Runtime>(
     app: &AppHandle<R>,
     account: Option<&str>,
-) -> Option<Option<AccountIdentity>> {
-    let output = agent_cli(app, "gemini", account)?
-        .args(["login", "--status"])
-        .output()
-        .ok()?;
-    let stdout = output
-        .status
-        .success()
-        .then(|| String::from_utf8_lossy(&output.stdout))?;
-    let line = stdout
-        .lines()
-        .find_map(|l| l.trim().strip_prefix("Signed in as "))?
-        .trim_end_matches('.');
-    let (email, plan) = line
-        .rsplit_once(" (")
-        .map_or((line.trim(), None), |(e, p)| {
-            let plan = p
-                .strip_suffix(')')
-                .map(str::trim)
-                .filter(|m| !m.eq_ignore_ascii_case("Google OAuth"));
-            (e.trim(), plan.map(str::to_owned))
-        });
-    Some((!email.is_empty()).then(|| AccountIdentity {
-        email: Some(email.to_owned()),
-        organization: None,
-        plan,
-    }))
+    fresh: bool,
+) -> Option<AccountIdentity> {
+    static CACHE: Mutex<BTreeMap<Option<String>, (Instant, SystemTime, Option<AccountIdentity>)>> =
+        Mutex::new(BTreeMap::new());
+    cached_account(&CACHE, account, fresh, None, || {
+        let stdout = antigravity_output(app, account, &["login", "--status"])?;
+        Some(stdout.and_then(|stdout| {
+            let stdout = String::from_utf8_lossy(&stdout);
+            let line = stdout
+                .lines()
+                .find_map(|l| l.trim().strip_prefix("Signed in as "))?
+                .trim_end_matches('.');
+            let (email, plan) = line
+                .rsplit_once(" (")
+                .map_or((line.trim(), None), |(e, p)| {
+                    let plan = p
+                        .strip_suffix(')')
+                        .map(str::trim)
+                        .filter(|m| !m.eq_ignore_ascii_case("Google OAuth"));
+                    (e.trim(), plan.map(str::to_owned))
+                });
+            (!email.is_empty()).then(|| AccountIdentity {
+                email: Some(email.to_owned()),
+                organization: None,
+                plan,
+            })
+        }))
+    })
 }
 
 fn quota_reset(value: &serde_json::Value) -> Option<u64> {
     value
         .as_str()
         .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
-        .map(|t| t.timestamp().max(0) as u64)
+        .and_then(|t| u64::try_from(t.timestamp()).ok())
 }
 
 fn antigravity_limits<R: Runtime>(
@@ -4891,23 +4915,14 @@ fn antigravity_limits<R: Runtime>(
     static CACHE: Mutex<BTreeMap<Option<String>, (Instant, SystemTime, Vec<UsageWindow>)>> =
         Mutex::new(BTreeMap::new());
     cached_account(&CACHE, account, fresh, newer_than, || {
-        let mut child = agent_cli(app, "gemini", account)?
-            .args(["usage", "--json"])
-            .stdout(Stdio::piped())
-            .spawn()
-            .ok()?;
-        let mut stdout = Vec::new();
-        let windows: Vec<_> = wait_with_timeout(&mut child, Duration::from_secs(5))
-            .filter(|s| s.success())
-            .and_then(|_| child.stdout.take()?.read_to_end(&mut stdout).ok())
-            .and_then(|_| serde_json::from_slice::<serde_json::Value>(&stdout).ok())
+        let stdout = antigravity_output(app, account, &["usage", "--json"])??;
+        let windows: Vec<_> = serde_json::from_slice::<serde_json::Value>(&stdout)
+            .ok()
             .and_then(|r| r.pointer("/command/data/groups")?.as_array().cloned())
             .into_iter()
             .flatten()
             .flat_map(|g| g["buckets"].as_array().cloned().unwrap_or_default())
-            .filter_map(|b| {
-                antigravity_quota_window(b["id"].as_str()?, &b, quota_reset(&b["reset_time"]))
-            })
+            .filter_map(|b| antigravity_quota_window(b["id"].as_str()?, &b, None))
             .collect();
         (!windows.is_empty()).then_some(windows)
     })
@@ -5121,7 +5136,7 @@ async fn provider_auth<R: Runtime>(
                 })
                 .unwrap_or_default()
             } else if name == "gemini" {
-                let identity = antigravity_identity(&app, account.as_deref());
+                let identity = antigravity_identity(&app, account.as_deref(), true);
                 let week = (hint.is_none() && identity.is_some())
                     .then(|| {
                         let windows = antigravity_limits(&app, account.as_deref(), true, None);
@@ -5139,7 +5154,7 @@ async fn provider_auth<R: Runtime>(
                 (
                     (
                         identity.is_some().then_some(CliAuthMethod::Provider),
-                        identity.flatten(),
+                        identity,
                     ),
                     week,
                 )
@@ -6581,12 +6596,15 @@ fn ssh_session_command(
                     args.push(prompt.into());
                 }
             } else if launch.agent == "gemini" {
-                // The remote host has no Lite executable. Extract the CLI's UUID using its POSIX shell.
-                let title = r#"sed -n 's/.*"conversation_id"[[:space:]]*:[[:space:]]*"\([0-9a-fA-F-]\{36\}\)".*/lite-agy:\1/p'"#;
+                // The remote host has no Lite executable. Extract the CLI's UUID, state, and title using its POSIX shell.
+                let title = r#"awk '{j=j $0} END {r=j; while (match(r,/"conversation_id"[[:space:]]*:[[:space:]]*"[0-9a-fA-F-]+"/)) {x=substr(r,RSTART,RLENGTH-1); sub(/.*"/,"",x); if (length(x)==36) {id=x; break} r=substr(r,RSTART+RLENGTH)} if (match(j,/"conversation_title"[[:space:]]*:[[:space:]]*"([^"\\]|\\.)*"/)) {t=substr(j,RSTART,RLENGTH-1); sub(/^[^:]*:[[:space:]]*"/,"",t); gsub(/\\\\/,"\001",t); gsub(/\\"/,"\"",t); gsub(/\\t/,"\t",t); gsub(/\\n/," ",t); gsub(/\001/,"\\",t)} s=(j~/"agent_state"[[:space:]]*:[[:space:]]*"(working|tool_use)"|"task_count"[[:space:]]*:[[:space:]]*[1-9]|"subagents"[[:space:]]*:[[:space:]]*\[[^]]*"status"[[:space:]]*:[[:space:]]*"running"/ && j!~/"tool_confirmation_pending"[[:space:]]*:[[:space:]]*true|"agent_state"[[:space:]]*:[[:space:]]*"reviewing"/)?"working":"idle"; printf "lite-agy:%s | %s | %s\n",id,s,t}'"#;
                 args.extend([
                     "--settings".into(),
                     antigravity_settings(Some(title), false),
                 ]);
+                if let Some(prompt) = initial_prompt {
+                    args.extend(["-i".into(), prompt.into()]);
+                }
             }
         }
         args.extend_from_slice(launch.flags);
@@ -6932,7 +6950,12 @@ async fn spawn_session<R: Runtime>(
 
     // A deleted conversation starts fresh. If the check fails, let the CLI try the saved id.
     if !signing_in
-        && matches!(agent.as_str(), "codex" | "kimi")
+        && matches!(agent.as_str(), "codex" | "gemini" | "kimi")
+        && !(agent == "gemini"
+            && flags.iter().any(|flag| {
+                let (name, val) = flag.split_once('=').unwrap_or((flag, "true"));
+                matches!(name, "--remote-agent" | "-remote-agent") && !matches!(val, "false" | "0")
+            }))
         && let Some(known) = provider_session_id.clone()
     {
         let (check_app, ssh, agent, account, cwd) = (
@@ -6942,18 +6965,28 @@ async fn spawn_session<R: Runtime>(
             account.clone(),
             cwd.clone(),
         );
-        let missing = tauri::async_runtime::spawn_blocking(move || {
-            if let Some(root) = ssh {
-                ssh_provider_session_ids(&root, &agent, account.as_deref())
-                    .is_ok_and(|ids| !ids.contains(&known))
-            } else if agent == "codex" {
-                matches!(
-                    codex_thread(&check_app, account.as_deref(), &known),
-                    Ok(None)
-                )
-            } else {
-                !kimi_session_ids(&check_app, &cwd).contains(&known)
+        let missing = tauri::async_runtime::spawn_blocking(move || match (agent.as_str(), ssh) {
+            ("gemini", Some(root)) => matches!(
+                ssh_native_session_state(&root, "gemini", account.as_deref(), &known),
+                Ok(RemoteSessionState::Missing)
+            ),
+            ("gemini", None) => {
+                provider_home(&check_app, "gemini", account.as_deref()).is_ok_and(|home| {
+                    matches!(
+                        home.join("antigravity-cli/conversations")
+                            .join(format!("{known}.db"))
+                            .try_exists(),
+                        Ok(false)
+                    )
+                })
             }
+            (_, Some(root)) => ssh_provider_session_ids(&root, &agent, account.as_deref())
+                .is_ok_and(|ids| !ids.contains(&known)),
+            ("codex", None) => matches!(
+                codex_thread(&check_app, account.as_deref(), &known),
+                Ok(None)
+            ),
+            _ => !kimi_session_ids(&check_app, &cwd).contains(&known),
         })
         .await
         .map_err(|error| error.to_string())?;
@@ -6962,6 +6995,8 @@ async fn spawn_session<R: Runtime>(
             provider_session_id = None;
         }
     }
+    let initial_prompt =
+        initial_prompt.filter(|_| !(agent == "gemini" && resume && provider_session_id.is_none()));
 
     let output = Arc::new(Mutex::new(output));
     let alive = Arc::new(AtomicBool::new(true));
@@ -7026,6 +7061,12 @@ async fn spawn_session<R: Runtime>(
         if let Some(prompt) = initial_prompt {
             command.arg(prompt);
         }
+    } else if ssh.is_none()
+        && !signing_in
+        && agent == "gemini"
+        && let Some(prompt) = initial_prompt
+    {
+        command.args(["-i", &prompt]);
     }
     // The user's flags come last, so a `--` or a flag taking several values cannot swallow the resume
     // id, settings, or prompt that Lite passes before them.
@@ -9373,10 +9414,19 @@ async fn read_usage<R: Runtime>(
                     let newer_than = (!fresh && !usage.windows.is_empty())
                         .then(|| fs::metadata(&path).ok()?.modified().ok())
                         .flatten();
-                    let windows = antigravity_limits(&app, account.as_deref(), fresh, newer_than);
-                    if !windows.is_empty() {
-                        usage.windows = windows;
-                    }
+                    thread::scope(|scope| {
+                        let identity = usage.identity.is_none().then(|| {
+                            scope.spawn(|| antigravity_identity(&app, account.as_deref(), fresh))
+                        });
+                        let windows =
+                            antigravity_limits(&app, account.as_deref(), fresh, newer_than);
+                        if !windows.is_empty() {
+                            usage.windows = windows;
+                        }
+                        if let Some(task) = identity {
+                            usage.identity = task.join().ok().flatten();
+                        }
+                    });
                 }
                 Ok(usage.current())
             }

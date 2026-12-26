@@ -42,6 +42,8 @@ import { toast } from "@/components/ui/toast";
 import { AUTH_PROVIDERS } from "@/provider-auth";
 import { type Agent, DIRECT_IMAGE, folderName, type ModelProvider, type Session, sessionLabel } from "@/types";
 
+export { clearChat, launchChatSession, resetChat, switchChatSession } from "@/chat-store";
+
 const MarkdownPreview = lazy(() => import("@/code-preview").then((m) => ({ default: m.MarkdownPreview })));
 const PreviewImage = lazy(() => import("@/code-preview").then((m) => ({ default: m.PreviewImage })));
 
@@ -366,7 +368,7 @@ function ChatComposer({
   const modelId = session.model || currentModel || "";
   const model = models.find((item) => item.id === modelId);
   const chosenEffort =
-    session.reasoningEffort && (!model || model.efforts.includes(session.reasoningEffort))
+    session.reasoningEffort && (model ? model.efforts.includes(session.reasoningEffort) : !models.length)
       ? session.reasoningEffort
       : undefined;
   const effort = chosenEffort ?? model?.defaultEffort ?? "";

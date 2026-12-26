@@ -366,6 +366,41 @@ case "${0##*/} $*" in
 "agy login --status") echo 'Signed in as agy@example.com (Google OAuth).' ;;
 "agy --gemini_dir "*" login --status") echo 'Signed in as work@example.com (Google Workspace).' ;;
 "agy usage --json"|"agy --gemini_dir "*" usage --json") echo '{"command":{"name":"usage","data":{"groups":[{"buckets":[{"id":"gemini-weekly","remaining_fraction":0.7,"reset_time":"2099-01-01T00:00:00Z"},{"id":"gemini-5h","remaining_fraction":0.9}]}]}}}' ;;
+"claude -p --verbose --input-format stream-json"*)
+    while IFS= read -r line; do
+        case "$line" in
+        *'"lite-init"'*) echo '{"type":"control_response","response":{"request_id":"lite-init","subtype":"success","response":{"current_permission_mode":"auto","models":[{"value":"default","resolvedModel":"claude-opus-5-6","displayName":"Default (recommended)","supportedEffortLevels":["low","high"]},{"value":"opus","resolvedModel":"claude-opus-5-6","displayName":"Opus 5.6","supportedEffortLevels":["low","high"]},{"value":"fable","resolvedModel":"claude-fable-5-2","displayName":"Fable 5.2","supportedEffortLevels":["low","high","max"]}]}}}' ;;
+        *'"type":"user"'*)
+            echo '{"type":"system","subtype":"init","session_id":"cl-1","model":"claude-opus-5-6","permissionMode":"auto"}'
+            echo '{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"hi"}}}'
+            echo '{"type":"control_request","request_id":"r1","request":{"subtype":"can_use_tool","tool_name":"Bash","input":{"command":"ls"}}}' ;;
+        *'"control_response"'*|*'"interrupt"'*) echo '{"type":"result","session_id":"cl-1","is_error":false}' ;;
+        esac
+    done ;;
+"codex app-server --listen stdio://"*)
+    while IFS= read -r line; do
+        case "$line" in
+        *'"method":"initialize"'*) echo '{"id":1,"result":{}}' ;;
+        *'"method":"model/list"'*) echo '{"id":2,"result":{"data":[{"id":"gpt-6","displayName":"GPT-6","hidden":false,"supportedReasoningEfforts":[{"reasoningEffort":"low"}],"defaultReasoningEffort":"low"},{"id":"secret","displayName":"Secret","hidden":true}]}}' ;;
+        *'"method":"thread/start"'*) echo '{"id":3,"result":{"thread":{"id":"th-1"},"model":"gpt-6","approvalPolicy":"on-request","sandbox":{"type":"workspaceWrite"}}}' ;;
+        *'"method":"turn/start"'*)
+            echo '{"method":"turn/started","params":{"turn":{"id":"tu-1"}}}'
+            echo '{"method":"item/agentMessage/delta","params":{"delta":"ok"}}'
+            echo '{"method":"turn/completed","params":{"turn":{"status":"completed"}}}' ;;
+        esac
+    done ;;
+"agy acp --stdio"*)
+    while IFS= read -r line; do
+        case "$line" in
+        *'"method":"initialize"'*) echo '{"id":1,"result":{"protocolVersion":1}}' ;;
+        *'"method":"session/new"'*) echo '{"id":2,"result":{"sessionId":"acp-1","models":{"currentModelId":"gemini-4-neon-high","availableModels":[{"modelId":"gemini-4-neon-high","name":"Gemini Neon (High)"}]},"modes":{"currentModeId":"default","availableModes":[{"id":"default","name":"Default"},{"id":"plan","name":"Plan"}]},"configOptions":[{"id":"model","currentValue":"gemini-4-neon","options":[{"value":"gemini-4-neon","name":"Gemini Neon"},{"value":"gemini-4-carbon","name":"Gemini Carbon"}]},{"id":"thought_level","currentValue":"high","options":[{"value":"low","name":"Low"},{"value":"high","name":"High"}]},{"id":"mode","currentValue":"default","options":[{"value":"default","name":"Default"},{"value":"plan","name":"Plan"}]}]}}' ;;
+        *'"method":"session/set_config_option"'*) printf '%s\n' "$line" >> "$HOME/acp-calls" ;;
+        *'"method":"session/prompt"'*)
+            echo '{"method":"session/update","params":{"update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"yo"}}}}'
+            id=$(printf '%s' "$line" | sed 's/.*"id":\([0-9]*\).*/\1/')
+            echo "{\"id\":$id,\"result\":{\"stopReason\":\"end_turn\"}}" ;;
+        esac
+    done ;;
 "codex app-server --listen unix://"*)
     ln -s "$HOME/.codex/app-server-control/app-server-control.sock" "${3#unix://}" && exec sleep 60 ;;
 "codex debug models --bundled") echo '{"models":[{"slug":"gpt-5.5","display_name":"GPT-5.5"}]}' ;;
@@ -741,6 +776,7 @@ impl Workspace {
 #[cfg(not(windows))]
 impl Drop for Workspace {
     fn drop(&mut self) {
+        chat::stop_all(self.app.handle());
         let _ = fs::remove_dir_all(&self.base);
     }
 }
@@ -1965,12 +2001,12 @@ fn agents_sign_in_launch_and_report_through_their_own_cli() {
         workspace.app.handle(),
         &workspace.app.state::<ProviderSessions>(),
         &gemini_session,
-        Some(gemini_conv),
+        Some(gemini_conv.clone()),
     )
     .unwrap();
     let gemini_output = block_on(session_github_output(
         app(),
-        gemini_session,
+        gemini_session.clone(),
         "gemini".into(),
         Some("work".into()),
     ))
@@ -1994,6 +2030,22 @@ fn agents_sign_in_launch_and_report_through_their_own_cli() {
         (usage.model.as_deref(), usage.context_used_percent),
         (Some("gpt-5.5"), Some(50.0))
     );
+    let gemini_usage = read_usage(
+        app(),
+        workspace.app.state(),
+        "gemini".into(),
+        None,
+        None,
+        other(),
+        None,
+        Some(true),
+    );
+    let gemini_usage = block_on(gemini_usage).unwrap().unwrap();
+    assert_eq!(
+        gemini_usage.identity.and_then(|id| id.email),
+        Some("agy@example.com".into())
+    );
+    assert!(!gemini_usage.windows.is_empty());
     for (id, agent, expected) in [
         (codex.clone(), "codex", CODEX_THREAD),
         (saved.clone(), "claude", &saved),
@@ -2010,6 +2062,28 @@ fn agents_sign_in_launch_and_report_through_their_own_cli() {
     output.wait_for("\nran\r");
     assert!(!output.text().contains("[resume]"));
     workspace.type_text(&codex, "\r");
+    // Antigravity passes `-i` on resume only while its recorded conversation database exists.
+    let gemini_db = format!(".gemini/antigravity-cli/conversations/{gemini_conv}.db");
+    let spawn_agy = |name: &str, expected: Option<&str>| {
+        let mut launch = workspace.launch(&gemini_session, name, "gemini");
+        (launch.resume, launch.initial_prompt) = (true, Some("continue".into()));
+        let output = Received::default();
+        assert_eq!(
+            workspace.spawn(&output, launch).unwrap().as_deref(),
+            expected
+        );
+        output.wait_for("\nran\r");
+        let text = output.text();
+        workspace.type_text(&gemini_session, "\r");
+        text
+    };
+    write_home(&gemini_db, "");
+    let text = spawn_agy("resume-agy", Some(gemini_conv.as_str()));
+    assert!(text.contains("[--conversation]") && text.contains("[-i] [continue]"));
+    while next(&exits)["sessionId"] != gemini_session.as_str() {}
+    fs::remove_file(format!("{home}/{gemini_db}")).unwrap();
+    let text = spawn_agy("fresh-agy", None);
+    assert!(!text.contains("[--conversation]") && !text.contains("[-i]"));
 }
 
 // GitHub answers through gh's own sign-in: the state of linked work, the user's repositories, and clones.
@@ -2152,10 +2226,13 @@ fn chat_parsers_and_base64_handle_all_protocols() {
     let (ev, _, _) = parse_line(
         Protocol::Claude,
         &mut claude,
-        &json!({"type":"control_response","response":{"request_id":"lite-init","subtype":"success","response":{"current_permission_mode":"auto","models":[{"value":"fable","displayName":"Fable 5.2","supportedEffortLevels":["low","high","max"]},{"value":"claude-haiku-4-5","displayName":"Haiku 4.5"}]}}}),
+        &json!({"type":"control_response","response":{"request_id":"lite-init","subtype":"success","response":{"current_permission_mode":"auto","models":[{"value":"opus","resolvedModel":"claude-opus-5-6","displayName":"Opus 5.6","supportedEffortLevels":["low","high"]},{"value":"fable","displayName":"Fable 5.2","supportedEffortLevels":["low","high","max"]},{"value":"claude-haiku-4-5","displayName":"Haiku 4.5"}]}}}),
     );
     assert!(
-        matches!(ev.as_slice(), [ChatEvent::Ready { models, modes, current_mode, .. }] if models[0].label == "Fable 5.2" && models[0].efforts == ["low", "high", "max"] && models[1].efforts.is_empty() && modes.len() == 5 && current_mode.as_deref() == Some("auto"))
+        matches!(ev.as_slice(), [ChatEvent::Ready { models, current_model, modes, current_mode, .. }] if current_model.is_none() && models[1].label == "Fable 5.2" && models[1].efforts == ["low", "high", "max"] && models[2].efforts.is_empty() && modes.len() == 5 && current_mode.as_deref() == Some("auto"))
+    );
+    assert!(
+        matches!(parse_line(Protocol::Claude, &mut claude, &json!({"type":"system","subtype":"init","model":"claude-opus-5-6","permissionMode":"plan"})).0.as_slice(), [ChatEvent::Ready { current_model, current_mode, .. }] if current_model.as_deref() == Some("opus") && current_mode.as_deref() == Some("auto"))
     );
     assert!(
         matches!(parse_line(Protocol::Claude, &mut claude, &json!({"type":"assistant","message":{"content":[{"type":"tool_use","id":"t1","name":"Bash","input":{"command":"ls"}}]}})).0.as_slice(), [ChatEvent::Tool { id, status: "running", .. }] if id == "t1")
@@ -2212,10 +2289,149 @@ fn chat_parsers_and_base64_handle_all_protocols() {
     assert!(
         matches!(ev.as_slice(), [ChatEvent::Ready { models, modes, current_mode, .. }] if models[0].efforts == ["low", "medium"] && modes.len() == 2 && current_mode.as_deref() == Some("auto"))
     );
+    assert!(!acp.model_uses_config && !acp.mode_uses_config);
     assert!(
         matches!(parse_line(Protocol::Acp, &mut acp, &json!({"id":7,"method":"session/request_permission","params":{"toolCall":{"title":"Run ls"},"options":[{"optionId":"y","kind":"allow_once"},{"optionId":"n","kind":"reject_once"}]}})).0.as_slice(), [ChatEvent::Approval { request_id, .. }] if request_id == "7")
     );
     assert!(
         matches!(parse_line(Protocol::Acp, &mut AdapterState::default(), &json!({"id":4,"error":{"message":"quota exceeded"}})).0.as_slice(), [ChatEvent::TurnDone { error: Some(msg) }] if msg == "quota exceeded")
     );
+}
+
+#[cfg(not(windows))]
+#[test]
+fn chat_sessions_start_send_approve_cancel_and_stop() {
+    use chat::{ChatImageInput, ChatLaunch, ChatSessions};
+    use std::sync::mpsc;
+
+    let workspace = Workspace::new("chat");
+    let handle = workspace.handle();
+    let start = |agent: &str| {
+        let sid = uuid::Uuid::new_v4().to_string();
+        let (tx, rx) = mpsc::channel::<serde_json::Value>();
+        let channel = tauri::ipc::Channel::new(move |body| {
+            if let tauri::ipc::InvokeResponseBody::Json(text) = body
+                && let Ok(event) = serde_json::from_str::<serde_json::Value>(&text)
+            {
+                let _ = tx.send(event);
+            }
+            Ok(())
+        });
+        let launch = ChatLaunch {
+            session_id: sid.clone(),
+            root_id: "root".into(),
+            cwd: path_text(&workspace.root),
+            provider_session_id: None,
+            agent: agent.into(),
+            provider: None,
+            account: None,
+            model: None,
+            reasoning_effort: None,
+            permission_mode: None,
+            flags: None,
+            resume: false,
+        };
+        block_on(chat::start_chat(handle.clone(), channel, launch)).unwrap();
+        (sid, rx)
+    };
+    let wait = |rx: &mpsc::Receiver<serde_json::Value>, kind: &str| loop {
+        let ev = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        if ev["type"] == kind {
+            return ev;
+        }
+    };
+
+    // Claude: live default model + Fable 5.2, pids, approval, cancel, and stop
+    let (cid, rx) = start("claude");
+    let ready = wait(&rx, "ready");
+    assert_eq!(ready["currentModel"], "default");
+    assert_eq!(ready["currentMode"], "auto");
+    assert!(
+        ready["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["label"] == "Fable 5.2")
+    );
+    assert!(chat::session_pids(&handle).iter().any(|(id, _)| id == &cid));
+    block_on(chat::chat_send(
+        handle.clone(),
+        cid.clone(),
+        "hello".into(),
+        vec![],
+        None,
+        None,
+        None,
+    ))
+    .unwrap();
+    assert_eq!(wait(&rx, "delta")["text"], "hi");
+    let approval = wait(&rx, "approval");
+    block_on(chat::chat_approve(
+        handle.clone(),
+        cid.clone(),
+        approval["requestId"].as_str().unwrap().into(),
+        true,
+    ))
+    .unwrap();
+    assert!(wait(&rx, "turnDone")["error"].is_null());
+    block_on(chat::chat_cancel(handle.clone(), cid.clone())).unwrap();
+    assert!(wait(&rx, "turnDone")["error"].is_null());
+    chat::stop_session(&handle.state::<ChatSessions>(), &cid).unwrap();
+    wait(&rx, "exit");
+
+    // Codex: hidden model filtered, base64 image written to chat-images and removed on stop
+    let (xid, rx) = start("codex");
+    let ready = wait(&rx, "ready");
+    assert_eq!(ready["models"].as_array().unwrap().len(), 1);
+    assert_eq!(ready["models"][0]["id"], "gpt-6");
+    let img = ChatImageInput {
+        name: "shot.png".into(),
+        mime_type: "image/png".into(),
+        data_base64: "iVBORw0KGgo=".into(),
+    };
+    block_on(chat::chat_send(
+        handle.clone(),
+        xid.clone(),
+        "look".into(),
+        vec![img],
+        None,
+        None,
+        None,
+    ))
+    .unwrap();
+    assert_eq!(wait(&rx, "delta")["text"], "ok");
+    assert!(wait(&rx, "turnDone")["error"].is_null());
+    let images_dir = workspace.data().join("chat-images");
+    assert!(fs::read_dir(&images_dir).unwrap().next().is_some());
+    chat::stop_session(&handle.state::<ChatSessions>(), &xid).unwrap();
+    assert!(fs::read_dir(&images_dir).unwrap().next().is_none());
+
+    // Agy ACP: configOptions models preferred, model/effort/mode switch via set_config_option
+    let (aid, rx) = start("gemini");
+    let ready = wait(&rx, "ready");
+    assert_eq!(ready["currentModel"], "gemini-4-neon");
+    assert_eq!(ready["models"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        ready["models"][0]["efforts"],
+        serde_json::json!(["low", "high"])
+    );
+    block_on(chat::chat_send(
+        handle.clone(),
+        aid.clone(),
+        "hi".into(),
+        vec![],
+        Some("gemini-4-carbon".into()),
+        Some("low".into()),
+        Some("plan".into()),
+    ))
+    .unwrap();
+    assert_eq!(wait(&rx, "delta")["text"], "yo");
+    assert!(wait(&rx, "turnDone")["error"].is_null());
+    let calls = fs::read_to_string(home().path.join("acp-calls")).unwrap();
+    assert!(
+        calls.contains(r#""configId":"model""#)
+            && calls.contains(r#""configId":"thought_level""#)
+            && calls.contains(r#""configId":"mode""#)
+    );
+    chat::stop_session(&handle.state::<ChatSessions>(), &aid).unwrap();
 }

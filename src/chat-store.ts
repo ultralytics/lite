@@ -1,6 +1,7 @@
 // Ultralytics 🚀 AGPL-3.0 License - https://ultralytics.com/license
 
-import { invoke } from "@tauri-apps/api/core";
+import { Channel, invoke } from "@tauri-apps/api/core";
+import { type Agent, type ModelProvider, type Session, sessionLabel } from "@/types";
 
 const MAX_ITEMS = 400;
 const MAX_TOOL_OUTPUT = 200_000;
@@ -19,7 +20,7 @@ interface ChatMode {
 
 type ToolStatus = "running" | "done" | "error";
 
-export type ChatEvent =
+type ChatEvent =
   | {
       type: "ready";
       providerSessionId: string | null;
@@ -120,7 +121,7 @@ export function subscribeChat(sessionId: string, listener: () => void) {
   };
 }
 
-export function handleChatEvent(sessionId: string, event: ChatEvent): void {
+function handleChatEvent(sessionId: string, event: ChatEvent): void {
   const coalesce = event.type === "delta" || event.type === "tool";
   updateChat(
     sessionId,
@@ -255,12 +256,109 @@ export function clearChat(sessionId: string): void {
 }
 
 // A divider marks a provider switch, so the previous provider's models and modes go with it
-export function appendChatDivider(sessionId: string, label: string): void {
-  updateChat(sessionId, ({ items }) => ({ ...EMPTY, items: pushed(items, { kind: "divider", text: label }) }));
+export function switchChatSession(stopped: Session, agent: Agent, provider?: ModelProvider): Session {
+  const label = `Switched to ${sessionLabel({ agent, provider })}`;
+  updateChat(stopped.id, ({ items }) => ({ ...EMPTY, items: pushed(items, { kind: "divider", text: label }) }));
+  return {
+    ...stopped,
+    agent,
+    provider,
+    account: undefined,
+    accountLabel: undefined,
+    model: undefined,
+    reasoningEffort: undefined,
+    permissionMode: undefined,
+    flags: undefined,
+    providerSessionId: undefined,
+    uiMode: "chat",
+  };
 }
 
 export function decideApproval(sessionId: string, key: number, decision?: "allow" | "deny") {
   updateChat(sessionId, ({ items }) => ({
     items: items.map((item) => (item.kind === "approval" && item.key === key ? { ...item, decision } : item)),
   }));
+}
+
+export async function launchChatSession(
+  session: Session,
+  resume: boolean,
+  prompt: string | undefined,
+  hooks: {
+    isCurrent: () => boolean;
+    onProviderSessionId: (id: string) => void;
+    onWorking: () => void;
+    onAttention: () => void;
+    onIdle: () => void;
+    onExit: () => void;
+  },
+): Promise<string | null> {
+  const events = new Channel<ChatEvent>();
+  let ready = false;
+  let failed = false;
+  let busy = false;
+  let sendPendingPrompt: (() => void) | undefined;
+  events.onmessage = (event) => {
+    if (!hooks.isCurrent()) return;
+    handleChatEvent(session.id, event);
+    if (event.type === "ready") {
+      ready = true;
+      if (event.providerSessionId) hooks.onProviderSessionId(event.providerSessionId);
+      if (sendPendingPrompt) {
+        const send = sendPendingPrompt;
+        sendPendingPrompt = undefined;
+        send();
+      }
+    } else if (event.type === "delta" || event.type === "tool") {
+      if (!busy) {
+        busy = true;
+        hooks.onWorking();
+      }
+    } else if (event.type === "approval") {
+      hooks.onAttention();
+    } else if (event.type === "turnDone") {
+      if (event.error && !ready) {
+        failed = true;
+        sendPendingPrompt = undefined;
+      }
+      busy = false;
+      hooks.onIdle();
+      hooks.onAttention();
+    } else if (event.type === "exit") {
+      failed = true;
+      sendPendingPrompt = undefined;
+      busy = false;
+      hooks.onExit();
+    }
+  };
+  const providerSessionId = await invoke<string | null>("start_chat", {
+    events,
+    launch: {
+      sessionId: session.id,
+      rootId: session.rootId,
+      cwd: session.cwd,
+      providerSessionId: session.providerSessionId ?? null,
+      agent: session.agent,
+      provider: session.provider ?? null,
+      account: session.account ?? null,
+      model: session.model ?? null,
+      reasoningEffort: session.reasoningEffort ?? null,
+      permissionMode: session.permissionMode ?? null,
+      flags: session.flags ?? null,
+      resume,
+    },
+  });
+  if (prompt && !failed && hooks.isCurrent()) {
+    const sendPrompt = () => {
+      if (!hooks.isCurrent()) return;
+      void sendChatMessage(session.id, prompt, [], {
+        model: session.model,
+        reasoningEffort: session.reasoningEffort,
+        permissionMode: session.permissionMode,
+      }).catch(() => {});
+    };
+    if (ready) sendPrompt();
+    else sendPendingPrompt = sendPrompt;
+  }
+  return providerSessionId;
 }

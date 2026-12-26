@@ -684,13 +684,14 @@ export function TerminalView({
       provideLinks: (y, callback) => callback(terminalLinks(terminal, y, openLink, hoverLink)),
     });
     terminal.open(container);
-    // xterm activates links on the screen, then reports the same click to Codex at the terminal root.
+    // xterm activates links on the screen, then reports the same click to Codex or Antigravity at the root.
     const screen = terminal.element?.querySelector<HTMLElement>(".xterm-screen");
     screen?.addEventListener("mousedown", (event) => {
       if (
-        agentRef.current === "codex" &&
+        (agentRef.current === "codex" || agentRef.current === "gemini") &&
         terminal.modes.mouseTrackingMode !== "none" &&
         event.button === 0 &&
+        (IS_MAC || !event.shiftKey) &&
         screen.classList.contains("xterm-cursor-pointer")
       ) {
         event.preventDefault();

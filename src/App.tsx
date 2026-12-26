@@ -38,8 +38,8 @@ import {
   Search,
   Settings as SettingsIcon,
   SlidersHorizontal,
+  SquareTerminal,
   Sun,
-  Terminal as TerminalIcon,
   TextSelect,
   Trash2,
   X,
@@ -63,7 +63,6 @@ import { flushSync } from "react-dom";
 
 import { ActivityDialog, loadScore, SessionMetric, SidebarActivityCard, useActivity, useFrozenOrder } from "@/activity";
 import { ProviderIcon, UltralyticsLogomark } from "@/brand-icons";
-import type { ChatEvent } from "@/chat-store";
 import { Badge } from "@/components/ui/badge";
 import { ActionIconButton, Button } from "@/components/ui/button";
 import {
@@ -152,6 +151,7 @@ import type { TerminalMenu } from "@/terminal";
 import { applyTheme, contentZoomStyle, initialTheme, systemTheme, type Theme, useFontSize } from "@/theme";
 import {
   type Agent,
+  agentLabel,
   canUseChat,
   defaultSessionName,
   folderName,
@@ -170,14 +170,14 @@ const WORKING_KEY = "lite.working.v1";
 const SESSION_VIEW_KEY = "lite.sessionView.v1";
 const REMOTE_SSH_KEY = "lite.remoteSsh.v1";
 const DEFAULT_UI_MODE_KEY = "lite.uiMode.v1";
-let chatStore: Promise<typeof import("@/chat-store")> | undefined;
-const loadChatStore = () =>
-  (chatStore ??= import("@/chat-store").catch((reason) => {
-    chatStore = undefined;
+let chatModule: Promise<typeof import("@/chat-view")> | undefined;
+const loadChat = () =>
+  (chatModule ??= import("@/chat-view").catch((reason) => {
+    chatModule = undefined;
     throw reason;
   }));
-const withChat = (fn: (store: typeof import("@/chat-store")) => void) => {
-  if (chatStore) void chatStore.then(fn).catch(() => {});
+const withChat = (fn: (chat: typeof import("@/chat-view")) => void) => {
+  if (chatModule) void chatModule.then(fn).catch(() => {});
 };
 type SessionGrouping = "none" | "repository" | "directory" | "state";
 type SessionSort = "newest" | "oldest" | "name-asc" | "name-desc" | "manual";
@@ -332,7 +332,7 @@ const SIDES = {
   sidebar: { size: "20%", max: "30%" },
   inspector: { size: "25%", max: "40%" },
 } as const;
-const ChatView = lazy(() => import("@/chat-view").then((module) => ({ default: module.ChatView })));
+const ChatView = lazy(() => loadChat().then((module) => ({ default: module.ChatView })));
 const TerminalView = lazy(() => import("@/terminal").then((module) => ({ default: module.TerminalView })));
 const ReleaseNotes = lazy(() => import("@/code-preview").then((module) => ({ default: module.MarkdownPreview })));
 // The version is known from the start, so the badge shows it throughout and only its color waits on
@@ -2663,69 +2663,27 @@ function App() {
             );
           }
         }
+        const nativePrompt = session.agent === "claude" || session.agent === "gemini";
         let providerSessionId: string | null;
-        let chatReady = false;
-        let sendPendingPrompt: (() => void) | undefined;
         if (chat) {
-          const store = await loadChatStore();
-          const events = new Channel<ChatEvent>();
-          let chatBusy = false;
-          events.onmessage = (event) => {
-            if (runs.current.get(session.id)?.id !== runId) return;
-            store.handleChatEvent(session.id, event);
-            if (event.type === "ready") {
-              chatReady = true;
-              if (event.providerSessionId) {
-                setSessions((current) =>
-                  current.map((item) =>
-                    item.id === session.id
-                      ? { ...item, providerSessionId: event.providerSessionId ?? undefined }
-                      : item,
-                  ),
-                );
-              }
-              if (sendPendingPrompt) {
-                const send = sendPendingPrompt;
-                sendPendingPrompt = undefined;
-                send();
-              }
-            } else if (event.type === "delta" || event.type === "tool") {
-              if (!chatBusy) {
-                chatBusy = true;
-                clearAttention(session.id);
-                markWorking(session.id, true);
-              }
-            } else if (event.type === "approval") {
-              notifyAttention(session.id);
-            } else if (event.type === "turnDone") {
-              if (event.error && !chatReady) sendPendingPrompt = undefined;
-              chatBusy = false;
-              clearWorking(session.id);
-              notifyAttention(session.id);
-            } else if (event.type === "exit") {
-              sendPendingPrompt = undefined;
-              chatBusy = false;
+          const store = await loadChat();
+          providerSessionId = await store.launchChatSession(session, resume === true, prompt, {
+            isCurrent: () => runs.current.get(session.id)?.id === runId,
+            onProviderSessionId: (id) =>
+              setSessions((current) =>
+                current.map((item) => (item.id === session.id ? { ...item, providerSessionId: id } : item)),
+              ),
+            onWorking: () => {
+              clearAttention(session.id);
+              markWorking(session.id, true);
+            },
+            onAttention: () => notifyAttention(session.id),
+            onIdle: () => clearWorking(session.id),
+            onExit: () => {
               endRun(session.id);
               setSessions((current) =>
                 current.map((item) => (item.id === session.id ? { ...item, running: false } : item)),
               );
-            }
-          };
-          providerSessionId = await invoke<string | null>("start_chat", {
-            events,
-            launch: {
-              sessionId: session.id,
-              rootId: session.rootId,
-              cwd: session.cwd,
-              providerSessionId: session.providerSessionId ?? null,
-              agent: session.agent,
-              provider: session.provider ?? null,
-              account: session.account ?? null,
-              model: session.model ?? null,
-              reasoningEffort: session.reasoningEffort ?? null,
-              permissionMode: session.permissionMode ?? null,
-              flags: session.flags ?? null,
-              resume: resume === true,
             },
           });
         } else {
@@ -2748,7 +2706,7 @@ function App() {
               reasoningEffort: session.reasoningEffort,
               flags: session.flags,
               mode: session.mode,
-              initialPrompt: session.agent === "claude" ? (prompt ?? null) : null,
+              initialPrompt: nativePrompt ? (prompt ?? null) : null,
               theme: themeRef.current,
               resume: resume === true,
               fork,
@@ -2766,31 +2724,16 @@ function App() {
               : item,
           ),
         );
-        if (chat) {
-          if (prompt) {
-            const store = await loadChatStore();
-            const sendPrompt = () => {
-              if (runs.current.get(session.id)?.id !== runId) return;
-              void store
-                .sendChatMessage(session.id, prompt, [], {
-                  model: session.model,
-                  reasoningEffort: session.reasoningEffort,
-                  permissionMode: session.permissionMode,
-                })
-                .catch(() => {});
-            };
-            if (chatReady) sendPrompt();
-            else sendPendingPrompt = sendPrompt;
-          }
-        } else if (session.agent === "codex" && !providerSessionId) {
-          // A fresh Codex thread has no previous task to continue.
+        if (chat) return true;
+        // A fresh Codex or Antigravity conversation has no previous task to continue.
+        if ((session.agent === "codex" || session.agent === "gemini") && !providerSessionId) {
           if (session.providerSessionId || prompt)
             toast.add({
-              title: "Started a new Codex conversation",
+              title: `Started a new ${agentLabel(session.agent)} conversation`,
               description: `No saved history was found for ${session.name}.`,
               type: "warning",
             });
-        } else if (prompt && session.agent !== "claude") runOnStart(session.id, prompt);
+        } else if (prompt && !nativePrompt) runOnStart(session.id, prompt);
         return true;
       } catch (reason) {
         if (runs.current.get(session.id)?.id === runId) endRun(session.id);
@@ -3151,7 +3094,7 @@ function App() {
     clearWorking(session.id);
     // The resumed process draws its conversation again, so the old output is not replayed above it.
     resetOutput(session.id);
-    withChat((store) => store.resetChat(session.id));
+    withChat((chat) => chat.resetChat(session.id));
     let stopped: Session;
     try {
       stopped = await prepare({ ...session, running: false });
@@ -3173,29 +3116,17 @@ function App() {
   }
 
   function switchChatProvider(session: Session, agent: Agent, provider?: ModelProvider) {
-    void restartSession(
-      session,
-      true,
-      false,
-      async (stopped) => {
-        const store = await loadChatStore();
-        store.appendChatDivider(stopped.id, `Switched to ${sessionLabel({ agent, provider })}`);
-        return {
-          ...stopped,
-          agent,
-          provider,
-          account: undefined,
-          accountLabel: undefined,
-          model: undefined,
-          reasoningEffort: undefined,
-          permissionMode: undefined,
-          flags: undefined,
-          providerSessionId: undefined,
-          uiMode: "chat",
-        };
-      },
-      false,
-    );
+    void loadChat()
+      .then((chat) =>
+        restartSession(
+          session,
+          true,
+          false,
+          async (stopped) => chat.switchChatSession(stopped, agent, provider),
+          false,
+        ),
+      )
+      .catch((reason) => setError(String(reason)));
   }
 
   function restartAllSessions() {
@@ -4006,7 +3937,7 @@ function App() {
                           aria-hidden={!isActive}
                           className={`absolute inset-0 ${isActive ? "" : "invisible translate-x-[-200vw]"}`}
                         >
-                          <PanelBoundary key={session.id}>
+                          <PanelBoundary>
                             <Suspense fallback={<div className="absolute inset-0 bg-background" />}>
                               {chat ? (
                                 <ChatView
@@ -4107,17 +4038,17 @@ function App() {
                         ) : null}
                         {canUseChat(selected)
                           ? (() => {
-                              const chat = isChatSession(selected);
-                              const label = chat ? "Switch to Terminal" : "Switch to Unified UI";
+                              const selectedChat = isChatSession(selected);
+                              const uiLabel = selectedChat ? "Switch to Terminal" : "Switch to Unified UI";
                               return (
                                 <ActionIconButton
                                   size="icon-sm"
-                                  tooltip={label}
-                                  aria-label={label}
+                                  tooltip={uiLabel}
+                                  aria-label={uiLabel}
                                   disabled={selectedStarting}
                                   onClick={() => toggleUiMode(selected)}
                                 >
-                                  {chat ? <TerminalIcon /> : <MessageSquare />}
+                                  {selectedChat ? <SquareTerminal /> : <MessageSquare />}
                                 </ActionIconButton>
                               );
                             })()

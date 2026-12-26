@@ -193,12 +193,15 @@ pub(crate) struct AdapterState {
     pub current_mode: Option<String>,
     pub launch_mode: Option<String>,
     pub codex_sandbox_type: Option<String>,
+    pub model_uses_config: bool,
     pub mode_uses_config: bool,
     pub has_thought_level: bool,
     pub pending_approvals: HashMap<String, PendingApproval>,
     pub cwd: PathBuf,
     pub resume: bool,
     pub temp_images: Vec<PathBuf>,
+    claude_resolved: HashMap<String, String>,
+    claude_model_unpinned: bool,
     ready: bool,
     codex_models_ready: bool,
     codex_thread_ready: bool,
@@ -405,34 +408,60 @@ fn parse_claude(state: &mut AdapterState, msg: &Value) -> ParseOut {
             if msg["response"]["request_id"] == "lite-init"
                 && msg["response"]["subtype"] == "success" =>
         {
-            let models: Vec<ChatModel> = msg
+            let mut models = Vec::new();
+            let mut resolved = HashMap::new();
+            let mut has_default = false;
+            let track_resolved = state.current_model.is_none() || state.claude_model_unpinned;
+            for m in msg
                 .pointer("/response/response/models")
                 .and_then(Value::as_array)
                 .into_iter()
                 .flatten()
-                .filter_map(|m| {
-                    let id = m["value"].as_str()?;
-                    let efforts: Vec<String> = m["supportedEffortLevels"]
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .filter_map(|e| e.as_str().map(str::to_owned))
-                        .collect();
-                    let default_effort = efforts
-                        .iter()
-                        .find(|e| e.as_str() == "high")
-                        .or_else(|| efforts.first())
-                        .cloned();
-                    Some(ChatModel {
-                        id: id.into(),
-                        label: m["displayName"].as_str().unwrap_or(id).into(),
-                        efforts,
-                        default_effort,
-                    })
-                })
-                .collect();
+            {
+                let Some(id) = m["value"].as_str() else {
+                    continue;
+                };
+                if id == "default" {
+                    has_default = true;
+                } else if track_resolved && let Some(rm) = m["resolvedModel"].as_str() {
+                    resolved.insert(rm.into(), id.into());
+                }
+                let efforts: Vec<String> = m["supportedEffortLevels"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|e| e.as_str().map(str::to_owned))
+                    .collect();
+                let default_effort = efforts
+                    .iter()
+                    .find(|e| e.as_str() == "high")
+                    .or_else(|| efforts.first())
+                    .cloned();
+                models.push(ChatModel {
+                    id: id.into(),
+                    label: m["displayName"].as_str().unwrap_or(id).into(),
+                    efforts,
+                    default_effort,
+                });
+            }
             if !models.is_empty() {
                 state.models = models;
+                if let Some(cur) = state
+                    .current_model
+                    .as_deref()
+                    .filter(|_| state.claude_model_unpinned)
+                {
+                    if let Some(alias) = resolved.remove(cur) {
+                        state.current_model = Some(alias);
+                    }
+                    state.claude_model_unpinned = false;
+                } else if state.current_model.is_none() && has_default {
+                    state.current_model = Some("default".into());
+                    state.claude_model_unpinned = true;
+                }
+                if state.current_model.is_none() || state.claude_model_unpinned {
+                    state.claude_resolved = resolved;
+                }
             }
             state.modes = mode_list(CLAUDE_MODES);
             if let Some(mode) = pstr(msg, "/response/response/current_permission_mode") {
@@ -441,8 +470,15 @@ fn parse_claude(state: &mut AdapterState, msg: &Value) -> ParseOut {
             events.push(state.mark_ready());
         }
         "system" if msg["subtype"] == "init" => {
-            if state.current_model.is_none() {
-                state.current_model = msg["model"].as_str().map(str::to_owned);
+            if (state.current_model.is_none() || state.claude_model_unpinned)
+                && let Some(model) = msg["model"].as_str()
+            {
+                state.current_model = Some(
+                    std::mem::take(&mut state.claude_resolved)
+                        .remove(model)
+                        .unwrap_or_else(|| model.into()),
+                );
+                state.claude_model_unpinned = state.models.is_empty();
             }
             if state.current_mode.is_none()
                 && let Some(mode) = msg["permissionMode"].as_str()
@@ -706,6 +742,9 @@ fn parse_codex(state: &mut AdapterState, msg: &Value) -> ParseOut {
                 .into_iter()
                 .flatten()
                 .filter_map(|m| {
+                    if m["hidden"] == true {
+                        return None;
+                    }
                     let id = m["id"].as_str()?;
                     let efforts = m["supportedReasoningEfforts"]
                         .as_array()
@@ -905,7 +944,15 @@ fn parse_acp(state: &mut AdapterState, msg: &Value) -> ParseOut {
         };
         let acp_list = |arr_ptr: &str, id_key: &str, cur_ptr: &str, cfg_id: &str| {
             let opt = config.iter().copied().find(|c| c["id"] == cfg_id);
-            let mut items: Vec<(String, String)> = result
+            let cfg_cur = opt.and_then(|c| c["currentValue"].as_str());
+            let res_cur = pstr(result, cur_ptr);
+            if let Some(items) = opt.map(acp_options).filter(|items| !items.is_empty()) {
+                let current = cfg_cur
+                    .or_else(|| res_cur.filter(|cur| items.iter().any(|(id, _)| id == cur)))
+                    .map(str::to_owned);
+                return (items, current, true);
+            }
+            let items: Vec<(String, String)> = result
                 .pointer(arr_ptr)
                 .and_then(Value::as_array)
                 .into_iter()
@@ -915,25 +962,15 @@ fn parse_acp(state: &mut AdapterState, msg: &Value) -> ParseOut {
                     Some((id.into(), m["name"].as_str().unwrap_or(id).into()))
                 })
                 .collect();
-            let used_config = if items.is_empty()
-                && let Some(opt) = opt
-            {
-                items = acp_options(opt);
-                !items.is_empty()
-            } else {
-                false
-            };
-            let current = pstr(result, cur_ptr)
-                .or_else(|| opt.and_then(|c| c["currentValue"].as_str()))
-                .map(str::to_owned);
-            (items, current, used_config)
+            (items, res_cur.or(cfg_cur).map(str::to_owned), false)
         };
-        let (models, current_model, _) = acp_list(
+        let (models, current_model, model_used_config) = acp_list(
             "/models/availableModels",
             "modelId",
             "/models/currentModelId",
             "model",
         );
+        state.model_uses_config = model_used_config;
         if !models.is_empty() {
             state.models = models
                 .into_iter()
@@ -946,13 +983,13 @@ fn parse_acp(state: &mut AdapterState, msg: &Value) -> ParseOut {
         if state.current_effort.is_none() {
             state.current_effort = default_effort;
         }
-        let (modes, current_mode, used_config) = acp_list(
+        let (modes, current_mode, mode_used_config) = acp_list(
             "/modes/availableModes",
             "id",
             "/modes/currentModeId",
             "mode",
         );
-        state.mode_uses_config = used_config;
+        state.mode_uses_config = mode_used_config;
         if !modes.is_empty() {
             state.modes = modes
                 .into_iter()
@@ -1508,24 +1545,34 @@ pub async fn chat_send<R: Runtime>(
                 }
                 Protocol::Acp => {
                     let sid = provider_id.ok_or(starting_error)?;
-                    if let Some(m) = changed_model {
-                        let id = state.alloc_id();
-                        messages.push(rpc(Some(id), "session/set_model", json!({"sessionId":sid,"modelId":m})));
+                    let acp_set = |id: u64, cfg: &str, fallback: Option<(&str, &str)>, val: &str| match fallback {
+                        Some((method, key)) => rpc(Some(id), method, json!({"sessionId":sid,key:val})),
+                        None => rpc(Some(id), "session/set_config_option", json!({"sessionId":sid,"configId":cfg,"value":val})),
+                    };
+                    if let Some(m) = changed_model
+                        && (state.models.is_empty() || state.models.iter().any(|item| item.id == m))
+                    {
+                        let fallback = (!state.model_uses_config).then_some(("session/set_model", "modelId"));
+                        messages.push(acp_set(state.alloc_id(), "model", fallback, m));
                         model_sent = true;
                     }
-                    if state.has_thought_level && let Some(e) = changed_effort {
-                        let id = state.alloc_id();
-                        messages.push(rpc(Some(id), "session/set_config_option", json!({"sessionId":sid,"configId":"thought_level","value":e})));
+                    let effective_model = model_sent
+                        .then_some(next_model.as_deref())
+                        .flatten()
+                        .or(state.current_model.as_deref());
+                    let effort_allowed = state.models.is_empty()
+                        || state
+                            .models
+                            .iter()
+                            .find(|item| Some(item.id.as_str()) == effective_model)
+                            .is_some_and(|item| item.efforts.iter().any(|lvl| Some(lvl.as_str()) == changed_effort));
+                    if state.has_thought_level && let Some(e) = changed_effort && effort_allowed {
+                        messages.push(acp_set(state.alloc_id(), "thought_level", None, e));
                         effort_sent = true;
                     }
                     if let Some(m) = changed_mode && state.modes.iter().any(|item| item.id == m) {
-                        let id = state.alloc_id();
-                        let req = if state.mode_uses_config {
-                            rpc(Some(id), "session/set_config_option", json!({"sessionId":sid,"configId":"mode","value":m}))
-                        } else {
-                            rpc(Some(id), "session/set_mode", json!({"sessionId":sid,"modeId":m}))
-                        };
-                        messages.push(req);
+                        let fallback = (!state.mode_uses_config).then_some(("session/set_mode", "modeId"));
+                        messages.push(acp_set(state.alloc_id(), "mode", fallback, m));
                         mode_sent = true;
                     }
                     let mut prompt = Vec::new();
@@ -1552,6 +1599,7 @@ pub async fn chat_send<R: Runtime>(
         {
             if model_sent {
                 state.current_model = next_model;
+                state.claude_model_unpinned = false;
             }
             if effort_sent {
                 state.current_effort = next_effort;
