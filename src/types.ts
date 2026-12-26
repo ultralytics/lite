@@ -21,8 +21,11 @@ export interface Session {
   // Provider model chosen when the session was created; absent for providers that own model choice.
   model?: string;
   reasoningEffort?: string;
+  permissionMode?: string;
   // CLI flags typed when the session was created, passed again on every launch so a resume keeps them.
   flags?: string;
+  // Optional structured chat UI view instead of the default PTY terminal.
+  uiMode?: "terminal" | "chat";
   // Sign-in and rebuild commands are temporary sessions; neither is stored or resumed.
   mode?: "login" | "rebuild";
   name: string;
@@ -83,6 +86,16 @@ export function sessionLabel({
   const label = accountLabel || account;
   return label ? `${agentLabels[agent]} · ${label}` : agentLabels[agent];
 }
+
+export function canUseChat(session: Pick<Session, "agent" | "mode" | "host">): boolean {
+  return session.agent !== "shell" && !session.mode && !session.host;
+}
+
+export function isChatSession(session: Pick<Session, "agent" | "mode" | "host" | "uiMode">): boolean {
+  return canUseChat(session) && session.uiMode === "chat";
+}
+
+export const DIRECT_IMAGE = /^(?:data:|blob:|https?:\/\/)/i;
 
 // The last real segment of a path, on either separator; empty when the path has none.
 export function folderName(path: string): string {

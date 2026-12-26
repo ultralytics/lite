@@ -29,12 +29,15 @@ fn antigravity_restores_the_recorded_conversation() {
         ["--conversation", "12345678-abcd-ef01-2345-6789abcdef01"]
     );
     let settings: serde_json::Value =
-        serde_json::from_str(&antigravity_settings("title command", true)).unwrap();
+        serde_json::from_str(&antigravity_settings(Some("title command"), true)).unwrap();
     assert_eq!(settings["modelProvider"], "gemini");
     assert_eq!(settings["title"]["command"], "title command");
     let account: serde_json::Value =
-        serde_json::from_str(&antigravity_settings("title command", false)).unwrap();
+        serde_json::from_str(&antigravity_settings(Some("title command"), false)).unwrap();
     assert!(account.get("modelProvider").is_none());
+    let acp: serde_json::Value = serde_json::from_str(&antigravity_settings(None, true)).unwrap();
+    assert_eq!(acp["modelProvider"], "gemini");
+    assert!(acp.get("title").is_none());
 }
 
 #[test]
@@ -513,6 +516,7 @@ impl Workspace {
             .manage(Roots::default())
             .manage(FileBrowserSettings::default())
             .manage(Sessions::default())
+            .manage(chat::ChatSessions::default())
             .manage(ActivitySampler::default())
             .manage(ProviderSessions::default())
             .manage(Installer::default())
@@ -1125,7 +1129,12 @@ fn terminal_sessions_run_reattach_watch_agents_and_exit() {
     launch.mode = Some("rebuild".into());
     workspace.spawn(&rebuild, launch).unwrap();
     rebuild.wait_for("\x1b]6973;lite-rebuild-finished\x07");
-    stop_session(sessions(), id.clone()).unwrap();
+    stop_session(
+        sessions(),
+        workspace.app.state::<chat::ChatSessions>(),
+        id.clone(),
+    )
+    .unwrap();
     assert_eq!(next(&exits)["runId"], "rebuild");
 
     // Launches the app cannot honor are refused before anything starts
@@ -2106,4 +2115,107 @@ LISTEN 0 128 0.0.0.0:8080 0.0.0.0:* users:((\"claude\",pid=1234,fd=8))
     .map(std::ffi::OsString::from)
     .collect();
     assert_eq!(format_command(&args).as_deref(), Some("node --port=3000"));
+}
+
+#[test]
+fn chat_parsers_and_base64_handle_all_protocols() {
+    use chat::{
+        AdapterState, ChatEvent, Protocol, ReadLine, decode_base64, parse_line, read_bounded_line,
+        tail_utf8,
+    };
+    use serde_json::json;
+
+    assert_eq!(
+        decode_base64("aGVs bG8A\nd29ybGT/").unwrap(),
+        b"hello\x00world\xff"
+    );
+    assert!(
+        decode_base64("abc").is_err()
+            && decode_base64("ab=c").is_err()
+            && decode_base64("AA==AAAA").is_err()
+    );
+    assert_eq!(tail_utf8("ééé", 3), "é");
+
+    let huge = format!("{}\nnext\n", "x".repeat(chat::MAX_CHAT_LINE_BYTES + 32));
+    let (mut reader, mut buf) = (std::io::BufReader::new(huge.as_bytes()), Vec::new());
+    assert_eq!(
+        read_bounded_line(&mut reader, &mut buf).unwrap(),
+        ReadLine::TooLong
+    );
+    assert_eq!(
+        read_bounded_line(&mut reader, &mut buf).unwrap(),
+        ReadLine::Line
+    );
+    assert_eq!(buf, b"next\n");
+
+    let mut claude = AdapterState::default();
+    let (ev, _, _) = parse_line(
+        Protocol::Claude,
+        &mut claude,
+        &json!({"type":"control_response","response":{"request_id":"lite-init","subtype":"success","response":{"current_permission_mode":"auto","models":[{"value":"fable","displayName":"Fable 5.2","supportedEffortLevels":["low","high","max"]},{"value":"claude-haiku-4-5","displayName":"Haiku 4.5"}]}}}),
+    );
+    assert!(
+        matches!(ev.as_slice(), [ChatEvent::Ready { models, modes, current_mode, .. }] if models[0].label == "Fable 5.2" && models[0].efforts == ["low", "high", "max"] && models[1].efforts.is_empty() && modes.len() == 5 && current_mode.as_deref() == Some("auto"))
+    );
+    assert!(
+        matches!(parse_line(Protocol::Claude, &mut claude, &json!({"type":"assistant","message":{"content":[{"type":"tool_use","id":"t1","name":"Bash","input":{"command":"ls"}}]}})).0.as_slice(), [ChatEvent::Tool { id, status: "running", .. }] if id == "t1")
+    );
+    assert!(
+        matches!(parse_line(Protocol::Claude, &mut claude, &json!({"type":"control_request","request_id":"r1","request":{"subtype":"can_use_tool","tool_name":"Bash","input":{"command":"rm x"}}})).0.as_slice(), [ChatEvent::Approval { request_id, .. }] if request_id == "r1")
+    );
+    let (ev, _, sid) = parse_line(
+        Protocol::Claude,
+        &mut claude,
+        &json!({"type":"result","session_id":"s-1","is_error":false}),
+    );
+    assert_eq!(sid.as_deref(), Some("s-1"));
+    assert!(matches!(
+        ev.as_slice(),
+        [ChatEvent::TurnDone { error: None }]
+    ));
+
+    let mut codex = AdapterState::default();
+    codex.cwd = PathBuf::from("/tmp/repo");
+    codex.launch_mode = Some("read-only".into());
+    let replies = parse_line(Protocol::Codex, &mut codex, &json!({"id":1})).1;
+    assert_eq!(replies.len(), 3);
+    assert_eq!(replies[2]["params"]["sandbox"], "read-only");
+    assert!(parse_line(Protocol::Codex, &mut codex, &json!({"id":2,"result":{"data":[{"id":"gpt-6","displayName":"GPT-6","supportedReasoningEfforts":[{"reasoningEffort":"high"}],"defaultReasoningEffort":"high"}]}})).0.is_empty());
+    let (ev, _, tid) = parse_line(
+        Protocol::Codex,
+        &mut codex,
+        &json!({"id":3,"result":{"thread":{"id":"th-1"},"model":"gpt-6","approvalPolicy":"never","sandbox":{"type":"workspaceWrite"}}}),
+    );
+    assert_eq!(tid.as_deref(), Some("th-1"));
+    assert!(
+        matches!(ev.as_slice(), [ChatEvent::Ready { models, modes, current_mode, .. }] if models[0].id == "gpt-6" && modes.len() == 4 && current_mode.as_deref() == Some("full-auto"))
+    );
+    assert!(
+        matches!(parse_line(Protocol::Codex, &mut codex, &json!({"method":"item/agentMessage/delta","params":{"delta":"hi"}})).0.as_slice(), [ChatEvent::Delta { kind: "text", text }] if text == "hi")
+    );
+    assert!(
+        matches!(parse_line(Protocol::Codex, &mut AdapterState::default(), &json!({"id":4,"error":{"message":"auth failed"}})).0.as_slice(), [ChatEvent::TurnDone { error: Some(msg) }] if msg == "auth failed")
+    );
+
+    let mut acp = AdapterState::default();
+    acp.cwd = PathBuf::from("/tmp/repo");
+    assert_eq!(
+        parse_line(Protocol::Acp, &mut acp, &json!({"id":1})).1[0]["method"],
+        "session/new"
+    );
+    let (ev, _, sid) = parse_line(
+        Protocol::Acp,
+        &mut acp,
+        &json!({"id":2,"result":{"sessionId":"acp-1","models":{"currentModelId":"m1","availableModels":[{"modelId":"m1","name":"Model 1"}]},"modes":{"currentModeId":"auto","availableModes":[{"id":"default","name":"Default"},{"id":"auto","name":"Auto"}]},"configOptions":[{"id":"thought_level","currentValue":"medium","options":[{"value":"low"},{"value":"medium"}]}]}}),
+    );
+    assert_eq!(sid.as_deref(), Some("acp-1"));
+    assert!(
+        matches!(ev.as_slice(), [ChatEvent::Ready { models, modes, current_mode, .. }] if models[0].efforts == ["low", "medium"] && modes.len() == 2 && current_mode.as_deref() == Some("auto"))
+    );
+    assert!(
+        matches!(parse_line(Protocol::Acp, &mut acp, &json!({"id":7,"method":"session/request_permission","params":{"toolCall":{"title":"Run ls"},"options":[{"optionId":"y","kind":"allow_once"},{"optionId":"n","kind":"reject_once"}]}})).0.as_slice(), [ChatEvent::Approval { request_id, .. }] if request_id == "7")
+    );
+    assert!(
+        matches!(parse_line(Protocol::Acp, &mut AdapterState::default(), &json!({"id":4,"error":{"message":"quota exceeded"}})).0.as_slice(), [ChatEvent::TurnDone { error: Some(msg) }] if msg == "quota exceeded")
+    );
 }

@@ -228,6 +228,8 @@ export function SettingsDialog({
   onKeepAwakeChange,
   remoteSsh,
   onRemoteSshChange,
+  defaultChatUi,
+  onDefaultChatUiChange,
   theme,
   onThemeChange,
   terminalFont,
@@ -251,6 +253,8 @@ export function SettingsDialog({
   onKeepAwakeChange: (enabled: boolean) => void;
   remoteSsh: boolean;
   onRemoteSshChange: (enabled: boolean) => void;
+  defaultChatUi: boolean;
+  onDefaultChatUiChange: (enabled: boolean) => void;
   theme: Theme;
   onThemeChange: (theme: Theme) => void;
   terminalFont: string;
@@ -332,6 +336,7 @@ export function SettingsDialog({
     onResetAppearance();
     onKeepAwakeChange(false);
     onRemoteSshChange(false);
+    onDefaultChatUiChange(false);
     saveShortcuts({});
     if (notificationsSupported && !notifications) await onNotificationsChange(true);
   }
@@ -462,6 +467,16 @@ export function SettingsDialog({
                 </Setting>
                 <Setting title="SSH hosts" description="Offer an SSH tab when starting a session.">
                   <Switch aria-label="SSH hosts" checked={remoteSsh} onCheckedChange={onRemoteSshChange} />
+                </Setting>
+                <Setting
+                  title="Unified UI by default"
+                  description="Open new local agent sessions in the structured chat view instead of the terminal."
+                >
+                  <Switch
+                    aria-label="Unified UI by default"
+                    checked={defaultChatUi}
+                    onCheckedChange={onDefaultChatUiChange}
+                  />
                 </Setting>
                 <Setting title="Keep computer awake" description="Prevent sleep while any session is working.">
                   <Switch aria-label="Keep computer awake" checked={keepAwake} onCheckedChange={onKeepAwakeChange} />
