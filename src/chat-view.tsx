@@ -311,7 +311,7 @@ function ChatComposer({
   const attach = useCallback((files: File[]) => {
     for (const file of files) {
       if (!file.type.startsWith("image/")) continue;
-      const name = file.name || "pasted-image.png";
+      const name = file.name || `pasted-image.${(file.type.slice(6).split("+")[0] || "png").replace(/^jpeg$/, "jpg")}`;
       if (file.size > MAX_IMAGE_BYTES) {
         toast.add({ title: `${name} is larger than 10 MB`, type: "error" });
         continue;
@@ -451,7 +451,7 @@ function ChatComposer({
                 if (file.type.startsWith("image/")) files.push(file);
               }
             }
-            if (!files.length) return;
+            if (!files.length || event.clipboardData.getData("text/plain")) return;
             event.preventDefault();
             attach(files);
           }}
