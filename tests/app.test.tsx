@@ -6,6 +6,7 @@
 import { describe, expect, spyOn, test } from "bun:test";
 import { Terminal } from "@xterm/xterm";
 import { IS_MAC } from "../src/shortcuts";
+import type { Permissions } from "../src/types";
 import { calls, ipc } from "./setup";
 
 const settle = (ms = 0) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -106,19 +107,30 @@ const terminalFind = async () => {
 };
 const matches = () => pane().querySelector("[aria-live]")?.textContent ?? "";
 
+const permit = (fullDiskAccess: boolean, notifications: Permissions["notifications"]): Permissions => {
+  const value = { fullDiskAccess, notifications };
+  ipc.permissions = () => value;
+  return value;
+};
+const refocus = async () => {
+  window.dispatchEvent(new Event("focus"));
+  await settle();
+};
+const onboarding = () => document.querySelector('section[aria-label="Set up Lite"]');
+
 let shellId = "";
 let claude: Spawn;
 let worktreeId = "";
 
 describe("app", () => {
   test("starts up, switches theme, and opens settings, a new session and the palette", async () => {
-    for (const cmd of ["startup_ready", "local_repo", "notifications_supported"]) await recorded(cmd, 0);
+    for (const cmd of ["startup_ready", "local_repo", "permissions"]) await recorded(cmd, 0);
     const dark = document.documentElement.classList.contains("dark");
     await click(button(dark ? "Switch to light mode" : "Switch to dark mode"));
     expect(document.documentElement.classList.contains("dark")).toBe(!dark);
     expect(localStorage.getItem("lite.theme")).toBe(dark ? "light" : "dark");
     await press(",", "Comma", mod);
-    expect(dialog()?.textContent).toContain("Repositories folder");
+    await waitFor(() => dialog()?.textContent?.includes("Repositories folder"), "Settings dialog");
     await press("Escape", "Escape");
     await click(button("New session"));
     for (const agent of ["Codex", "Claude Code", "Shell"]) expect(dialog()?.textContent).toContain(agent);
@@ -753,7 +765,7 @@ describe("app", () => {
     };
     const settings = () => dialog()?.textContent ?? "";
     // Read each time Settings opens
-    ipc.notifications_supported = () => true;
+    permit(false, "authorized");
     ipc.hide_hidden_files = () => true;
     let keys: Record<string, string> = { codex: "sk-pr" };
     ipc.provider_auth = () => [
@@ -842,9 +854,26 @@ describe("app", () => {
     // On by default: turning it off is remembered, and turning it on asks the system, which can refuse
     await toggle("Notifications");
     expect(localStorage.getItem("lite.notifications")).toBe("false");
-    ipc.request_notification_permission = () => false;
+    ipc.request_permission = () => permit(false, "authorized");
     await toggle("Notifications");
-    await waitFor(() => settings().includes("Allow notifications for Lite"), "the refusal");
+    await waitFor(() => localStorage.getItem("lite.notifications") === "true", "notifications to turn back on");
+    await toggle("Notifications");
+    ipc.request_permission = () => permit(false, "denied");
+    await toggle("Notifications");
+    await waitFor(() => settings().includes("Blocked in macOS System Settings."), "the refusal");
+    from = calls.length;
+    await click(byText("Open Settings"));
+    expect(await recorded("request_permission", from)).toEqual({ kind: "notifications" });
+    permit(false, "authorized");
+    await refocus();
+    await waitFor(() => localStorage.getItem("lite.notifications") === "true", "the grant");
+    ipc.request_permission = () => permit(false, "authorized");
+    from = calls.length;
+    await click(byText("Enable Full Disk Access"));
+    expect(await recorded("request_permission", from)).toEqual({ kind: "fullDiskAccess" });
+    permit(true, "authorized");
+    await refocus();
+    await waitFor(() => settings().includes("Allowed") && !byText("Set up…"), "both permissions");
 
     let finish: (error: Error) => void = () => {};
     ipc.check_update = () => ({
@@ -1011,5 +1040,28 @@ describe("app", () => {
     const stopped = calls.slice(from).filter(([cmd]) => cmd === "stop_session").length;
     expect(stopped).toBeGreaterThan(1);
     expect(calls.slice(from).filter(([cmd]) => cmd === "delete_session_data").length).toBe(stopped);
+  });
+
+  test("onboarding shows both permissions on one page and finishes cleanly", async () => {
+    permit(false, "notDetermined");
+    await press(",", "Comma", mod);
+    await click(await waitFor(() => byText("Set up…"), "the setup button"));
+    await waitFor(() => !dialog() && onboarding(), "onboarding to mount");
+    expect(onboarding()?.textContent).toContain("Full Disk Access");
+    expect(onboarding()?.textContent).toContain("Notifications");
+    ipc.request_permission = () => permit(false, "notDetermined");
+    await click(byText("Enable Full Disk Access"));
+    await waitFor(() => onboarding()?.textContent?.includes("Turn on Lite in System Settings"), "the Settings hint");
+    permit(true, "notDetermined");
+    await refocus();
+    await waitFor(
+      () => byText("Continue") && !onboarding()?.textContent?.includes("Turn on Lite in System Settings"),
+      "Full Disk Access grant on refocus",
+    );
+    ipc.request_permission = () => permit(true, "authorized");
+    await click(byText("Allow"));
+    await click(await waitFor(() => byText("Get Started"), "Get Started"));
+    expect(onboarding()).toBeNull();
+    expect(localStorage.getItem("lite.onboarding.v1")).toBe("true");
   });
 });

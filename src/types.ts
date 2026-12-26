@@ -148,3 +148,6 @@ export interface GitStatus {
   // Null before the first commit.
   lastCommit: { subject: string; committedAt: string } | null;
 }
+
+export type PermissionKind = "fullDiskAccess" | "notifications";
+export type Permissions = { fullDiskAccess: boolean; notifications: "notDetermined" | "authorized" | "denied" };

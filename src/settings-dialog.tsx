@@ -75,7 +75,7 @@ import {
   useShortcutKeys,
 } from "@/shortcuts";
 import type { Theme } from "@/theme";
-import { agentLabel, type SignInTarget, sessionLabel, tilde } from "@/types";
+import { agentLabel, type PermissionKind, type Permissions, type SignInTarget, sessionLabel, tilde } from "@/types";
 
 // A row inside a section's list: the list draws the frame, each row only the line above it.
 const ROW = "rounded-none border-x-0 border-b-0 first:border-t-0";
@@ -218,12 +218,15 @@ function Setting({
 }
 
 export function SettingsDialog({
-  open: isOpen,
   tab = "general",
   onOpenChange,
   onSignIn,
   notifications,
   onNotificationsChange,
+  permissions,
+  onRequestPermission,
+  onRefreshPermissions,
+  onOpenOnboarding,
   keepAwake,
   onKeepAwakeChange,
   remoteSsh,
@@ -240,13 +243,16 @@ export function SettingsDialog({
   onCheckForUpdates,
   onFileBrowserChange,
 }: {
-  open: boolean;
   // The tab the dialog opens on.
   tab?: string;
   onOpenChange: (open: boolean) => void;
   onSignIn: (target: SignInTarget) => void;
   notifications: boolean;
   onNotificationsChange: (enabled: boolean) => Promise<void>;
+  permissions: Permissions | null;
+  onRequestPermission: (kind: PermissionKind) => Promise<void>;
+  onRefreshPermissions: () => Promise<unknown>;
+  onOpenOnboarding: () => void;
   keepAwake: boolean;
   onKeepAwakeChange: (enabled: boolean) => void;
   remoteSsh: boolean;
@@ -273,8 +279,9 @@ export function SettingsDialog({
   const [confirmReset, setConfirmReset] = useState(false);
   const [busy, setBusy] = useState("");
   const [error, setError] = useState("");
-  const [notificationsSupported, setNotificationsSupported] = useState<boolean>();
   const [recording, setRecording] = useState<ShortcutId | null>(null);
+  const notificationsAllowed = permissions?.notifications === "authorized";
+  const notificationsDenied = permissions?.notifications === "denied";
 
   // The keys Lite holds, one per vendor, in the vendors' own order.
   const saved = KEY_PROVIDERS.flatMap((option) => {
@@ -287,15 +294,14 @@ export function SettingsDialog({
   }, []);
 
   useEffect(() => {
-    if (!isOpen) return;
     setError("");
     void Promise.all([
       read(),
-      invoke<boolean>("notifications_supported").then(setNotificationsSupported),
+      onRefreshPermissions(),
       invoke<boolean>("hide_hidden_files").then(setHideHidden),
       invoke<string>("repositories_directory").then(setRepositories),
     ]).catch((reason) => setError(String(reason)));
-  }, [isOpen, read]);
+  }, [read, onRefreshPermissions]);
 
   async function update(id: string, change: () => Promise<void>) {
     setError("");
@@ -333,11 +339,11 @@ export function SettingsDialog({
     onKeepAwakeChange(false);
     onRemoteSshChange(false);
     saveShortcuts({});
-    if (notificationsSupported && !notifications) await onNotificationsChange(true);
+    if (notificationsAllowed && !notifications) await onNotificationsChange(true);
   }
 
   return (
-    <Dialog open={isOpen} onOpenChange={onOpenChange}>
+    <Dialog open onOpenChange={onOpenChange}>
       <DialogContent className="sm:h-[min(45rem,calc(100dvh-2rem))] sm:max-w-4xl">
         <DialogHeader>
           <DialogTitle>Settings</DialogTitle>
@@ -466,17 +472,68 @@ export function SettingsDialog({
                 <Setting title="Keep computer awake" description="Prevent sleep while any session is working.">
                   <Switch aria-label="Keep computer awake" checked={keepAwake} onCheckedChange={onKeepAwakeChange} />
                 </Setting>
-                {notificationsSupported ? (
-                  <Setting title="Notifications" description="Tell you when a background session is ready.">
-                    <Switch
-                      aria-label="Notifications"
-                      checked={notifications}
-                      disabled={!!busy}
-                      onCheckedChange={(checked) => void update("notifications", () => onNotificationsChange(checked))}
-                    />
-                  </Setting>
-                ) : null}
               </Section>
+              {permissions ? (
+                <Section
+                  title="Permissions"
+                  action={
+                    !(permissions.fullDiskAccess && notificationsAllowed) ? (
+                      <Button variant="ghost" size="sm" onClick={onOpenOnboarding}>
+                        Set up…
+                      </Button>
+                    ) : null
+                  }
+                >
+                  <Setting
+                    title="Full Disk Access"
+                    description="Let agents and the file browser read protected folders without prompts."
+                  >
+                    {permissions.fullDiskAccess ? (
+                      <span className="flex h-7 items-center gap-1.5 text-sm text-muted-foreground">
+                        <Check className="size-4 text-success" />
+                        Allowed
+                      </span>
+                    ) : (
+                      <Button
+                        variant="outline"
+                        size="sm"
+                        disabled={!!busy}
+                        onClick={() => void update("fullDiskAccess", () => onRequestPermission("fullDiskAccess"))}
+                      >
+                        Enable Full Disk Access
+                      </Button>
+                    )}
+                  </Setting>
+                  <Setting
+                    title="Notifications"
+                    description={
+                      notificationsDenied
+                        ? "Blocked in macOS System Settings."
+                        : "Tell you when a background session is ready."
+                    }
+                  >
+                    {notificationsDenied ? (
+                      <Button
+                        variant="outline"
+                        size="sm"
+                        disabled={!!busy}
+                        onClick={() => void update("notifications", () => onRequestPermission("notifications"))}
+                      >
+                        Open Settings
+                      </Button>
+                    ) : (
+                      <Switch
+                        aria-label="Notifications"
+                        checked={notifications && notificationsAllowed}
+                        disabled={!!busy}
+                        onCheckedChange={(checked) =>
+                          void update("notifications", () => onNotificationsChange(checked))
+                        }
+                      />
+                    )}
+                  </Setting>
+                </Section>
+              ) : null}
               <Section title="File browser">
                 <Setting
                   title="Show hidden files"
