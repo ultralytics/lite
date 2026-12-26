@@ -149,6 +149,7 @@ import type { TerminalMenu } from "@/terminal";
 import { applyTheme, contentZoomStyle, initialTheme, systemTheme, type Theme, useFontSize } from "@/theme";
 import {
   type Agent,
+  agentLabel,
   defaultSessionName,
   folderName,
   repoName,
@@ -2621,6 +2622,7 @@ function App() {
         const output = new Channel<ArrayBuffer>();
         output.onmessage = (data) => receiveOutput.current(session.id, runId, new Uint8Array(data));
         const { cols, rows } = await fitted;
+        const nativePrompt = session.agent === "claude" || session.agent === "gemini";
         const providerSessionId = await invoke<string | null>("spawn_session", {
           output,
           launch: {
@@ -2637,7 +2639,7 @@ function App() {
             reasoningEffort: session.reasoningEffort,
             flags: session.flags,
             mode: session.mode,
-            initialPrompt: session.agent === "claude" ? (prompt ?? null) : null,
+            initialPrompt: nativePrompt ? (prompt ?? null) : null,
             theme: themeRef.current,
             resume: resume === true,
             fork,
@@ -2654,15 +2656,16 @@ function App() {
               : item,
           ),
         );
-        // A fresh Codex thread has no previous task to continue.
-        if (session.agent === "codex" && !providerSessionId) {
+        // A fresh Codex or Antigravity conversation has no previous task to continue.
+        if ((session.agent === "codex" || session.agent === "gemini") && !providerSessionId) {
           if (session.providerSessionId || prompt)
             toast.add({
-              title: "Started a new Codex conversation",
+              title: `Started a new ${agentLabel(session.agent)} conversation`,
               description: `No saved history was found for ${session.name}.`,
               type: "warning",
             });
-        } else if (prompt && session.agent !== "claude") runOnStart(session.id, prompt);
+          else if (session.agent === "gemini" && resume === "pick") runOnStart(session.id, "/resume");
+        } else if (prompt && !nativePrompt) runOnStart(session.id, prompt);
         return true;
       } catch (reason) {
         if (runs.current.get(session.id)?.id === runId) endRun(session.id);

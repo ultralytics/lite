@@ -684,11 +684,10 @@ export function TerminalView({
       provideLinks: (y, callback) => callback(terminalLinks(terminal, y, openLink, hoverLink)),
     });
     terminal.open(container);
-    // xterm activates links on the screen, then reports the same click to Codex at the terminal root.
+    // xterm activates links on the screen, then reports the same click to mouse-tracking TUIs at the root.
     const screen = terminal.element?.querySelector<HTMLElement>(".xterm-screen");
     screen?.addEventListener("mousedown", (event) => {
       if (
-        agentRef.current === "codex" &&
         terminal.modes.mouseTrackingMode !== "none" &&
         event.button === 0 &&
         screen.classList.contains("xterm-cursor-pointer")
