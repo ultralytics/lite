@@ -148,3 +148,13 @@ export interface GitStatus {
   // Null before the first commit.
   lastCommit: { subject: string; committedAt: string } | null;
 }
+
+export type PermissionKind = "fullDiskAccess" | "notifications";
+export type PermissionState = "notDetermined" | "authorized" | "denied";
+export type PermissionStatus = { kind: PermissionKind; state: PermissionState };
+
+export const permissionState = (statuses: PermissionStatus[], kind: PermissionKind): PermissionState | undefined =>
+  statuses.find((permission) => permission.kind === kind)?.state;
+
+export const firstIncompletePermission = (statuses: PermissionStatus[]): PermissionKind | null =>
+  statuses.find(({ state }) => state !== "authorized")?.kind ?? null;

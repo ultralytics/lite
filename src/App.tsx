@@ -130,7 +130,6 @@ import {
   readProviderAuth,
   useAccounts,
 } from "@/provider-auth";
-import { SettingsDialog } from "@/settings-dialog";
 import {
   type EditCommand,
   editShortcut,
@@ -150,7 +149,12 @@ import { applyTheme, contentZoomStyle, initialTheme, systemTheme, type Theme, us
 import {
   type Agent,
   defaultSessionName,
+  firstIncompletePermission,
   folderName,
+  type PermissionKind,
+  type PermissionState,
+  type PermissionStatus,
+  permissionState,
   repoName,
   type Session,
   type SignInTarget,
@@ -318,6 +322,10 @@ const SIDES = {
 } as const;
 const TerminalView = lazy(() => import("@/terminal").then((module) => ({ default: module.TerminalView })));
 const ReleaseNotes = lazy(() => import("@/code-preview").then((module) => ({ default: module.MarkdownPreview })));
+const PermissionOnboarding = lazy(() =>
+  import("@/permission-onboarding").then((module) => ({ default: module.PermissionOnboarding })),
+);
+const SettingsDialog = lazy(() => import("@/settings-dialog").then((module) => ({ default: module.SettingsDialog })));
 // The version is known from the start, so the badge shows it throughout and only its color waits on
 // the answer: grey while asking, which is quieter than a spinner that would resize a chip this small.
 const BADGE_VARIANT = {
@@ -335,6 +343,7 @@ const RELEASE_NOTE = {
 } as const;
 
 const NOTIFICATIONS_KEY = "lite.notifications";
+const ONBOARDING_DONE_KEY = "lite.onboarding.v1";
 const KEEP_AWAKE_KEY = "lite.keep-awake";
 const TERMINAL_FONT_FAMILY_KEY = "lite.terminal.fontFamily";
 
@@ -1799,6 +1808,10 @@ function App() {
   const [fileRequest, setFileRequest] = useState<{ path: string; line?: number }>();
   const clearFileRequest = useCallback(() => setFileRequest(undefined), []);
   const [notifications, setNotifications] = useState(() => localStorage.getItem(NOTIFICATIONS_KEY) !== "false");
+  // What macOS allows Lite, empty where there is nothing to ask for.
+  const [permissions, setPermissions] = useState<PermissionStatus[]>([]);
+  const [onboardingStep, setOnboardingStep] = useState<PermissionKind | null>(null);
+  const onboarding = onboardingStep !== null;
   const [keepAwake, setKeepAwake] = useState(() => localStorage.getItem(KEEP_AWAKE_KEY) === "true");
   const [remoteSsh, setRemoteSsh] = useState(() => localStorage.getItem(REMOTE_SSH_KEY) === "true");
   const [closeWarningCount, setCloseWarningCount] = useState(0);
@@ -1898,6 +1911,8 @@ function App() {
   const visibleRef = useRef<Session[]>([]);
   const selectedRef = useRef<Session>(undefined);
   const notificationsRef = useRef(notifications);
+  const permissionsRef = useRef(permissions);
+  const refreshInFlight = useRef<Promise<PermissionStatus[]> | null>(null);
   const closeRef = useRef<(session: Session) => void>(() => {});
   const signInRef = useRef<(target: SignInTarget) => void>(() => {});
   // The inspector is memoized, so it gets a stable sign-in that reaches the current one.
@@ -2145,8 +2160,10 @@ function App() {
     return () => window.removeEventListener("focus", readSelected);
   }, [clearAttention]);
 
-  // The shortcuts a terminal app is expected to answer. The terminal keeps every key Lite does not claim.
+  // The shortcuts a terminal app is expected to answer. The terminal keeps every key Lite does not claim, and
+  // onboarding covers everything they act on.
   useEffect(() => {
+    if (onboarding) return;
     // Handle remaps before xterm or the editor consumes the keystroke, including in dialog fields.
     function onEditKeyDown(event: KeyboardEvent) {
       if (!event.ctrlKey && !event.metaKey && !event.altKey) return;
@@ -2224,7 +2241,7 @@ function App() {
       document.removeEventListener("keydown", onEditKeyDown, true);
       document.removeEventListener("keydown", onKeyDown);
     };
-  }, [openNewSession, zoomSidebar, zoomInspector]);
+  }, [onboarding, openNewSession, zoomSidebar, zoomInspector]);
 
   useEffect(() => {
     localStorage.setItem(
@@ -2563,28 +2580,98 @@ function App() {
     };
   }, [clearAttention, endRun, markAttention, markDirectory, markWorking, markTitle, removeLogin]);
 
-  const changeNotifications = useCallback(async (enabled: boolean) => {
-    const stored = localStorage.getItem(NOTIFICATIONS_KEY);
-    if (enabled && !(await invoke<boolean>("request_notification_permission")))
-      throw new Error("Allow notifications for Lite in macOS System Settings.");
-    if (localStorage.getItem(NOTIFICATIONS_KEY) !== stored) return;
+  const saveNotifications = useCallback((enabled: boolean) => {
     localStorage.setItem(NOTIFICATIONS_KEY, String(enabled));
-    notificationsRef.current = enabled;
     setNotifications(enabled);
   }, []);
 
-  useEffect(() => {
-    if (localStorage.getItem(NOTIFICATIONS_KEY) !== null) return;
-    void invoke<boolean>("notifications_supported")
-      .then((supported) =>
-        supported && localStorage.getItem(NOTIFICATIONS_KEY) === null ? changeNotifications(true) : undefined,
-      )
-      .catch(() => {
-        localStorage.setItem(NOTIFICATIONS_KEY, "false");
-        notificationsRef.current = false;
-        setNotifications(false);
+  // Every reading of what macOS allows Lite comes through here. A notification grant made in System Settings while
+  // Lite runs is the user turning alerts on, so the preference follows it.
+  const applyPermissions = useCallback(
+    (statuses: PermissionStatus[]) => {
+      const previous = permissionsRef.current;
+      const before = permissionState(previous, "notifications");
+      if (before && before !== "authorized" && permissionState(statuses, "notifications") === "authorized")
+        saveNotifications(true);
+      const changed =
+        previous.length !== statuses.length ||
+        statuses.some((entry, index) => entry.kind !== previous[index]?.kind || entry.state !== previous[index]?.state);
+      if (changed) {
+        permissionsRef.current = statuses;
+        setPermissions(statuses);
+      }
+      return statuses;
+    },
+    [saveNotifications],
+  );
+
+  const refreshPermissions = useCallback(() => {
+    if (refreshInFlight.current) return refreshInFlight.current;
+    const reading = invoke<PermissionStatus[]>("permission_statuses")
+      .then(applyPermissions)
+      .finally(() => {
+        refreshInFlight.current = null;
       });
-  }, [changeNotifications]);
+    refreshInFlight.current = reading;
+    return reading;
+  }, [applyPermissions]);
+
+  const requestPermission = useCallback(
+    async (kind: PermissionKind) => {
+      const state = await invoke<PermissionState>("request_permission", { kind });
+      if (kind === "notifications" && state !== "notDetermined") saveNotifications(state === "authorized");
+      const current = permissionsRef.current;
+      const next = current.some((entry) => entry.kind === kind)
+        ? current.map((entry) => (entry.kind === kind ? { kind, state } : entry))
+        : [...current, { kind, state }];
+      applyPermissions(next);
+      return state;
+    },
+    [applyPermissions, saveNotifications],
+  );
+
+  const changeNotifications = useCallback(
+    async (enabled: boolean) => {
+      if (enabled) await requestPermission("notifications");
+      else saveNotifications(false);
+    },
+    [requestPermission, saveNotifications],
+  );
+
+  const finishOnboarding = useCallback(() => {
+    localStorage.setItem(ONBOARDING_DONE_KEY, "true");
+    if (localStorage.getItem(NOTIFICATIONS_KEY) === null)
+      saveNotifications(permissionState(permissionsRef.current, "notifications") === "authorized");
+    setOnboardingStep(null);
+  }, [saveNotifications]);
+
+  // Onboarding is for a new install: one that already completed setup stays quiet at launch, and one with saved
+  // sessions or everything allowed marks setup done. After opening, only the user moves or closes it.
+  useEffect(() => {
+    if (localStorage.getItem(ONBOARDING_DONE_KEY) === "true") return;
+    void refreshPermissions()
+      .then((statuses) => {
+        if (!statuses.length || localStorage.getItem(ONBOARDING_DONE_KEY) === "true") return;
+        const step = firstIncompletePermission(statuses);
+        if (!step || sessionsRef.current.length) finishOnboarding();
+        else setOnboardingStep(step);
+      })
+      .catch(() => {});
+  }, [refreshPermissions, finishOnboarding]);
+
+  // Permissions change in System Settings, so read them again when returning to Lite while onboarding or Settings is open.
+  useEffect(() => {
+    if (!onboarding && settingsOpen !== true) return;
+    const read = () => {
+      if (document.visibilityState === "visible") void refreshPermissions().catch(() => {});
+    };
+    window.addEventListener("focus", read);
+    document.addEventListener("visibilitychange", read);
+    return () => {
+      window.removeEventListener("focus", read);
+      document.removeEventListener("visibilitychange", read);
+    };
+  }, [onboarding, settingsOpen, refreshPermissions]);
 
   const changeKeepAwake = useCallback((enabled: boolean) => {
     localStorage.setItem(KEEP_AWAKE_KEY, String(enabled));
@@ -3402,6 +3489,8 @@ function App() {
     }
   }
 
+  const toggleTheme = () => setTheme(theme === "dark" ? "light" : "dark");
+
   function changeUpdateOpen(open: boolean) {
     if (!open && (updateStatus === "checking" || updateStatus === "installing")) return;
     setUpdateOpen(open);
@@ -3410,6 +3499,22 @@ function App() {
 
   return (
     <TooltipProvider>
+      {/* Onboarding sits beside the workspace context menu so shortcuts and menus stay isolated to the workspace. */}
+      {onboarding ? (
+        <Suspense fallback={<div className="fixed inset-0 z-40 bg-background" />}>
+          <PermissionOnboarding
+            statuses={permissions}
+            step={onboardingStep}
+            theme={theme}
+            onToggleTheme={toggleTheme}
+            onStepChange={setOnboardingStep}
+            onRequest={requestPermission}
+            onRefresh={refreshPermissions}
+            onRevealApp={() => invoke("reveal_app")}
+            onFinish={finishOnboarding}
+          />
+        </Suspense>
+      ) : null}
       <AppContextMenu
         terminalMenu={terminalMenu}
         sessions={sessions}
@@ -3428,7 +3533,11 @@ function App() {
         onRestartAll={restartAllSessions}
         onCloseAll={() => setClosingAll(true)}
       >
-        <div ref={layout} className="flex h-screen flex-col overflow-hidden bg-background text-foreground">
+        <div
+          ref={layout}
+          inert={onboarding}
+          className="flex h-screen flex-col overflow-hidden bg-background text-foreground"
+        >
           {/* The window buttons sit inside this bar on macOS, so it doubles as the title bar and drags the window. */}
           <header
             data-tauri-drag-region="deep"
@@ -3538,23 +3647,16 @@ function App() {
               >
                 <Activity />
               </ActionIconButton>
-              <Tooltip>
-                <TooltipTrigger
-                  render={
-                    <Button
-                      variant="ghost"
-                      size="icon-sm"
-                      className="relative"
-                      onClick={() => setTheme(theme === "dark" ? "light" : "dark")}
-                      aria-label={theme === "dark" ? "Switch to light mode" : "Switch to dark mode"}
-                    />
-                  }
-                >
-                  <Sun className="size-4 rotate-0 scale-100 transition-transform motion-reduce:transition-none dark:-rotate-90 dark:scale-0" />
-                  <Moon className="absolute size-4 rotate-90 scale-0 transition-transform motion-reduce:transition-none dark:rotate-0 dark:scale-100" />
-                </TooltipTrigger>
-                <TooltipContent>{theme === "dark" ? "Light mode" : "Dark mode"}</TooltipContent>
-              </Tooltip>
+              <ActionIconButton
+                size="icon-sm"
+                className="relative"
+                tooltip={theme === "dark" ? "Light mode" : "Dark mode"}
+                aria-label={theme === "dark" ? "Switch to light mode" : "Switch to dark mode"}
+                onClick={toggleTheme}
+              >
+                <Sun className="size-4 rotate-0 scale-100 transition-transform motion-reduce:transition-none dark:-rotate-90 dark:scale-0" />
+                <Moon className="absolute size-4 rotate-90 scale-0 transition-transform motion-reduce:transition-none dark:rotate-0 dark:scale-100" />
+              </ActionIconButton>
               <Tooltip>
                 <TooltipTrigger
                   render={
@@ -4409,7 +4511,7 @@ function App() {
               {
                 id: "toggle-theme",
                 label: theme === "dark" ? "Switch to light theme" : "Switch to dark theme",
-                run: () => setTheme(theme === "dark" ? "light" : "dark"),
+                run: toggleTheme,
               },
               { id: "activity", label: "Open activity", run: () => setActivityOpen(true) },
               { id: "settings", label: "Open settings", shortcut: "settings", run: () => setSettingsOpen(true) },
@@ -4428,49 +4530,60 @@ function App() {
               openRef.current(session);
             }}
           />
-          <SettingsDialog
-            open={settingsOpen === true}
-            tab={settingsTab}
-            onOpenChange={(open) => {
-              setSettingsOpen(open);
-              if (!open) setSettingsTab(undefined);
-            }}
-            onSignIn={signIn}
-            notifications={notifications}
-            onNotificationsChange={changeNotifications}
-            keepAwake={keepAwake}
-            onKeepAwakeChange={changeKeepAwake}
-            remoteSsh={remoteSsh}
-            onRemoteSshChange={changeRemoteSsh}
-            theme={theme}
-            onThemeChange={setTheme}
-            terminalFont={terminalFont}
-            onTerminalFontChange={changeTerminalFont}
-            onResetAppearance={() => {
-              setTheme(systemTheme());
-              changeTerminalFont("");
-              zoomTerminal(0);
-              zoomSidebar(0);
-              zoomInspector(0);
-            }}
-            versionBadge={
-              <VersionBadge
-                version={version}
+          {settingsOpen === true ? (
+            <Suspense fallback={null}>
+              <SettingsDialog
+                tab={settingsTab}
+                onOpenChange={(open) => {
+                  setSettingsOpen(open);
+                  if (!open) setSettingsTab(undefined);
+                }}
+                onSignIn={signIn}
+                notifications={notifications}
+                onNotificationsChange={changeNotifications}
+                permissions={permissions}
+                onRequestPermission={requestPermission}
+                onRefreshPermissions={refreshPermissions}
+                onOpenOnboarding={() => {
+                  setSettingsOpen(false);
+                  setSettingsTab(undefined);
+                  setOnboardingStep(firstIncompletePermission(permissions) ?? permissions[0].kind);
+                }}
+                keepAwake={keepAwake}
+                onKeepAwakeChange={changeKeepAwake}
+                remoteSsh={remoteSsh}
+                onRemoteSshChange={changeRemoteSsh}
+                theme={theme}
+                onThemeChange={setTheme}
+                terminalFont={terminalFont}
+                onTerminalFontChange={changeTerminalFont}
+                onResetAppearance={() => {
+                  setTheme(systemTheme());
+                  changeTerminalFont("");
+                  zoomTerminal(0);
+                  zoomSidebar(0);
+                  zoomInspector(0);
+                }}
+                versionBadge={
+                  <VersionBadge
+                    version={version}
+                    commit={commit}
+                    built={built}
+                    release={release}
+                    onCheck={() => {
+                      setSettingsOpen(false);
+                      void checkForUpdates();
+                    }}
+                  />
+                }
                 commit={commit}
                 built={built}
-                release={release}
-                onCheck={() => {
-                  setSettingsOpen(false);
-                  void checkForUpdates();
-                }}
+                repo={repo}
+                onCheckForUpdates={() => void checkForUpdates()}
+                onFileBrowserChange={() => setFileBrowserVersion((version) => version + 1)}
               />
-            }
-            commit={commit}
-            built={built}
-            repo={repo}
-            onCheckForUpdates={() => void checkForUpdates()}
-            onFileBrowserChange={() => setFileBrowserVersion((version) => version + 1)}
-          />
+            </Suspense>
+          ) : null}
           <Toaster />
         </div>
       </AppContextMenu>
