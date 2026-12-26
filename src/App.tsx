@@ -1720,15 +1720,19 @@ const SETTLE_MS = 300;
 const GIVE_UP_MS = 5000;
 const ENTER_DELAY_MS = 100;
 
+const pendingStarts = new Map<string, () => void>();
+
 function runOnStart(sessionId: string, command: string) {
-  let sent = false;
+  pendingStarts.get(sessionId)?.();
   let settle = 0;
-  const send = () => {
-    if (sent) return;
-    sent = true;
+  const cancel = () => {
     window.clearTimeout(settle);
     window.clearTimeout(patience);
     unsubscribe();
+    pendingStarts.delete(sessionId);
+  };
+  const send = () => {
+    cancel();
     // Submit exactly as a person does: let the interface process the text before Enter. The delay is
     // part of the shared write queue, so an early keystroke cannot overtake the submission.
     writeSession(sessionId, command);
@@ -1742,6 +1746,7 @@ function runOnStart(sessionId: string, command: string) {
     settle = window.setTimeout(send, SETTLE_MS);
   });
   const patience = window.setTimeout(send, GIVE_UP_MS);
+  pendingStarts.set(sessionId, cancel);
 }
 
 // Paths truncate from the right, which hides the part that identifies the folder, so only its tail shows.
@@ -2379,6 +2384,7 @@ function App() {
 
   const endRun = useCallback(
     (sessionId: string) => {
+      pendingStarts.get(sessionId)?.();
       runs.current.delete(sessionId);
       forgetShellAgent(sessionId);
       const timer = workTimers.current.get(sessionId);
@@ -2559,6 +2565,7 @@ function App() {
       unlistenExit?.();
       unlistenAgent?.();
       unlistenNotification?.();
+      for (const cancel of [...pendingStarts.values()]) cancel();
       for (const timer of timers.values()) window.clearTimeout(timer);
       timers.clear();
     };
@@ -3003,6 +3010,7 @@ function App() {
     if ((!recovered && startingIds.has(session.id)) || closingIds.current.has(session.id)) return;
     recoveryFailures.current.delete(session.id);
     clearAttention(session.id);
+    pendingStarts.get(session.id)?.();
     runs.current.delete(session.id);
     forgetShellAgent(session.id);
     setStartingIds((current) => including(current, session.id));

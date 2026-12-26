@@ -2796,7 +2796,8 @@ fn write_usage_snapshot(
         // Antigravity dates only the reset that expires first.
         banked_reset_expiries: input
             .pointer("/banked_resets/soonest_expire_time")
-            .map(quota_reset)
+            .and_then(quota_reset)
+            .map(Some)
             .into_iter()
             .collect(),
         windows,
@@ -4309,6 +4310,11 @@ async fn carry_conversation<R: Runtime>(
     tauri::async_runtime::spawn_blocking(move || {
         let known = app.state::<ProviderSessions>().get(&session_id)?;
         if matches!(agent.as_str(), "claude" | "gemini") {
+            if agent == "gemini"
+                && let Some(account) = to.as_deref()
+            {
+                prepare_account_home(&app, "gemini", account)?;
+            }
             let stale = usage_directory(&app, &agent, to.as_deref())?
                 .join(format!("usage-{session_id}.json"));
             let _ = fs::remove_file(stale);
@@ -4318,9 +4324,6 @@ async fn carry_conversation<R: Runtime>(
                         true
                     });
                 return Ok(saved.then_some(id));
-            }
-            if let Some(account) = to.as_deref() {
-                prepare_account_home(&app, "gemini", account)?;
             }
             return Ok(known);
         }
@@ -4842,23 +4845,29 @@ fn antigravity_identity<R: Runtime>(
     app: &AppHandle<R>,
     account: Option<&str>,
     fresh: bool,
-) -> Option<Option<AccountIdentity>> {
-    static CACHE: Mutex<
-        BTreeMap<Option<String>, (Instant, SystemTime, Option<Option<AccountIdentity>>)>,
-    > = Mutex::new(BTreeMap::new());
+) -> Option<AccountIdentity> {
+    static CACHE: Mutex<BTreeMap<Option<String>, (Instant, SystemTime, Option<AccountIdentity>)>> =
+        Mutex::new(BTreeMap::new());
     cached_account(&CACHE, account, fresh, None, || {
-        let output = agent_cli(app, "gemini", account)?
+        let mut child = agent_cli(app, "gemini", account)?
             .args(["login", "--status"])
-            .output()
+            .stdout(Stdio::piped())
+            .spawn()
             .ok()?;
-        let stdout = output
-            .status
-            .success()
-            .then(|| String::from_utf8_lossy(&output.stdout))?;
-        let line = stdout
+        let status = wait_with_timeout(&mut child, Duration::from_secs(5))?;
+        if !status.success() {
+            return Some(None);
+        }
+        let mut stdout = Vec::new();
+        child.stdout.take()?.read_to_end(&mut stdout).ok()?;
+        let stdout = String::from_utf8_lossy(&stdout);
+        let Some(line) = stdout
             .lines()
-            .find_map(|l| l.trim().strip_prefix("Signed in as "))?
-            .trim_end_matches('.');
+            .find_map(|l| l.trim().strip_prefix("Signed in as "))
+        else {
+            return Some(None);
+        };
+        let line = line.trim_end_matches('.');
         let (email, plan) = line
             .rsplit_once(" (")
             .map_or((line.trim(), None), |(e, p)| {
@@ -4868,12 +4877,10 @@ fn antigravity_identity<R: Runtime>(
                     .filter(|m| !m.eq_ignore_ascii_case("Google OAuth"));
                 (e.trim(), plan.map(str::to_owned))
             });
-        Some((!email.is_empty()).then(|| {
-            Some(AccountIdentity {
-                email: Some(email.to_owned()),
-                organization: None,
-                plan,
-            })
+        Some((!email.is_empty()).then(|| AccountIdentity {
+            email: Some(email.to_owned()),
+            organization: None,
+            plan,
         }))
     })
 }
@@ -4882,7 +4889,7 @@ fn quota_reset(value: &serde_json::Value) -> Option<u64> {
     value
         .as_str()
         .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
-        .map(|t| t.timestamp().max(0) as u64)
+        .and_then(|t| u64::try_from(t.timestamp()).ok())
 }
 
 fn antigravity_limits<R: Runtime>(
@@ -5140,7 +5147,7 @@ async fn provider_auth<R: Runtime>(
                 (
                     (
                         identity.is_some().then_some(CliAuthMethod::Provider),
-                        identity.flatten(),
+                        identity,
                     ),
                     week,
                 )
@@ -6548,7 +6555,7 @@ fn ssh_session_command(
                 }
             } else if launch.agent == "gemini" {
                 // The remote host has no Lite executable. Extract the CLI's UUID, state, and title using its POSIX shell.
-                let title = r#"awk '{j=j $0} END {if (match(j,/"conversation_id"[[:space:]]*:[[:space:]]*"[0-9a-fA-F-]+"/)) {x=substr(j,RSTART,RLENGTH-1); sub(/.*"/,"",x); if (length(x)==36) id=x} if (match(j,/"conversation_title"[[:space:]]*:[[:space:]]*"([^"\\]|\\.)*"/)) {t=substr(j,RSTART,RLENGTH-1); sub(/^[^:]*:[[:space:]]*"/,"",t)} s=(j~/"agent_state"[[:space:]]*:[[:space:]]*"(working|tool_use)"|"task_count"[[:space:]]*:[[:space:]]*[1-9]|"status"[[:space:]]*:[[:space:]]*"running"/ && j!~/"tool_confirmation_pending"[[:space:]]*:[[:space:]]*true|"agent_state"[[:space:]]*:[[:space:]]*"reviewing"/)?"working":"idle"; printf "lite-agy:%s | %s | %s\n",id,s,t}'"#;
+                let title = r#"awk '{j=j $0} END {r=j; while (match(r,/"conversation_id"[[:space:]]*:[[:space:]]*"[0-9a-fA-F-]+"/)) {x=substr(r,RSTART,RLENGTH-1); sub(/.*"/,"",x); if (length(x)==36) {id=x; break} r=substr(r,RSTART+RLENGTH)} if (match(j,/"conversation_title"[[:space:]]*:[[:space:]]*"([^"\\]|\\.)*"/)) {t=substr(j,RSTART,RLENGTH-1); sub(/^[^:]*:[[:space:]]*"/,"",t); gsub(/\\"/,"\"",t); gsub(/\\t/,"\t",t); gsub(/\\n/," ",t); gsub(/\\\\/,"\\",t)} s=(j~/"agent_state"[[:space:]]*:[[:space:]]*"(working|tool_use)"|"task_count"[[:space:]]*:[[:space:]]*[1-9]|"subagents"[[:space:]]*:[[:space:]]*\[[^]]*"status"[[:space:]]*:[[:space:]]*"running"/ && j!~/"tool_confirmation_pending"[[:space:]]*:[[:space:]]*true|"agent_state"[[:space:]]*:[[:space:]]*"reviewing"/)?"working":"idle"; printf "lite-agy:%s | %s | %s\n",id,s,t}'"#;
                 args.extend(["--settings".into(), antigravity_settings(title, false)]);
                 if let Some(prompt) = initial_prompt {
                     args.extend(["-i".into(), prompt.into()]);
@@ -6908,7 +6915,11 @@ async fn spawn_session<R: Runtime>(
     // A deleted conversation starts fresh. If the check fails, let the CLI try the saved id.
     if !signing_in
         && matches!(agent.as_str(), "codex" | "gemini" | "kimi")
-        && !(agent == "gemini" && flags.iter().any(|flag| flag == "--remote-agent"))
+        && !(agent == "gemini"
+            && flags.iter().any(|flag| {
+                let (name, val) = flag.split_once('=').unwrap_or((flag, "true"));
+                matches!(name, "--remote-agent" | "-remote-agent") && !matches!(val, "false" | "0")
+            }))
         && let Some(known) = provider_session_id.clone()
     {
         let (check_app, ssh, agent, account, cwd) = (
@@ -9370,10 +9381,7 @@ async fn read_usage<R: Runtime>(
                             antigravity_limits(&app, account.as_deref(), fresh, newer_than);
                         (
                             windows,
-                            identity
-                                .and_then(|task| task.join().ok())
-                                .flatten()
-                                .flatten(),
+                            identity.and_then(|task| task.join().ok()).flatten(),
                         )
                     });
                     if !windows.is_empty() {
