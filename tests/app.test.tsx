@@ -55,10 +55,17 @@ const click = async (element: Element | null | undefined) => {
 const byText = (label: string, selector = "button, [role=tab], [role=option]") =>
   [...document.querySelectorAll(selector)].find((element) => element.textContent?.trim() === label);
 // Typed the way React hears it: the native value setter, then an input event
-const type = async (input: HTMLInputElement, value: string) => {
-  Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set?.call(input, value);
+const type = async (input: HTMLInputElement | HTMLTextAreaElement, value: string) => {
+  const proto = input instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+  Object.getOwnPropertyDescriptor(proto, "value")?.set?.call(input, value);
   input.dispatchEvent(new Event("input", { bubbles: true }));
   await settle();
+};
+const toggle = (label: string) => click(document.querySelector(`[role="switch"][aria-label="${label}"]`));
+const openSettings = async (tab: string) => {
+  await waitFor(() => !dialog(), "other dialogs to close");
+  await press(",", "Comma", mod);
+  await click(await waitFor(() => byText(tab), "settings"));
 };
 const row = (id: string) => document.querySelector<HTMLElement>(`[data-slot="item"][data-context-session="${id}"]`);
 // A button that is disabled while its session starts, or until its folder is probed; matched by its label's start
@@ -79,12 +86,15 @@ const spawned = () => calls.findLast(([cmd]) => cmd === "spawn_session")?.[1] as
 // Bytes the PTY prints, delivered the way Rust sends them: in order through the session's output channel (the last
 // one spawned unless given). With the text the terminal should then show, it resolves once that text is drawn.
 const sent = new Map<number, number>();
-const print = async (bytes: string, shows?: string, spawn = spawned()) => {
+const deliver = (channelId: number, message: unknown) => {
   const internals = (window as unknown as { __TAURI_INTERNALS__: { runCallback: (id: number, data: unknown) => void } })
     .__TAURI_INTERNALS__;
-  const channel = spawn?.output.id ?? 0;
-  sent.set(channel, (sent.get(channel) ?? -1) + 1);
-  internals.runCallback(channel, { index: sent.get(channel), message: new TextEncoder().encode(bytes).buffer });
+  const index = (sent.get(channelId) ?? -1) + 1;
+  sent.set(channelId, index);
+  internals.runCallback(channelId, { index, message });
+};
+const print = async (bytes: string, shows?: string, spawn = spawned()) => {
+  deliver(spawn?.output.id ?? 0, new TextEncoder().encode(bytes).buffer);
   if (shows)
     await waitFor(
       () => [...document.querySelectorAll(".xterm-rows")].some((rows) => rows.textContent?.includes(shows)),
@@ -746,11 +756,6 @@ describe("app", () => {
   });
 
   test("Settings manages keys, accounts, shortcuts, preferences and updates", async () => {
-    const openSettings = async (tab: string) => {
-      await waitFor(() => !dialog(), "other dialogs to close");
-      await press(",", "Comma", mod);
-      await click(await waitFor(() => byText(tab), "settings"));
-    };
     const settings = () => dialog()?.textContent ?? "";
     // Read each time Settings opens
     ipc.notifications_supported = () => true;
@@ -829,7 +834,6 @@ describe("app", () => {
 
     ipc.choose_repositories_directory = () => "/home/lite/code";
     await click(byText("General"));
-    const toggle = (label: string) => click(document.querySelector(`[role="switch"][aria-label="${label}"]`));
     from = calls.length;
     await toggle("Show hidden files");
     expect(await recorded("set_hide_hidden_files", from)).toEqual({ hide: false });
@@ -1011,5 +1015,106 @@ describe("app", () => {
     const stopped = calls.slice(from).filter(([cmd]) => cmd === "stop_session").length;
     expect(stopped).toBeGreaterThan(1);
     expect(calls.slice(from).filter(([cmd]) => cmd === "delete_session_data").length).toBe(stopped);
+  });
+
+  test("unified UI streams thinking, tools, approvals, pastes images, switches mode and provider", async () => {
+    let launchCount = 0;
+    ipc.start_chat = () => (launchCount++ === 0 ? "cl-1" : "cx-1");
+    const chatPane = () => document.querySelector<HTMLElement>('[aria-hidden="false"] [data-chat-pane]');
+    const chatText = () => chatPane()?.textContent ?? "";
+    try {
+      await openSettings("General");
+      await toggle("Unified UI by default");
+      expect(localStorage.getItem("lite.uiMode.v1")).toBe("chat");
+      await press("Escape", "Escape");
+      await waitFor(() => !dialog(), "settings to close");
+
+      let from = calls.length;
+      await click(button("New session"));
+      await click(byText("Local"));
+      await click(await enabled("Start Claude Code"));
+      const started = (await recorded("start_chat", from)) as { events: { id: number } };
+      expect(started).toMatchObject({ launch: { agent: "claude", resume: false } });
+      const emit = (message: Record<string, unknown>) => deliver(started.events.id, message);
+      const input = await waitFor(() => document.querySelector<HTMLTextAreaElement>("[data-chat-input]"), "chat input");
+      emit({
+        type: "ready",
+        providerSessionId: "cl-1",
+        models: [{ id: "fable", label: "Fable 5.2", efforts: ["low", "high"], defaultEffort: "high" }],
+        currentModel: "fable",
+        modes: [
+          { id: "auto", label: "Auto" },
+          { id: "plan", label: "Plan" },
+        ],
+        currentMode: "auto",
+      });
+      const transfer = new DataTransfer();
+      transfer.items.add(new File([new Uint8Array([137, 80, 78, 71])], "", { type: "image/png" }));
+      input.dispatchEvent(new ClipboardEvent("paste", { bubbles: true, cancelable: true, clipboardData: transfer }));
+      await waitFor(() => chatText().includes("pasted-image.png"), "pasted thumbnail");
+
+      await click(button("Mode"));
+      await click(await waitFor(() => byText("Plan", '[role="menuitemradio"]'), "plan mode"));
+      await type(input, "Explain this shot");
+      from = calls.length;
+      await click(await enabled("Send message"));
+      expect(await recorded("chat_send", from)).toMatchObject({
+        text: "Explain this shot",
+        permissionMode: "plan",
+        images: [{ name: "pasted-image.png", mimeType: "image/png", dataBase64: "iVBORw==" }],
+      });
+
+      emit({ type: "delta", kind: "thinking", text: "Checking pixels" });
+      await waitFor(() => chatText().includes("Thinking..."), "thinking indicator");
+      emit({
+        type: "tool",
+        id: "t1",
+        title: "Bash: ls",
+        input: "ls",
+        output: "shot.png",
+        append: false,
+        status: "done",
+      });
+      emit({ type: "approval", requestId: "req-1", title: "Run ls", detail: null });
+      emit({ type: "delta", kind: "text", text: "Looks good" });
+      await waitFor(() => {
+        const body = chatText();
+        return body.includes("Looks good") && body.includes("Bash: ls");
+      }, "streamed response");
+      from = calls.length;
+      await click(
+        [...(chatPane()?.querySelectorAll("button") ?? [])].find((item) => item.textContent?.trim() === "Allow"),
+      );
+      expect(await recorded("chat_approve", from)).toMatchObject({ requestId: "req-1", allow: true });
+      await waitFor(() => chatText().includes("Allowed"), "approval status");
+      emit({ type: "turnDone", error: null });
+      await waitFor(
+        () => !button("Stop response") && button("Send message") && chatText().includes("Thought"),
+        "turn completion",
+      );
+
+      from = calls.length;
+      await click(button("Provider"));
+      await click(
+        await waitFor(
+          () =>
+            [...document.querySelectorAll<HTMLElement>('[role="menuitemradio"]')].find((item) =>
+              [...item.querySelectorAll("span")].some((span) => span.textContent?.trim() === "Codex"),
+            ),
+          "codex option",
+        ),
+      );
+      expect(await recorded("start_chat", from)).toMatchObject({
+        launch: { agent: "codex", provider: "openai", resume: false },
+      });
+      await waitFor(() => chatText().includes("Switched to Codex"), "provider divider");
+    } finally {
+      delete ipc.start_chat;
+      if (localStorage.getItem("lite.uiMode.v1") === "chat") {
+        await openSettings("General");
+        await toggle("Unified UI by default");
+        await press("Escape", "Escape");
+      }
+    }
   });
 });
