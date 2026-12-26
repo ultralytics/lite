@@ -188,13 +188,13 @@ fn install_notification_delegate(app: &AppHandle) {
         .setDelegate(Some(ProtocolObject::from_ref(&**delegate)));
 }
 
+#[cfg(target_os = "macos")]
 fn macos_app_bundle() -> bool {
-    cfg!(target_os = "macos")
-        && std::env::current_exe().is_ok_and(|executable| {
-            executable
-                .ancestors()
-                .any(|path| path.extension().is_some_and(|extension| extension == "app"))
-        })
+    std::env::current_exe().is_ok_and(|executable| {
+        executable
+            .ancestors()
+            .any(|path| path.extension().is_some_and(|extension| extension == "app"))
+    })
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -275,15 +275,19 @@ async fn request_permission(kind: String) -> Result<Option<Permissions>, String>
             UNUserNotificationCenter::currentNotificationCenter()
                 .requestAuthorizationWithOptions_completionHandler(
                     UNAuthorizationOptions::Alert | UNAuthorizationOptions::Sound,
-                    &block2::RcBlock::new(move |_granted: objc2::runtime::Bool, _| {
-                        let _ = sender.send(());
+                    &block2::RcBlock::new(move |granted: objc2::runtime::Bool, _| {
+                        let _ = sender.send(granted.as_bool());
                     }),
                 );
-            tauri::async_runtime::spawn_blocking(move || receiver.recv())
+            let granted = tauri::async_runtime::spawn_blocking(move || receiver.recv())
                 .await
                 .map_err(|error| error.to_string())?
                 .map_err(|error| error.to_string())?;
-            return permissions().await;
+            let next = permissions().await?;
+            if !granted && next.is_some_and(|value| value.notifications == "notDetermined") {
+                return Err("Allow notifications for Lite in macOS System Settings.".into());
+            }
+            return Ok(next);
         }
         _ => None,
     };
@@ -6543,13 +6547,17 @@ fn open_external(url: &str) -> Result<(), String> {
     };
     #[cfg(all(unix, not(target_os = "macos")))]
     let mut command = Command::new("xdg-open");
-    command
+    let status = command
         .arg(url)
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status()
-        .map(|_| ())
-        .map_err(|error| format!("Could not open the link: {error}"))
+        .map_err(|error| format!("Could not open the link: {error}"))?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(format!("Could not open the link: {status}"))
+    }
 }
 
 fn configure_session_command(

@@ -113,58 +113,61 @@ export function PermissionOnboarding({ permissions, theme, onRequest, onRefresh,
   return (
     <section
       aria-label="Set up Lite"
-      className="fixed inset-0 z-40 flex flex-col items-center justify-center overflow-y-auto bg-background px-6 py-8 text-foreground select-none"
+      className="fixed inset-0 z-40 flex flex-col overflow-y-auto bg-background px-6 pt-9 pb-8 text-foreground select-none"
     >
-      <div data-tauri-drag-region="deep" className="fixed inset-x-0 top-0 h-9" />
-      <UltralyticsLogomark className="size-9 shrink-0" />
-      <h1 className="mt-3 text-xl font-semibold tracking-tight">Set up Lite</h1>
-      <p className="mt-1 text-center text-[13px] text-muted-foreground">
-        Allow macOS permissions so Lite and your coding agents run uninterrupted.
-      </p>
-      <div className="mt-6 grid w-full max-w-[600px] grid-cols-1 gap-4 sm:grid-cols-2">
-        {CARDS.map(([kind, title, description, scene]) => {
-          const ready = allowed[kind];
-          return (
-            <div key={kind} data-ready={ready} className="group flex flex-col rounded-2xl border bg-card/50 p-3.5">
-              <div
-                aria-hidden="true"
-                className="relative h-[156px] w-full overflow-hidden rounded-xl border border-border/80"
-                style={{ background: BACKDROPS[kind][theme] }}
-              >
-                {scene}
+      <div data-tauri-drag-region="deep" className="fixed inset-x-0 top-0 z-10 h-9" />
+      <div className="my-auto flex w-full flex-col items-center">
+        <UltralyticsLogomark className="size-9 shrink-0" />
+        <h1 className="mt-3 text-xl font-semibold tracking-tight">Set up Lite</h1>
+        <p className="mt-1 text-center text-[13px] text-muted-foreground">
+          Allow macOS permissions so Lite and your coding agents run uninterrupted.
+        </p>
+        <div className="mt-6 grid w-full max-w-[600px] grid-cols-1 gap-4 sm:grid-cols-2">
+          {CARDS.map(([kind, title, description, scene]) => {
+            const ready = allowed[kind];
+            return (
+              <div key={kind} data-ready={ready} className="group flex flex-col rounded-2xl border bg-card/50 p-3.5">
+                <div
+                  aria-hidden="true"
+                  className="relative h-[156px] w-full overflow-hidden rounded-xl border border-border/80"
+                  style={{ background: BACKDROPS[kind][theme] }}
+                >
+                  {scene}
+                </div>
+                <div className="mt-3 flex items-center justify-between">
+                  <h2 className="text-sm font-semibold">{title}</h2>
+                  <Badge variant="outline" render={<output />} className={cn(!ready && "[&>svg]:size-2.5!")}>
+                    {ready ? <CircleCheck className="text-success" /> : <Circle className="text-muted-foreground" />}
+                    {ready ? "Allowed" : "Not allowed"}
+                  </Badge>
+                </div>
+                <p className="mt-1 mb-3 text-xs text-pretty text-muted-foreground">{description}</p>
+                <Button
+                  size="sm"
+                  variant={ready ? "outline" : "default"}
+                  className="mt-auto w-full"
+                  disabled={ready || busy}
+                  onClick={() => void request(kind)}
+                >
+                  {ready ? "Allowed" : actions[kind]}
+                </Button>
               </div>
-              <div className="mt-3 flex items-center justify-between">
-                <h2 className="text-sm font-semibold">{title}</h2>
-                <Badge variant="outline" render={<output />} className={cn(!ready && "[&>svg]:size-2.5!")}>
-                  {ready ? <CircleCheck className="text-success" /> : <Circle className="text-muted-foreground" />}
-                  {ready ? "Allowed" : "Not allowed"}
-                </Badge>
-              </div>
-              <p className="mt-1 mb-3 text-xs text-pretty text-muted-foreground">{description}</p>
-              <Button
-                size="sm"
-                variant={ready ? "outline" : "default"}
-                className="mt-auto w-full"
-                disabled={ready || busy}
-                onClick={() => void request(kind)}
-              >
-                {ready ? "Allowed" : actions[kind]}
-              </Button>
-            </div>
-          );
-        })}
+            );
+          })}
+        </div>
+        <p
+          role={error ? "alert" : "status"}
+          className={cn("mt-3 min-h-4 text-center text-xs", error ? "text-destructive" : "text-muted-foreground")}
+        >
+          {error ||
+            (waiting && opened === "fullDiskAccess"
+              ? "Turn on Lite in System Settings (or add with +), then reopen if prompted."
+              : null)}
+        </p>
+        <Button variant={done ? "default" : "ghost"} size={done ? "lg" : "sm"} className="mt-3" onClick={onFinish}>
+          {done ? "Get Started" : later}
+        </Button>
       </div>
-      <p role="alert" className="mt-3 min-h-4 text-center text-xs text-destructive">
-        {error ||
-          (waiting && opened === "fullDiskAccess" && (
-            <span className="text-muted-foreground">
-              Turn on Lite in System Settings (or add with +), then reopen if prompted.
-            </span>
-          ))}
-      </p>
-      <Button variant={done ? "default" : "ghost"} size={done ? "lg" : "sm"} className="mt-3" onClick={onFinish}>
-        {done ? "Get Started" : later}
-      </Button>
     </section>
   );
 }

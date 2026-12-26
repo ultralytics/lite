@@ -1908,6 +1908,9 @@ function App() {
   const selectedRef = useRef<Session>(undefined);
   const notificationsRef = useRef(notifications);
   const permissionsRef = useRef(permissions);
+  const permissionSeq = useRef(0);
+  const settingsOpenRef = useRef(false);
+  settingsOpenRef.current = settingsOpen === true;
   const closeRef = useRef<(session: Session) => void>(() => {});
   const signInRef = useRef<(target: SignInTarget) => void>(() => {});
   // The inspector is memoized, so it gets a stable sign-in that reaches the current one.
@@ -2597,13 +2600,20 @@ function App() {
     [saveNotifications],
   );
 
-  const refreshPermissions = useCallback(
-    () => invoke<Permissions | null>("permissions").then(applyPermissions),
-    [applyPermissions],
-  );
+  const refreshPermissions = useCallback(() => {
+    const seq = ++permissionSeq.current;
+    return invoke<Permissions | null>("permissions").then((next) =>
+      seq === permissionSeq.current ? applyPermissions(next) : permissionsRef.current,
+    );
+  }, [applyPermissions]);
   const requestPermission = useCallback(
     async (kind: PermissionKind) => {
-      applyPermissions(await invoke<Permissions | null>("request_permission", { kind }), kind);
+      const seq = permissionSeq.current;
+      const next = await invoke<Permissions | null>("request_permission", { kind });
+      if (seq === permissionSeq.current || (kind === "notifications" && next?.notifications === "authorized")) {
+        permissionSeq.current += 1;
+        applyPermissions(next, kind);
+      }
     },
     [applyPermissions],
   );
@@ -2631,6 +2641,7 @@ function App() {
         if (cancelled || !next || localStorage.getItem(ONBOARDING_DONE_KEY) === "true") return;
         if (hadSessions || (next.fullDiskAccess && next.notifications === "authorized")) finishOnboarding();
         else if (
+          !settingsOpenRef.current &&
           !document.querySelector(
             '[data-slot="dialog-content"], [data-slot="context-menu-content"], [data-slot="dropdown-menu-content"]',
           )

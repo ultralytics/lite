@@ -868,7 +868,9 @@ describe("app", () => {
     await refocus();
     await waitFor(() => localStorage.getItem("lite.notifications") === "true", "the grant");
     ipc.request_permission = () => permit(false, "authorized");
+    from = calls.length;
     await click(byText("Enable Full Disk Access"));
+    expect(await recorded("request_permission", from)).toEqual({ kind: "fullDiskAccess" });
     permit(true, "authorized");
     await refocus();
     await waitFor(() => settings().includes("Allowed") && !byText("Set up…"), "both permissions");
@@ -1052,6 +1054,10 @@ describe("app", () => {
     await waitFor(() => onboarding()?.textContent?.includes("Turn on Lite in System Settings"), "the Settings hint");
     permit(true, "notDetermined");
     await refocus();
+    await waitFor(
+      () => byText("Continue") && !onboarding()?.textContent?.includes("Turn on Lite in System Settings"),
+      "Full Disk Access grant on refocus",
+    );
     ipc.request_permission = () => permit(true, "authorized");
     await click(byText("Allow"));
     await click(await waitFor(() => byText("Get Started"), "Get Started"));
