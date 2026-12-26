@@ -151,7 +151,6 @@ function PermissionStep({
   const [openedSettings, setOpenedSettings] = useState(false);
   const [error, setError] = useState("");
   const heading = useRef<HTMLHeadingElement>(null);
-  const primary = useRef<HTMLButtonElement>(null);
   const ready = state === "authorized";
   const waiting = openedSettings && !ready;
   const Scene = step === "fullDiskAccess" ? FullDiskAccessScene : NotificationsScene;
@@ -160,27 +159,16 @@ function PermissionStep({
   // Each step opens on its title, which screen readers then announce.
   useEffect(() => heading.current?.focus(), []);
 
-  useEffect(() => {
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key !== "Enter" || event.repeat || event.defaultPrevented) return;
-      if (event.target instanceof Element && event.target.closest('button, a, input, [role="dialog"]')) return;
-      primary.current?.click();
-    };
-    document.addEventListener("keydown", onKeyDown);
-    return () => document.removeEventListener("keydown", onKeyDown);
-  }, []);
-
-  // System Settings can sit beside Lite without taking focus back, so poll only while waiting for a grant.
+  // System Settings can sit beside Lite without taking focus back, so poll only while visible and waiting for a grant.
   useEffect(() => {
     if (!waiting) return;
     let active = true;
     let timer = 0;
     const poll = () => {
+      window.clearTimeout(timer);
+      if (document.visibilityState !== "visible") return;
       timer = window.setTimeout(() => {
-        if (document.visibilityState !== "visible") {
-          poll();
-          return;
-        }
+        if (document.visibilityState !== "visible") return;
         void onRefresh()
           .catch(() => {})
           .finally(() => {
@@ -189,9 +177,11 @@ function PermissionStep({
       }, 1500);
     };
     poll();
+    document.addEventListener("visibilitychange", poll);
     return () => {
       active = false;
       window.clearTimeout(timer);
+      document.removeEventListener("visibilitychange", poll);
     };
   }, [waiting, onRefresh]);
 
@@ -226,16 +216,16 @@ function PermissionStep({
       >
         <Scene ready={ready} />
       </div>
-      <Badge variant="outline" render={<output />} className="mt-[18px] h-7 gap-1.5 bg-muted/70 px-3">
-        {ready ? (
-          <CircleCheck className="size-3 text-success" />
-        ) : (
-          <Circle className="size-2.5! text-muted-foreground" />
-        )}
+      <Badge
+        variant="outline"
+        render={<output />}
+        className={cn("mt-[18px] h-7 gap-1.5 bg-muted/70 px-3", !ready && "[&>svg]:size-2.5!")}
+      >
+        {ready ? <CircleCheck className="text-success" /> : <Circle className="text-muted-foreground" />}
         {ready ? "Allowed" : "Not allowed"}
       </Badge>
       <Button
-        ref={primary}
+        data-onboarding-primary
         size="lg"
         className="mt-4 h-[38px] w-[260px] text-[13.5px] font-semibold"
         disabled={busy}
@@ -288,8 +278,39 @@ export function PermissionOnboarding({ statuses, onToggleTheme, ...props }: Onbo
     <section
       aria-label="Set up Lite"
       className="fixed inset-0 z-40 flex flex-col bg-background text-foreground select-none"
+      onKeyDown={(event) => {
+        if (
+          event.key !== "Enter" ||
+          event.repeat ||
+          event.defaultPrevented ||
+          event.nativeEvent.isComposing ||
+          event.metaKey ||
+          event.ctrlKey ||
+          event.altKey ||
+          event.shiftKey
+        )
+          return;
+        if (event.target instanceof Element && event.target.closest("button")) return;
+        event.currentTarget.querySelector<HTMLButtonElement>("[data-onboarding-primary]")?.click();
+      }}
     >
-      <header data-tauri-drag-region="deep" className="flex h-9 shrink-0 items-center justify-end pr-3">
+      <header
+        data-tauri-drag-region="deep"
+        className="flex h-9 shrink-0 items-center justify-between px-3 in-data-[titlebar=overlay]:pl-[86px]"
+      >
+        <div>
+          {previous ? (
+            <Button
+              variant="outline"
+              size="sm"
+              className="rounded-full pr-3 pl-2 text-muted-foreground"
+              onClick={() => onStepChange(previous)}
+            >
+              <ChevronLeft />
+              Back
+            </Button>
+          ) : null}
+        </div>
         <ActionIconButton
           size="icon-sm"
           className="relative"
@@ -301,17 +322,6 @@ export function PermissionOnboarding({ statuses, onToggleTheme, ...props }: Onbo
           <Moon className="absolute size-4 rotate-90 scale-0 transition-transform motion-reduce:transition-none dark:rotate-0 dark:scale-100" />
         </ActionIconButton>
       </header>
-      {previous ? (
-        <Button
-          variant="outline"
-          size="sm"
-          className="absolute top-4 left-5 rounded-full pr-3 pl-2 text-muted-foreground in-data-[titlebar=overlay]:top-11"
-          onClick={() => onStepChange(previous)}
-        >
-          <ChevronLeft />
-          Back
-        </Button>
-      ) : null}
       <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain">
         <div className="flex min-h-full items-center justify-center px-6 py-8">
           <PermissionStep key={step} state={state} next={next} {...props} />

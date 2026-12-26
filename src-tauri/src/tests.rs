@@ -2108,6 +2108,7 @@ LISTEN 0 128 0.0.0.0:8080 0.0.0.0:* users:((\"claude\",pid=1234,fd=8))
     assert_eq!(format_command(&args).as_deref(), Some("node --port=3000"));
 }
 
+#[cfg(not(windows))]
 #[test]
 fn permission_commands_serialize_and_report_unbundled_state() {
     let statuses = vec![

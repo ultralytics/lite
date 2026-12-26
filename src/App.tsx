@@ -2582,6 +2582,7 @@ function App() {
 
   const saveNotifications = useCallback((enabled: boolean) => {
     localStorage.setItem(NOTIFICATIONS_KEY, String(enabled));
+    notificationsRef.current = enabled;
     setNotifications(enabled);
   }, []);
 
@@ -2607,10 +2608,10 @@ function App() {
 
   const refreshPermissions = useCallback(() => {
     if (refreshInFlight.current) return refreshInFlight.current;
-    const reading = invoke<PermissionStatus[]>("permission_statuses")
-      .then(applyPermissions)
+    const reading: Promise<PermissionStatus[]> = invoke<PermissionStatus[]>("permission_statuses")
+      .then((statuses) => (refreshInFlight.current === reading ? applyPermissions(statuses) : permissionsRef.current))
       .finally(() => {
-        refreshInFlight.current = null;
+        if (refreshInFlight.current === reading) refreshInFlight.current = null;
       });
     refreshInFlight.current = reading;
     return reading;
@@ -2619,6 +2620,7 @@ function App() {
   const requestPermission = useCallback(
     async (kind: PermissionKind) => {
       const state = await invoke<PermissionState>("request_permission", { kind });
+      refreshInFlight.current = null;
       if (kind === "notifications" && state !== "notDetermined") saveNotifications(state === "authorized");
       const current = permissionsRef.current;
       const next = current.some((entry) => entry.kind === kind)
@@ -2649,14 +2651,24 @@ function App() {
   // sessions or everything allowed marks setup done. After opening, only the user moves or closes it.
   useEffect(() => {
     if (localStorage.getItem(ONBOARDING_DONE_KEY) === "true") return;
+    const hadSessions = sessionsRef.current.length > 0;
+    let cancelled = false;
     void refreshPermissions()
       .then((statuses) => {
-        if (!statuses.length || localStorage.getItem(ONBOARDING_DONE_KEY) === "true") return;
+        if (cancelled || !statuses.length || localStorage.getItem(ONBOARDING_DONE_KEY) === "true") return;
         const step = firstIncompletePermission(statuses);
-        if (!step || sessionsRef.current.length) finishOnboarding();
-        else setOnboardingStep(step);
+        if (!step || hadSessions) finishOnboarding();
+        else if (
+          !document.querySelector(
+            '[data-slot="dialog-content"], [data-slot="context-menu-content"], [data-slot="dropdown-menu-content"]',
+          )
+        )
+          setOnboardingStep(step);
       })
       .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
   }, [refreshPermissions, finishOnboarding]);
 
   // Permissions change in System Settings, so read them again when returning to Lite while onboarding or Settings is open.
