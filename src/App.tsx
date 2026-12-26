@@ -545,7 +545,9 @@ function edit(context: Pick<AppMenuContext, "editable" | "terminal">, command: E
   else
     void invoke<boolean>("paste_clipboard")
       .then((image) => {
-        if (image) context.terminal?.input("\x16");
+        if (!image) return;
+        if (context.terminal) context.terminal.input("\x16");
+        else if (element.hasAttribute("data-chat-input")) element.dispatchEvent(new Event("lite-paste-image"));
       })
       .catch((error) => toast.add({ title: "Could not paste", description: String(error), type: "error" }));
 }

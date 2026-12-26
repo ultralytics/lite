@@ -10229,6 +10229,42 @@ async fn paste_clipboard(window: tauri::WebviewWindow) -> Result<bool, String> {
         .ok_or("The webview closed before pasting")?
 }
 
+#[cfg(target_os = "linux")]
+#[tauri::command]
+async fn read_clipboard_image(
+    window: tauri::WebviewWindow,
+) -> Result<tauri::ipc::Response, String> {
+    let (sender, mut receiver) = tauri::async_runtime::channel(1);
+    window
+        .with_webview(move |webview| {
+            use gtk::prelude::WidgetExt;
+            let clipboard = webview.inner().clipboard(&gtk::gdk::SELECTION_CLIPBOARD);
+            let result = if !clipboard.wait_is_text_available()
+                && let Some(pixbuf) = clipboard.wait_for_image()
+            {
+                pixbuf
+                    .save_to_bufferv("png", &[])
+                    .map_err(|error| error.to_string())
+                    .and_then(|bytes| {
+                        if bytes.len() as u64 > MAX_IMAGE_BYTES {
+                            Err("Image is larger than 10 MB".into())
+                        } else {
+                            Ok(bytes)
+                        }
+                    })
+            } else {
+                Ok(Vec::new())
+            };
+            let _ = sender.try_send(result);
+        })
+        .map_err(|error| error.to_string())?;
+    let bytes = receiver
+        .recv()
+        .await
+        .ok_or("The webview closed before pasting")??;
+    Ok(tauri::ipc::Response::new(bytes))
+}
+
 // Tauri fills the About panel from the bundle config, which reaches it with only a name and version,
 // so the panel read as bare. macOS only: it is the one platform Tauri gives an application menu, and
 // setting one on Windows or Linux would put a native menu bar on a window that draws its own chrome.
@@ -10307,6 +10343,8 @@ pub fn run() {
             #[cfg(target_os = "macos")]
             write_clipboard,
             paste_clipboard,
+            #[cfg(target_os = "linux")]
+            read_clipboard_image,
             set_attention_badge,
             quote_dropped_paths,
             check_session_flags,

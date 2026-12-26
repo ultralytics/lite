@@ -53,6 +53,7 @@ const PROVIDER_OPTIONS = PROVIDERS.map(({ id, agent, provider }) => ({
   icon: <ProviderIcon agent={agent} provider={provider} />,
 }));
 const NOOP_SUBSCRIBE = () => () => {};
+const toBytes = (bytes: ArrayBuffer | number[]) => (bytes instanceof ArrayBuffer ? bytes : Uint8Array.from(bytes));
 const PRE = "max-h-64 overflow-auto rounded-md bg-muted/60 p-2.5 font-mono text-xs whitespace-pre-wrap wrap-anywhere";
 const SHELL_TOOL = /^(?:\S*[\\/])?(?:(?:ba|z|fi)?sh|pwsh|powershell|shell|exec|run|command|terminal)\b/i;
 
@@ -310,13 +311,13 @@ function ChatComposer({
   const attach = useCallback((files: File[]) => {
     for (const file of files) {
       if (!file.type.startsWith("image/")) continue;
+      const name = file.name || "pasted-image.png";
       if (file.size > MAX_IMAGE_BYTES) {
-        toast.add({ title: `${file.name} is larger than 10 MB`, type: "error" });
+        toast.add({ title: `${name} is larger than 10 MB`, type: "error" });
         continue;
       }
       const reader = new FileReader();
-      reader.onload = () =>
-        setImages((cur) => [...cur, { name: file.name, mimeType: file.type, src: String(reader.result) }]);
+      reader.onload = () => setImages((cur) => [...cur, { name, mimeType: file.type, src: String(reader.result) }]);
       reader.readAsDataURL(file);
     }
   }, []);
@@ -332,7 +333,7 @@ function ChatComposer({
         void invoke<ArrayBuffer | number[]>("read_image_file", { rootId, path })
           .then((bytes) =>
             attach([
-              new File([bytes instanceof ArrayBuffer ? bytes : Uint8Array.from(bytes)], folderName(path), {
+              new File([toBytes(bytes)], folderName(path), {
                 type: `image/${ext === "jpg" ? "jpeg" : ext}`,
               }),
             ]),
@@ -344,6 +345,23 @@ function ChatComposer({
     });
     return () => void dropped.then((unlisten) => unlisten());
   }, [active, attach, rootId]);
+
+  // Linux WebKitGTK strips image data from DOM paste events (WebKit bug 325114), so App's paste
+  // shortcut fires this event when GTK reports an image on the clipboard.
+  useEffect(() => {
+    const el = input.current;
+    if (!el) return;
+    const pasteImage = () => {
+      void invoke<ArrayBuffer | number[]>("read_clipboard_image")
+        .then((bytes) => {
+          const raw = toBytes(bytes);
+          if (raw.byteLength) attach([new File([raw], "", { type: "image/png" })]);
+        })
+        .catch((reason) => toast.add({ title: "Could not paste image", description: String(reason), type: "error" }));
+    };
+    el.addEventListener("lite-paste-image", pasteImage);
+    return () => el.removeEventListener("lite-paste-image", pasteImage);
+  }, [attach]);
 
   const modelId = session.model || currentModel || "";
   const model = models.find((item) => item.id === modelId);
@@ -422,9 +440,20 @@ function ChatComposer({
             send();
           }}
           onPaste={(event) => {
-            if (event.clipboardData.getData("text/plain") || !event.clipboardData.files.length) return;
+            const files: File[] = [];
+            for (const item of Array.from(event.clipboardData.items)) {
+              if (!item.type.startsWith("image/")) continue;
+              const file = item.getAsFile();
+              if (file) files.push(file);
+            }
+            if (!files.length) {
+              for (const file of Array.from(event.clipboardData.files)) {
+                if (file.type.startsWith("image/")) files.push(file);
+              }
+            }
+            if (!files.length) return;
             event.preventDefault();
-            attach(Array.from(event.clipboardData.files));
+            attach(files);
           }}
         />
         <div className="flex items-center gap-1 pt-1">
