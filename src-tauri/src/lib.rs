@@ -1,6 +1,7 @@
 // Ultralytics 🚀 AGPL-3.0 License - https://ultralytics.com/license
 
 use atomicwrites::{AllowOverwrite, AtomicFile};
+mod chat;
 use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -37,14 +38,14 @@ use objc2_user_notifications::{
 };
 
 const MAX_FILE_BYTES: u64 = 500_000;
-const MAX_IMAGE_BYTES: u64 = 10_000_000;
+pub(crate) const MAX_IMAGE_BYTES: u64 = 10_000_000;
 const DIRECTORY_PAGE_SIZE: usize = 250;
 const MAX_GIT_CHANGES: usize = 500;
 const MAX_GIT_DIFF_BYTES: u64 = 1_000_000;
 const MAX_SSH_OUTPUT_BYTES: u64 = 2_000_000;
 const SSH_COMMAND_TIMEOUT: Duration = Duration::from_secs(30);
 const SSH_GIT_BASE: &str = "if git -C \"$repository\" rev-parse --verify HEAD >/dev/null 2>&1; then base=HEAD; else base=$(git hash-object -t tree /dev/null) || exit; fi;";
-const MISSING_DIRECTORY: &str = "The selected folder no longer exists";
+pub(crate) const MISSING_DIRECTORY: &str = "The selected folder no longer exists";
 const CODEX_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 // Requests stay bounded so an app server that never answers surfaces an error instead of a stuck tab.
 const CODEX_REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
@@ -100,7 +101,7 @@ impl Installer {
 }
 
 // Installers run pipelines and CLI wrappers can start a server as a child. Stop the whole group.
-fn spawn_group(command: &mut Command) -> std::io::Result<std::process::Child> {
+pub(crate) fn spawn_group(command: &mut Command) -> std::io::Result<std::process::Child> {
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
@@ -109,7 +110,7 @@ fn spawn_group(command: &mut Command) -> std::io::Result<std::process::Child> {
     command.spawn()
 }
 
-fn stop_group(mut child: std::process::Child) {
+pub(crate) fn stop_group(mut child: std::process::Child) {
     #[cfg(unix)]
     let _ = Command::new("kill")
         .args(["-KILL", "--", &format!("-{}", child.id())])
@@ -276,17 +277,17 @@ fn set_attention_badge(app: AppHandle, count: u32) -> Result<(), String> {
 }
 
 // A model a provider serves and Codex has no catalog entry for.
-struct CodexModel {
-    slug: &'static str,
+pub(crate) struct CodexModel {
+    pub(crate) slug: &'static str,
     // What the new-session picker calls this model, short enough to sit beside its siblings.
     label: &'static str,
-    display_name: &'static str,
+    pub(crate) display_name: &'static str,
     description: &'static str,
     images: bool,
 }
 
 #[derive(Clone, Copy)]
-struct CodexProvider {
+pub(crate) struct CodexProvider {
     id: &'static str,
     // The name Codex knows this provider by: the `model_providers` key, the profile file beside
     // `config.toml`, and the value of `model_provider`. It is the spelling the provider documents, so it
@@ -300,7 +301,7 @@ struct CodexProvider {
     model: &'static str,
     // Each thinking level Codex offers here and the wording Codex shows beside it, both as the provider
     // itself declares them.
-    levels: &'static [(&'static str, &'static str)],
+    pub(crate) levels: &'static [(&'static str, &'static str)],
     // How the provider measures the output it truncates, either "tokens" or "bytes".
     truncation: &'static str,
     // DeepSeek serves Lite its default model alone today, so its picker shows the pair but takes no choice.
@@ -310,7 +311,7 @@ struct CodexProvider {
     shell_type: &'static str,
     tool_mode: Option<&'static str>,
     responses_lite: bool,
-    models: &'static [CodexModel],
+    pub(crate) models: &'static [CodexModel],
     setup_url: &'static str,
 }
 
@@ -752,13 +753,13 @@ struct SshRoot {
 
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(untagged)]
-enum WorkspaceRoot {
+pub(crate) enum WorkspaceRoot {
     Local(PathBuf),
     Ssh(SshRoot),
 }
 
 #[derive(Default)]
-struct Roots(Mutex<HashMap<String, WorkspaceRoot>>);
+pub(crate) struct Roots(pub(crate) Mutex<HashMap<String, WorkspaceRoot>>);
 
 #[derive(Default)]
 struct FileBrowserSettings {
@@ -766,10 +767,10 @@ struct FileBrowserSettings {
 }
 
 #[derive(Default)]
-struct ProviderSessions(Mutex<HashMap<String, String>>);
+pub(crate) struct ProviderSessions(pub(crate) Mutex<HashMap<String, String>>);
 
 impl ProviderSessions {
-    fn get(&self, session_id: &str) -> Result<Option<String>, String> {
+    pub(crate) fn get(&self, session_id: &str) -> Result<Option<String>, String> {
         Ok(self
             .0
             .lock()
@@ -1052,7 +1053,7 @@ impl UsageSnapshot {
     }
 }
 
-fn path_text(path: &Path) -> String {
+pub(crate) fn path_text(path: &Path) -> String {
     let path = path.to_string_lossy();
     #[cfg(windows)]
     {
@@ -1066,7 +1067,7 @@ fn path_text(path: &Path) -> String {
     path.into_owned()
 }
 
-fn root_path(roots: &Roots, root_id: &str) -> Result<PathBuf, String> {
+pub(crate) fn root_path(roots: &Roots, root_id: &str) -> Result<PathBuf, String> {
     let roots = roots.0.lock().map_err(|error| error.to_string())?;
     let WorkspaceRoot::Local(root) = roots
         .get(root_id)
@@ -1724,7 +1725,7 @@ fn write_atomic(path: &Path, contents: &[u8]) -> Result<(), String> {
         .map_err(|error| error.to_string())
 }
 
-fn update_roots<R: Runtime>(
+pub(crate) fn update_roots<R: Runtime>(
     app: &AppHandle<R>,
     roots: &Roots,
     update: impl FnOnce(&mut HashMap<String, WorkspaceRoot>),
@@ -1747,7 +1748,7 @@ fn update_roots<R: Runtime>(
     Ok(())
 }
 
-fn update_provider_session<R: Runtime>(
+pub(crate) fn update_provider_session<R: Runtime>(
     app: &AppHandle<R>,
     sessions: &ProviderSessions,
     session_id: &str,
@@ -1902,7 +1903,7 @@ fn quote_dropped_paths(paths: Vec<String>) -> String {
         .collect()
 }
 
-fn provider_home_parts(agent: &str) -> Option<(&'static str, &'static str)> {
+pub(crate) fn provider_home_parts(agent: &str) -> Option<(&'static str, &'static str)> {
     match agent {
         "claude" => Some(("CLAUDE_CONFIG_DIR", ".claude")),
         "codex" => Some(("CODEX_HOME", ".codex")),
@@ -2036,7 +2037,7 @@ fn shared_entries(agent: &str) -> &'static [&'static str] {
     }
 }
 
-fn prepare_account_home<R: Runtime>(
+pub(crate) fn prepare_account_home<R: Runtime>(
     app: &AppHandle<R>,
     agent: &str,
     account: &str,
@@ -2325,7 +2326,7 @@ fn claude_transcript_has_messages(path: &Path) -> bool {
 // The id to launch and whether it names a conversation to resume. The status line records the one the
 // tab last showed, which a `/resume` changes; a tab that has reported none, or one that is not `free`
 // for it to take, keeps the id it was given.
-fn claude_launch_id<R: Runtime>(
+pub(crate) fn claude_launch_id<R: Runtime>(
     app: &AppHandle<R>,
     account: Option<&str>,
     session_id: &str,
@@ -4457,7 +4458,7 @@ fn shell_path(shell: &str) -> Option<String> {
 
 // Claude's installer puts its CLI in ~/.local/bin and leaves PATH to the user, so on a fresh account
 // nothing finds what Lite just installed. That directory is searched last, after the user's own PATH.
-fn user_path() -> Option<String> {
+pub(crate) fn user_path() -> Option<String> {
     let path = path_cache().lock().ok().and_then(|path| path.clone());
     #[cfg(windows)]
     let path = path.or_else(|| std::env::var("PATH").ok());
@@ -4692,14 +4693,17 @@ fn codex_pickers() -> Vec<CodexPicker> {
         .collect()
 }
 
-fn codex_provider(id: Option<&str>) -> Option<CodexProvider> {
+pub(crate) fn codex_provider(id: Option<&str>) -> Option<CodexProvider> {
     CODEX_PROVIDERS
         .iter()
         .copied()
         .find(|provider| Some(provider.id) == id)
 }
 
-fn api_key_env(agent: &str, provider: Option<&str>) -> Option<(&'static str, &'static str)> {
+pub(crate) fn api_key_env(
+    agent: &str,
+    provider: Option<&str>,
+) -> Option<(&'static str, &'static str)> {
     if agent == "codex"
         && let Some(provider) = codex_provider(provider)
     {
@@ -4714,7 +4718,7 @@ fn api_key_env(agent: &str, provider: Option<&str>) -> Option<(&'static str, &'s
     }
 }
 
-fn saved_api_key<R: Runtime>(
+pub(crate) fn saved_api_key<R: Runtime>(
     app: &AppHandle<R>,
     agent: &str,
     provider: Option<&str>,
@@ -5219,7 +5223,7 @@ async fn delete_api_key(app: AppHandle, name: String) -> Result<(), String> {
 
 // A launched app inherits a bare PATH, and the PATH given to a child is not used to find the program
 // itself, so anything Lite runs has to be located in the user's own PATH first and run by full path.
-fn resolve_executable(name: &str) -> Option<PathBuf> {
+pub(crate) fn resolve_executable(name: &str) -> Option<PathBuf> {
     let path = user_path()?;
     std::env::split_paths(&path).find_map(|directory| {
         #[cfg(windows)]
@@ -5241,7 +5245,7 @@ fn executable_exists(name: &str) -> bool {
     resolve_executable(name).is_some()
 }
 
-fn agent_executable(agent: &str) -> Option<&'static str> {
+pub(crate) fn agent_executable(agent: &str) -> Option<&'static str> {
     match agent {
         "claude" => Some("claude"),
         "codex" => Some("codex"),
@@ -5309,7 +5313,7 @@ fn session_arguments(launch: &SessionCommand<'_>) -> Result<Vec<String>, String>
 // Flags the user typed for a session, split as a shell would. A flag that takes control of which
 // conversation starts or resumes, or replaces the settings and title Lite reads usage and resume from,
 // is refused; a shell ignores the field.
-fn session_flags(agent: &str, flags: Option<&str>) -> Result<Vec<String>, String> {
+pub(crate) fn session_flags(agent: &str, flags: Option<&str>) -> Result<Vec<String>, String> {
     let Some(flags) = flags.filter(|_| agent != "shell") else {
         return Ok(Vec::new());
     };
@@ -5636,6 +5640,101 @@ fn apply_account_home(
     Ok(())
 }
 
+pub(crate) fn validate_account(
+    agent: &str,
+    provider: Option<&str>,
+    account: Option<&str>,
+) -> Result<(), String> {
+    if account.is_some()
+        && !matches!(
+            (agent, provider),
+            ("claude" | "gemini", _) | ("codex", None | Some("openai"))
+        )
+    {
+        return Err(
+            "Named accounts require Claude Code, Antigravity CLI, or Codex with OpenAI".into(),
+        );
+    }
+    Ok(())
+}
+
+pub(crate) fn codex_provider_args<R: Runtime>(
+    app: &AppHandle<R>,
+    provider: &CodexProvider,
+    model: Option<&str>,
+    reasoning_effort: Option<&str>,
+    resuming: bool,
+    key: bool,
+) -> Vec<String> {
+    let mut args = Vec::new();
+    let model_selected = model.is_some();
+    let model = match model {
+        Some(selected) if provider.models.iter().any(|entry| entry.slug == selected) => selected,
+        _ => provider.model,
+    };
+    let reasoning_effort = match reasoning_effort {
+        Some(effort) if provider.levels.iter().any(|(level, _)| level == &effort) => Some(effort),
+        Some(_) if !provider.levels.is_empty() => Some("high"),
+        _ => None,
+    };
+    let profile = !key && codex_profile_exists(app, provider.codex_key);
+    let catalog = (!provider.models.is_empty()
+        && !codex_declares_catalog(app, provider.codex_key, profile))
+    .then(|| codex_catalog(app, provider))
+    .flatten()
+    .map(|catalog| {
+        path_text(&catalog)
+            .replace('\\', "\\\\")
+            .replace('"', "\\\"")
+    });
+    if profile {
+        args.extend(["--profile".into(), provider.codex_key.into()]);
+        if model_selected && !resuming {
+            args.extend(["-c".into(), format!("model=\"{model}\"")]);
+        }
+    } else {
+        if key {
+            for override_value in [
+                format!(
+                    "model_providers.{}.name=\"{}\"",
+                    provider.codex_key, provider.name
+                ),
+                format!(
+                    "model_providers.{}.base_url=\"{}\"",
+                    provider.codex_key, provider.base_url
+                ),
+                format!(
+                    "model_providers.{}.wire_api=\"responses\"",
+                    provider.codex_key
+                ),
+                format!(
+                    "model_providers.{}.env_key=\"{}\"",
+                    provider.codex_key, provider.env_key
+                ),
+            ] {
+                args.extend(["-c".into(), override_value]);
+            }
+        }
+        args.extend([
+            "-c".into(),
+            format!("model_provider=\"{}\"", provider.codex_key),
+        ]);
+        if !resuming {
+            args.extend(["-c".into(), format!("model=\"{model}\"")]);
+        }
+    }
+    if let Some(catalog) = catalog {
+        args.extend(["-c".into(), format!("model_catalog_json=\"{catalog}\"")]);
+    }
+    if !resuming && let Some(reasoning_effort) = reasoning_effort {
+        args.extend([
+            "-c".into(),
+            format!("model_reasoning_effort=\"{reasoning_effort}\""),
+        ]);
+    }
+    args
+}
+
 fn agent_command<R: Runtime>(
     app: &AppHandle<R>,
     launch: &SessionCommand<'_>,
@@ -5649,6 +5748,9 @@ fn agent_command<R: Runtime>(
         .account
         .map(|account| prepare_account_home(app, agent, account))
         .transpose()?;
+    let key = api_key_env(agent, provider)
+        .filter(|_| launch.account.is_none())
+        .and_then(|(_, variable)| saved_api_key(app, agent, provider).map(|key| (variable, key)));
     let mut command = match agent {
         "claude" | "gemini" | "kimi" | "qwen" => {
             let mut command = agent_builder(agent)?;
@@ -5669,90 +5771,17 @@ fn agent_command<R: Runtime>(
             command.args(["-c", "features.tui_workspace=false"]);
             // Providers are selected per launch so the user's default Codex provider stays untouched.
             if let Some(provider) = codex_provider(provider) {
-                let key = saved_api_key(app, agent, Some(provider.id)).is_some();
-                let model_selected = model.is_some();
-                let model = match model {
-                    Some(selected)
-                        if provider.models.iter().any(|entry| entry.slug == selected) =>
-                    {
-                        selected
-                    }
-                    _ => provider.model,
-                };
-                // A thinking level this provider does not offer would be rejected, so an unknown one falls
-                // back to high.
-                let reasoning_effort = match reasoning_effort {
-                    Some(effort) if provider.levels.iter().any(|(level, _)| level == &effort) => {
-                        Some(effort)
-                    }
-                    Some(_) if !provider.levels.is_empty() => Some("high"),
-                    _ => None,
-                };
-                // A profile the user wrote owns the provider only for a launch that names it, which is a
-                // launch Lite holds no key for.
-                let profile = !key && codex_profile_exists(app, provider.codex_key);
-                // Without a catalog of its own Codex warns about every model it cannot find and guesses
-                // the limits, so Lite hands over one unless the user has already configured their own. A
-                // provider serving only its own default model has nothing to declare.
-                let catalog = (!provider.models.is_empty()
-                    && !codex_declares_catalog(app, provider.codex_key, profile))
-                .then(|| codex_catalog(app, &provider))
-                .flatten()
-                .map(|catalog| {
-                    // A Windows path is full of backslashes, which TOML reads as escapes.
-                    path_text(&catalog)
-                        .replace('\\', "\\\\")
-                        .replace('"', "\\\"")
-                });
-                // Resuming, picking, or forking a saved thread keeps any model or effort switched in-session.
                 let resuming = (launch.resume && launch.provider_session_id.is_some())
                     || launch.pick
                     || launch.fork.is_some();
-                if profile {
-                    // A model chosen for this session overrides the profile's default without changing it.
-                    command.args(["--profile", provider.codex_key]);
-                    if model_selected && !resuming {
-                        command.args(["-c", &format!("model=\"{model}\"")]);
-                    }
-                } else {
-                    if key {
-                        // A key held by Lite defines the provider inline and is read from the
-                        // environment, so no Codex configuration file has to exist or be written.
-                        for override_value in [
-                            format!(
-                                "model_providers.{}.name=\"{}\"",
-                                provider.codex_key, provider.name
-                            ),
-                            format!(
-                                "model_providers.{}.base_url=\"{}\"",
-                                provider.codex_key, provider.base_url
-                            ),
-                            format!(
-                                "model_providers.{}.wire_api=\"responses\"",
-                                provider.codex_key
-                            ),
-                            format!(
-                                "model_providers.{}.env_key=\"{}\"",
-                                provider.codex_key, provider.env_key
-                            ),
-                        ] {
-                            command.args(["-c", &override_value]);
-                        }
-                    }
-                    command.args(["-c", &format!("model_provider=\"{}\"", provider.codex_key)]);
-                    if !resuming {
-                        command.args(["-c", &format!("model=\"{model}\"")]);
-                    }
-                }
-                if let Some(catalog) = catalog {
-                    command.args(["-c", &format!("model_catalog_json=\"{catalog}\"")]);
-                }
-                if !resuming && let Some(reasoning_effort) = reasoning_effort {
-                    command.args([
-                        "-c",
-                        &format!("model_reasoning_effort=\"{reasoning_effort}\""),
-                    ]);
-                }
+                command.args(codex_provider_args(
+                    app,
+                    &provider,
+                    model,
+                    reasoning_effort,
+                    resuming,
+                    key.is_some(),
+                ));
             } else if launch.uses_account_profile()
                 && account_home
                     .as_ref()
@@ -5782,9 +5811,6 @@ fn agent_command<R: Runtime>(
     {
         apply_account_home(&mut command, agent, home)?;
     }
-    let key = api_key_env(agent, provider)
-        .filter(|_| launch.account.is_none())
-        .and_then(|(_, variable)| saved_api_key(app, agent, provider).map(|key| (variable, key)));
     if agent == "gemini" {
         let executable = std::env::current_exe().map_err(|error| error.to_string())?;
         let title = format!(
@@ -6719,16 +6745,7 @@ async fn spawn_session<R: Runtime>(
         cols,
         rows,
     } = launch;
-    if account.is_some()
-        && !matches!(
-            (agent.as_str(), provider.as_deref()),
-            ("claude" | "gemini", _) | ("codex", None | Some("openai"))
-        )
-    {
-        return Err(
-            "Named accounts require Claude Code, Antigravity CLI, or Codex with OpenAI".into(),
-        );
-    }
+    validate_account(&agent, provider.as_deref(), account.as_deref())?;
     let flags = session_flags(&agent, flags.as_deref())?;
     // A provider login runs locally without a project or a folder grant.
     let signing_in = mode.as_deref() == Some("login");
@@ -7406,13 +7423,18 @@ fn acknowledge_output(sessions: State<Sessions>, session_id: String, bytes: usiz
 }
 
 #[tauri::command]
-fn stop_session(sessions: State<Sessions>, session_id: String) -> Result<(), String> {
+fn stop_session(
+    sessions: State<Sessions>,
+    chat_sessions: State<chat::ChatSessions>,
+    session_id: String,
+) -> Result<(), String> {
     let mut sessions = sessions.0.lock().map_err(|error| error.to_string())?;
     if let Some(session) = sessions.get_mut(&session_id) {
         stop_pty(session)?;
         sessions.remove(&session_id);
     }
-    Ok(())
+    drop(sessions);
+    chat::stop_session(&chat_sessions, &session_id)
 }
 
 #[tauri::command]
@@ -9866,7 +9888,7 @@ async fn clear_activity<R: Runtime>(app: AppHandle<R>) {
 
 #[tauri::command]
 async fn read_activity<R: Runtime>(app: AppHandle<R>) -> Result<Activity, String> {
-    let roots: Vec<(String, Pid)> = app
+    let mut roots: Vec<(String, Pid)> = app
         .state::<Sessions>()
         .0
         .lock()
@@ -9874,6 +9896,7 @@ async fn read_activity<R: Runtime>(app: AppHandle<R>) -> Result<Activity, String
         .iter()
         .filter_map(|(id, session)| Some((id.clone(), Pid::from_u32(session.child.process_id()?))))
         .collect();
+    roots.extend(chat::session_pids(&app));
     tauri::async_runtime::spawn_blocking(move || {
         let home = app.path().home_dir().map_err(|error| error.to_string())?;
         let state = app.state::<ActivitySampler>();
@@ -9910,6 +9933,7 @@ fn stop_runtime(app: &AppHandle) {
     for mut session in sessions {
         let _ = stop_pty(&mut session);
     }
+    chat::stop_all(app);
     if let Ok(mut running) = KIMI_SERVERS.lock()
         && let Some(servers) = running.take()
     {
@@ -10245,6 +10269,7 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_updater::Builder::new().build())
         .manage(Sessions::default())
+        .manage(chat::ChatSessions::default())
         .manage(ActivitySampler::default())
         .manage(WakeLock::default())
         .manage(PendingNotification::default())
@@ -10278,6 +10303,10 @@ pub fn run() {
             default_directory,
             revoke_directory,
             spawn_session,
+            chat::start_chat,
+            chat::chat_send,
+            chat::chat_cancel,
+            chat::chat_approve,
             codex_pickers,
             record_codex_session,
             record_antigravity_session,

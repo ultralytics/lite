@@ -513,6 +513,7 @@ impl Workspace {
             .manage(Roots::default())
             .manage(FileBrowserSettings::default())
             .manage(Sessions::default())
+            .manage(chat::ChatSessions::default())
             .manage(ActivitySampler::default())
             .manage(ProviderSessions::default())
             .manage(Installer::default())
@@ -1125,7 +1126,12 @@ fn terminal_sessions_run_reattach_watch_agents_and_exit() {
     launch.mode = Some("rebuild".into());
     workspace.spawn(&rebuild, launch).unwrap();
     rebuild.wait_for("\x1b]6973;lite-rebuild-finished\x07");
-    stop_session(sessions(), id.clone()).unwrap();
+    stop_session(
+        sessions(),
+        workspace.app.state::<chat::ChatSessions>(),
+        id.clone(),
+    )
+    .unwrap();
     assert_eq!(next(&exits)["runId"], "rebuild");
 
     // Launches the app cannot honor are refused before anything starts
@@ -2106,4 +2112,157 @@ LISTEN 0 128 0.0.0.0:8080 0.0.0.0:* users:((\"claude\",pid=1234,fd=8))
     .map(std::ffi::OsString::from)
     .collect();
     assert_eq!(format_command(&args).as_deref(), Some("node --port=3000"));
+}
+
+#[test]
+fn chat_parsers_and_base64_handle_all_protocols() {
+    use chat::{AdapterState, ChatEvent, Protocol, decode_base64, parse_line, tail_utf8};
+    use serde_json::json;
+
+    assert_eq!(
+        decode_base64("aGVs bG8A\nd29ybGT/").unwrap(),
+        b"hello\x00world\xff"
+    );
+    assert!(decode_base64("abc").is_err());
+    assert!(decode_base64("ab=c").is_err());
+    assert_eq!(tail_utf8("ééé", 3), "é");
+
+    let mut claude = AdapterState::default();
+    let (ev, _, _) = parse_line(
+        Protocol::Claude,
+        &mut claude,
+        &json!({"type":"control_response","response":{"request_id":"lite-init","subtype":"success","response":{"models":[{"value":"opus","displayName":"Opus"}]}}}),
+    );
+    assert!(matches!(ev.as_slice(), [ChatEvent::Ready { models, .. }] if models[0].id == "opus"));
+    let (ev, _, _) = parse_line(
+        Protocol::Claude,
+        &mut claude,
+        &json!({"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"thinking_delta","thinking":"hmm"}}}),
+    );
+    assert!(
+        matches!(ev.as_slice(), [ChatEvent::Delta { kind: "thinking", text }] if text == "hmm")
+    );
+    let (ev, _, _) = parse_line(
+        Protocol::Claude,
+        &mut claude,
+        &json!({"type":"assistant","message":{"content":[{"type":"tool_use","id":"t1","name":"Bash","input":{"command":"ls"}}]}}),
+    );
+    assert!(matches!(ev.as_slice(), [ChatEvent::Tool { id, status: "running", .. }] if id == "t1"));
+    let (ev, _, _) = parse_line(
+        Protocol::Claude,
+        &mut claude,
+        &json!({"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"t1","content":"ok","is_error":false}]}}),
+    );
+    assert!(
+        matches!(ev.as_slice(), [ChatEvent::Tool { id, output: Some(o), status: "done", .. }] if id == "t1" && o == "ok")
+    );
+    let (ev, _, _) = parse_line(
+        Protocol::Claude,
+        &mut claude,
+        &json!({"type":"control_request","request_id":"req-1","request":{"subtype":"can_use_tool","tool_name":"Bash","input":{"command":"rm x"}}}),
+    );
+    assert!(
+        matches!(ev.as_slice(), [ChatEvent::Approval { request_id, title, .. }] if request_id == "req-1" && title == "Bash")
+    );
+    let (ev, _, sid) = parse_line(
+        Protocol::Claude,
+        &mut claude,
+        &json!({"type":"result","session_id":"s-1","is_error":false}),
+    );
+    assert_eq!(sid.as_deref(), Some("s-1"));
+    assert!(matches!(
+        ev.as_slice(),
+        [ChatEvent::TurnDone { error: None }]
+    ));
+
+    let mut codex = AdapterState::default();
+    codex.cwd = PathBuf::from("/tmp/repo");
+    assert_eq!(
+        parse_line(Protocol::Codex, &mut codex, &json!({"id":1}))
+            .1
+            .len(),
+        3
+    );
+    assert!(parse_line(Protocol::Codex, &mut codex, &json!({"id":2,"result":{"data":[{"id":"gpt-6","displayName":"GPT-6","supportedReasoningEfforts":[{"reasoningEffort":"high"}],"defaultReasoningEffort":"high"}]}})).0.is_empty());
+    let (ev, _, tid) = parse_line(
+        Protocol::Codex,
+        &mut codex,
+        &json!({"id":3,"result":{"thread":{"id":"th-1"},"model":"gpt-6"}}),
+    );
+    assert_eq!(tid.as_deref(), Some("th-1"));
+    assert!(matches!(ev.as_slice(), [ChatEvent::Ready { models, .. }] if models[0].id == "gpt-6"));
+    let (ev, _, _) = parse_line(
+        Protocol::Codex,
+        &mut codex,
+        &json!({"method":"item/reasoning/summaryTextDelta","params":{"delta":"plan"}}),
+    );
+    assert!(
+        matches!(ev.as_slice(), [ChatEvent::Delta { kind: "thinking", text }] if text == "plan")
+    );
+    let (ev, _, _) = parse_line(
+        Protocol::Codex,
+        &mut codex,
+        &json!({"method":"item/agentMessage/delta","params":{"delta":"hi"}}),
+    );
+    assert!(matches!(ev.as_slice(), [ChatEvent::Delta { kind: "text", text }] if text == "hi"));
+    let (ev, _, _) = parse_line(
+        Protocol::Codex,
+        &mut codex,
+        &json!({"method":"item/completed","params":{"item":{"type":"commandExecution","id":"c1","command":"echo hi","aggregatedOutput":"hi","exitCode":0}}}),
+    );
+    assert!(matches!(ev.as_slice(), [ChatEvent::Tool { id, status: "done", .. }] if id == "c1"));
+    let (ev, _, _) = parse_line(
+        Protocol::Codex,
+        &mut codex,
+        &json!({"id":9,"method":"item/commandExecution/requestApproval","params":{"command":"ls"}}),
+    );
+    assert!(matches!(ev.as_slice(), [ChatEvent::Approval { request_id, .. }] if request_id == "9"));
+    assert!(matches!(
+        parse_line(
+            Protocol::Codex,
+            &mut codex,
+            &json!({"method":"turn/completed","params":{"turn":{"status":"completed"}}})
+        )
+        .0
+        .as_slice(),
+        [ChatEvent::TurnDone { error: None }]
+    ));
+
+    let mut acp = AdapterState::default();
+    acp.cwd = PathBuf::from("/tmp/repo");
+    assert_eq!(
+        parse_line(Protocol::Acp, &mut acp, &json!({"id":1})).1[0]["method"],
+        "session/new"
+    );
+    let (ev, _, sid) = parse_line(
+        Protocol::Acp,
+        &mut acp,
+        &json!({"id":2,"result":{"sessionId":"acp-1","models":{"currentModelId":"m1","availableModels":[{"modelId":"m1","name":"Model 1"}]},"configOptions":[{"id":"thought_level","currentValue":"medium","options":[{"value":"low"},{"value":"medium"}]}]}}),
+    );
+    assert_eq!(sid.as_deref(), Some("acp-1"));
+    assert!(
+        matches!(ev.as_slice(), [ChatEvent::Ready { models, .. }] if models[0].efforts == ["low", "medium"])
+    );
+    let (ev, _, _) = parse_line(
+        Protocol::Acp,
+        &mut acp,
+        &json!({"method":"session/update","params":{"update":{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"thinking"}}}}),
+    );
+    assert!(
+        matches!(ev.as_slice(), [ChatEvent::Delta { kind: "thinking", text }] if text == "thinking")
+    );
+    let (ev, _, _) = parse_line(
+        Protocol::Acp,
+        &mut acp,
+        &json!({"method":"session/update","params":{"update":{"sessionUpdate":"tool_call","toolCallId":"tc1","title":"run","status":"completed","rawInput":{"cmd":"pwd"}}}}),
+    );
+    assert!(matches!(ev.as_slice(), [ChatEvent::Tool { id, status: "done", .. }] if id == "tc1"));
+    let (ev, _, _) = parse_line(
+        Protocol::Acp,
+        &mut acp,
+        &json!({"id":7,"method":"session/request_permission","params":{"toolCall":{"title":"Run ls"},"options":[{"optionId":"y","kind":"allow_once"},{"optionId":"n","kind":"reject_once"}]}}),
+    );
+    assert!(
+        matches!(ev.as_slice(), [ChatEvent::Approval { request_id, title, .. }] if request_id == "7" && title == "Run ls")
+    );
 }

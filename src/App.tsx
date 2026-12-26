@@ -27,6 +27,7 @@ import {
   GitBranch,
   GitFork,
   Link,
+  MessageSquare,
   Moon,
   Pencil,
   Play,
@@ -38,6 +39,7 @@ import {
   Settings as SettingsIcon,
   SlidersHorizontal,
   Sun,
+  Terminal as TerminalIcon,
   TextSelect,
   Trash2,
   X,
@@ -61,6 +63,7 @@ import { flushSync } from "react-dom";
 
 import { ActivityDialog, loadScore, SessionMetric, SidebarActivityCard, useActivity, useFrozenOrder } from "@/activity";
 import { ProviderIcon, UltralyticsLogomark } from "@/brand-icons";
+import type { ChatEvent } from "@/chat-store";
 import { Badge } from "@/components/ui/badge";
 import { ActionIconButton, Button } from "@/components/ui/button";
 import {
@@ -149,8 +152,11 @@ import type { TerminalMenu } from "@/terminal";
 import { applyTheme, contentZoomStyle, initialTheme, systemTheme, type Theme, useFontSize } from "@/theme";
 import {
   type Agent,
+  canUseChat,
   defaultSessionName,
   folderName,
+  isChatSession,
+  type ModelProvider,
   repoName,
   type Session,
   type SignInTarget,
@@ -163,6 +169,9 @@ const RECENT_FOLDERS_KEY = "lite.recentFolders.v1";
 const WORKING_KEY = "lite.working.v1";
 const SESSION_VIEW_KEY = "lite.sessionView.v1";
 const REMOTE_SSH_KEY = "lite.remoteSsh.v1";
+const DEFAULT_UI_MODE_KEY = "lite.uiMode.v1";
+let chatStore: Promise<typeof import("@/chat-store")> | undefined;
+const loadChatStore = () => (chatStore ??= import("@/chat-store"));
 type SessionGrouping = "none" | "repository" | "directory" | "state";
 type SessionSort = "newest" | "oldest" | "name-asc" | "name-desc" | "manual";
 type SessionView = { grouping: SessionGrouping; sort: SessionSort; activity: boolean };
@@ -316,6 +325,7 @@ const SIDES = {
   sidebar: { size: "20%", max: "30%" },
   inspector: { size: "25%", max: "40%" },
 } as const;
+const ChatView = lazy(() => import("@/chat-view").then((module) => ({ default: module.ChatView })));
 const TerminalView = lazy(() => import("@/terminal").then((module) => ({ default: module.TerminalView })));
 const ReleaseNotes = lazy(() => import("@/code-preview").then((module) => ({ default: module.MarkdownPreview })));
 // The version is known from the start, so the badge shows it throughout and only its color waits on
@@ -1801,6 +1811,7 @@ function App() {
   const [notifications, setNotifications] = useState(() => localStorage.getItem(NOTIFICATIONS_KEY) !== "false");
   const [keepAwake, setKeepAwake] = useState(() => localStorage.getItem(KEEP_AWAKE_KEY) === "true");
   const [remoteSsh, setRemoteSsh] = useState(() => localStorage.getItem(REMOTE_SSH_KEY) === "true");
+  const [defaultChatUi, setDefaultChatUi] = useState(() => localStorage.getItem(DEFAULT_UI_MODE_KEY) === "chat");
   const [closeWarningCount, setCloseWarningCount] = useState(0);
   const [closingApp, setClosingApp] = useState(false);
   const [closingAll, setClosingAll] = useState(false);
@@ -2316,6 +2327,31 @@ function App() {
   // burst. Claude's explicit background activity holds the working edge until its last descendant
   // stops; ordinary output still becomes idle after one quiet spell, unless the agent still has a
   // command running that prints nothing, which a quiet local agent asks after until it ends.
+  const notifyAttention = useCallback(
+    (sessionId: string) => {
+      if ((selectedRef.current?.id !== sessionId || !document.hasFocus()) && markAttention(sessionId)) {
+        const session = sessionsRef.current.find((item) => item.id === sessionId);
+        if (notificationsRef.current && session)
+          void invoke("send_notification", { sessionName: session.name, sessionId: session.id }).catch(() => {});
+      }
+    },
+    [markAttention],
+  );
+  const renameFromPrompt = useCallback((sessionId: string, text: string) => {
+    setSessions((current) =>
+      current.map((item) =>
+        item.id === sessionId && !item.renamed && item.name === defaultSessionName(item.cwd)
+          ? { ...item, name: subject(text) }
+          : item,
+      ),
+    );
+  }, []);
+  const clearWorking = useCallback((sessionId: string) => {
+    const timer = workTimers.current.get(sessionId);
+    if (timer) window.clearTimeout(timer);
+    workTimers.current.delete(sessionId);
+    setWorking((current) => without(current, sessionId));
+  }, []);
   const markWorking = useCallback((sessionId: string, sustained = false) => {
     const timers = workTimers.current;
     const pending = timers.get(sessionId);
@@ -2489,16 +2525,7 @@ function App() {
       }
       if (path) markDirectory(sessionId, path);
       if (activity === true) clearAttention(sessionId);
-      if (
-        notification &&
-        !backgroundActivity &&
-        (selectedRef.current?.id !== sessionId || !document.hasFocus()) &&
-        markAttention(sessionId)
-      ) {
-        const session = sessionsRef.current.find((item) => item.id === sessionId);
-        if (notificationsRef.current && session)
-          void invoke("send_notification", { sessionName: session.name, sessionId: session.id }).catch(() => {});
-      }
+      if (notification && !backgroundActivity) notifyAttention(sessionId);
       if (activity !== false) markWorking(sessionId, backgroundActivity);
       else if (activityChanged) markWorking(sessionId);
     };
@@ -2561,7 +2588,7 @@ function App() {
       for (const timer of timers.values()) window.clearTimeout(timer);
       timers.clear();
     };
-  }, [clearAttention, endRun, markAttention, markDirectory, markWorking, markTitle, removeLogin]);
+  }, [clearAttention, endRun, markDirectory, markWorking, markTitle, notifyAttention, removeLogin]);
 
   const changeNotifications = useCallback(async (enabled: boolean) => {
     const stored = localStorage.getItem(NOTIFICATIONS_KEY);
@@ -2596,14 +2623,23 @@ function App() {
     setRemoteSsh(enabled);
   }, []);
 
+  const changeDefaultChatUi = useCallback((enabled: boolean) => {
+    localStorage.setItem(DEFAULT_UI_MODE_KEY, enabled ? "chat" : "terminal");
+    setDefaultChatUi(enabled);
+  }, []);
+
   // What a launch opens on: the tab's own conversation, a new one, or one picked from the CLI's own list.
   const launch = useCallback(
     async (session: Session, resume: boolean | "pick", prompt?: string, fork?: string) => {
       if (runs.current.has(session.id)) return true;
       recoveryFailures.current.delete(session.id);
       const runId = crypto.randomUUID();
+      const chat = isChatSession(session);
       // Let the terminal measure its pane before the child draws its first prompt.
-      const fitted = new Promise<ITerminalDimensions>((fit) => runs.current.set(session.id, { id: runId, fit }));
+      const fitted = chat
+        ? undefined
+        : new Promise<ITerminalDimensions>((fit) => runs.current.set(session.id, { id: runId, fit }));
+      if (chat) runs.current.set(session.id, { id: runId, fit: () => {} });
       setStartingIds((current) => new Set(current).add(session.id));
       setError("");
       try {
@@ -2618,34 +2654,86 @@ function App() {
             );
           }
         }
-        const output = new Channel<ArrayBuffer>();
-        output.onmessage = (data) => receiveOutput.current(session.id, runId, new Uint8Array(data));
-        const { cols, rows } = await fitted;
-        const providerSessionId = await invoke<string | null>("spawn_session", {
-          output,
-          launch: {
-            sessionId: session.id,
-            runId,
-            rootId: session.rootId,
-            cwd: session.cwd,
-            host: session.host ?? null,
-            providerSessionId: session.providerSessionId,
-            agent: session.agent,
-            provider: session.provider,
-            account: session.account,
-            model: session.model,
-            reasoningEffort: session.reasoningEffort,
-            flags: session.flags,
-            mode: session.mode,
-            initialPrompt: session.agent === "claude" ? (prompt ?? null) : null,
-            theme: themeRef.current,
-            resume: resume === true,
-            fork,
-            pick: resume === "pick",
-            cols,
-            rows,
-          },
-        });
+        let providerSessionId: string | null;
+        if (chat) {
+          const store = await loadChatStore();
+          const events = new Channel<ChatEvent>();
+          let chatBusy = false;
+          events.onmessage = (event) => {
+            if (runs.current.get(session.id)?.id !== runId) return;
+            store.handleChatEvent(session.id, event);
+            if (event.type === "ready" && event.providerSessionId) {
+              setSessions((current) =>
+                current.map((item) =>
+                  item.id === session.id ? { ...item, providerSessionId: event.providerSessionId ?? undefined } : item,
+                ),
+              );
+            } else if (event.type === "delta" || event.type === "tool") {
+              if (!chatBusy) {
+                chatBusy = true;
+                clearAttention(session.id);
+                markWorking(session.id, true);
+              }
+            } else if (event.type === "approval") {
+              if (selectedRef.current?.id !== session.id) markAttention(session.id);
+            } else if (event.type === "turnDone") {
+              chatBusy = false;
+              setWorking((current) => without(current, session.id));
+              notifyAttention(session.id);
+            } else if (event.type === "exit") {
+              chatBusy = false;
+              endRun(session.id);
+              setSessions((current) =>
+                current.map((item) => (item.id === session.id ? { ...item, running: false } : item)),
+              );
+            }
+          };
+          providerSessionId = await invoke<string | null>("start_chat", {
+            events,
+            launch: {
+              sessionId: session.id,
+              rootId: session.rootId,
+              cwd: session.cwd,
+              providerSessionId: session.providerSessionId ?? null,
+              agent: session.agent,
+              provider: session.provider ?? null,
+              account: session.account ?? null,
+              model: session.model ?? null,
+              reasoningEffort: session.reasoningEffort ?? null,
+              flags: session.flags ?? null,
+              resume: resume === true,
+            },
+          });
+        } else {
+          const output = new Channel<ArrayBuffer>();
+          output.onmessage = (data) => receiveOutput.current(session.id, runId, new Uint8Array(data));
+          const { cols, rows } = (await fitted) ?? { cols: 80, rows: 24 };
+          providerSessionId = await invoke<string | null>("spawn_session", {
+            output,
+            launch: {
+              sessionId: session.id,
+              runId,
+              rootId: session.rootId,
+              cwd: session.cwd,
+              host: session.host ?? null,
+              providerSessionId: session.providerSessionId,
+              agent: session.agent,
+              provider: session.provider,
+              account: session.account,
+              model: session.model,
+              reasoningEffort: session.reasoningEffort,
+              flags: session.flags,
+              mode: session.mode,
+              initialPrompt: session.agent === "claude" ? (prompt ?? null) : null,
+              theme: themeRef.current,
+              resume: resume === true,
+              fork,
+              pick: resume === "pick",
+              cols,
+              rows,
+            },
+          });
+        }
         if (runs.current.get(session.id)?.id !== runId) return false;
         setSessions((current) =>
           current.map((item) =>
@@ -2654,8 +2742,23 @@ function App() {
               : item,
           ),
         );
-        // A fresh Codex thread has no previous task to continue.
-        if (session.agent === "codex" && !providerSessionId) {
+        if (chat) {
+          if (prompt) {
+            const store = await loadChatStore();
+            store.updateChat(session.id, (cur) => ({
+              working: true,
+              items: store.pushed(cur.items, { kind: "user", text: prompt, images: [] }),
+            }));
+            void invoke("chat_send", {
+              sessionId: session.id,
+              text: prompt,
+              images: [],
+              model: session.model ?? null,
+              reasoningEffort: session.reasoningEffort ?? null,
+            }).catch((reason) => store.handleChatEvent(session.id, { type: "turnDone", error: String(reason) }));
+          }
+        } else if (session.agent === "codex" && !providerSessionId) {
+          // A fresh Codex thread has no previous task to continue.
           if (session.providerSessionId || prompt)
             toast.add({
               title: "Started a new Codex conversation",
@@ -2678,7 +2781,7 @@ function App() {
         setStartingIds((current) => without(current, session.id));
       }
     },
-    [endRun, removeLogin],
+    [clearAttention, endRun, markAttention, markWorking, notifyAttention, removeLogin],
   );
 
   const resumeSession = useCallback(
@@ -2860,7 +2963,11 @@ function App() {
   }
 
   function createSession(session: Session, fork?: string, pick?: boolean) {
-    session = { ...session, createdAt: session.createdAt ?? Date.now() };
+    session = {
+      ...session,
+      createdAt: session.createdAt ?? Date.now(),
+      uiMode: session.uiMode ?? (canUseChat(session) && defaultChatUi ? "chat" : undefined),
+    };
     resumed.current = session.id;
     setRecentFolders((folders) => rememberFolder(folders, session));
     setSessions((current) => [session, ...current]);
@@ -3014,15 +3121,38 @@ function App() {
       if (await launch(session, true)) setError(`Session could not be restarted: ${String(reason)}`);
       return;
     }
-    const timer = workTimers.current.get(session.id);
-    if (timer) window.clearTimeout(timer);
-    workTimers.current.delete(session.id);
-    setWorking((current) => without(current, session.id));
+    clearWorking(session.id);
     // The resumed process draws its conversation again, so the old output is not replayed above it.
     resetOutput(session.id);
+    if (chatStore) void chatStore.then((store) => store.resetChat(session.id));
     const stopped = await prepare({ ...session, running: false });
     flushSync(() => setSessions((current) => current.map((item) => (item.id === session.id ? stopped : item))));
     await launch(stopped, true);
+  }
+
+  function toggleUiMode(session: Session) {
+    void restartSession(session, true, false, async (stopped) => ({
+      ...stopped,
+      uiMode: stopped.uiMode === "chat" ? "terminal" : "chat",
+    }));
+  }
+
+  function switchChatProvider(session: Session, agent: Agent, provider?: ModelProvider) {
+    void restartSession(session, true, false, async (stopped) => {
+      const store = await loadChatStore();
+      store.appendChatDivider(stopped.id, `Switched to ${sessionLabel({ agent, provider })}`);
+      return {
+        ...stopped,
+        agent,
+        provider,
+        account: undefined,
+        accountLabel: undefined,
+        model: undefined,
+        reasoningEffort: undefined,
+        providerSessionId: undefined,
+        uiMode: "chat",
+      };
+    });
   }
 
   function restartAllSessions() {
@@ -3096,6 +3226,7 @@ function App() {
       error ||= String(reason);
     }
     clearOutput(session.id);
+    if (chatStore) void chatStore.then((store) => store.clearChat(session.id));
     clearInspectorCache(session.id);
     if (error) setError(`Session closed, but local cleanup failed: ${error}`);
     return { error, restorable };
@@ -3234,6 +3365,7 @@ function App() {
         const next = sessionsRef.current.find((item) => item.id !== session.id && !item.archivedAt)?.id ?? "";
         setSelectedId((current) => (current === session.id ? next : current));
         clearOutput(session.id);
+        if (chatStore) void chatStore.then((store) => store.clearChat(session.id));
       },
       async (reason) => {
         if (await launch(session, true)) setError(`Session could not be archived: ${String(reason)}`);
@@ -3814,60 +3946,75 @@ function App() {
               <section className="flex h-full min-w-0 flex-col">
                 {selected ? (
                   <div className="group/terminal relative min-h-0 flex-1 overflow-clip">
-                    <Suspense fallback={<div className="absolute inset-0 bg-background" />}>
-                      {/* A background terminal is hidden and moved off the viewport rather than shut: xterm
+                    {/* A background terminal is hidden and moved off the viewport rather than shut: xterm
                           pauses its renderer from an IntersectionObserver, which visibility alone never
                           satisfies, and display:none would hand the fit addon a percentage height to read
                           as pixels and shrink the child's window. Off screen, output is parsed but not drawn, so a
                           terminal keeps the scrollbar height it was last drawn at. The surface clips it: once the
                           window shrinks, that height would otherwise give the panel a scroll range, and every
                           terminal would sit scrolled partway out of view. */}
-                      {sessions.map((session) =>
-                        session.running || runs.current.has(session.id) ? (
-                          <div
-                            key={session.id}
-                            aria-hidden={!selected.running || session.id !== selectedId}
-                            className={`absolute inset-0 ${selected.running && session.id === selectedId ? "" : "invisible translate-x-[-200vw]"}`}
-                          >
-                            <TerminalView
-                              menu={terminalMenu}
-                              onCopy={writeClipboard}
-                              sessionId={session.id}
-                              rootId={session.rootId}
-                              agent={shellAgents.get(session.id) ?? session.agent}
-                              theme={theme}
-                              font={terminalFont}
-                              fontSize={terminalFontSize}
-                              active={selected.running && session.id === selectedId}
-                              working={working.has(session.id)}
-                              onFit={startingIds.has(session.id) ? runs.current.get(session.id)?.fit : undefined}
-                              onZoom={zoomTerminal}
-                              onOutput={(output, terminalStream) =>
-                                rememberGitHubReferences(session.id, output, terminalStream)
-                              }
-                              onOpenFile={setFileRequest}
-                              onRecover={() => recoverSession(session)}
-                              onPrompt={(text) => {
-                                const agent = session.agent === "shell" ? commandAgent(text) : undefined;
-                                if (agent && !session.host)
-                                  void invoke("watch_shell_agent", { sessionId: session.id, agent }).catch((reason) =>
-                                    console.error(`Lite could not follow the agent in session ${session.id}:`, reason),
-                                  );
-                                setSessions((current) =>
-                                  current.map((item) =>
-                                    item.id === session.id &&
-                                    !item.renamed &&
-                                    item.name === defaultSessionName(item.cwd)
-                                      ? { ...item, name: subject(text) }
-                                      : item,
-                                  ),
-                                );
-                              }}
-                            />
-                          </div>
-                        ) : null,
-                      )}
-                    </Suspense>
+                    {sessions.map((session) => {
+                      if (!session.running && !runs.current.has(session.id)) return null;
+                      const chat = isChatSession(session);
+                      const isActive = selected.running && session.id === selectedId;
+                      return (
+                        <div
+                          key={session.id}
+                          aria-hidden={!isActive}
+                          className={`absolute inset-0 ${isActive ? "" : "invisible translate-x-[-200vw]"}`}
+                        >
+                          <Suspense fallback={<div className="absolute inset-0 bg-background" />}>
+                            {chat ? (
+                              <ChatView
+                                session={session}
+                                active={isActive}
+                                onOpenFile={setFileRequest}
+                                onSwitchProvider={(agent, provider) => switchChatProvider(session, agent, provider)}
+                                onModelChange={(model, reasoningEffort) =>
+                                  setSessions((current) =>
+                                    current.map((item) =>
+                                      item.id === session.id ? { ...item, model, reasoningEffort } : item,
+                                    ),
+                                  )
+                                }
+                                onPrompt={(text) => renameFromPrompt(session.id, text)}
+                              />
+                            ) : (
+                              <TerminalView
+                                menu={terminalMenu}
+                                onCopy={writeClipboard}
+                                sessionId={session.id}
+                                rootId={session.rootId}
+                                agent={shellAgents.get(session.id) ?? session.agent}
+                                theme={theme}
+                                font={terminalFont}
+                                fontSize={terminalFontSize}
+                                active={isActive}
+                                working={working.has(session.id)}
+                                onFit={startingIds.has(session.id) ? runs.current.get(session.id)?.fit : undefined}
+                                onZoom={zoomTerminal}
+                                onOutput={(output, terminalStream) =>
+                                  rememberGitHubReferences(session.id, output, terminalStream)
+                                }
+                                onOpenFile={setFileRequest}
+                                onRecover={() => recoverSession(session)}
+                                onPrompt={(text) => {
+                                  const agent = session.agent === "shell" ? commandAgent(text) : undefined;
+                                  if (agent && !session.host)
+                                    void invoke("watch_shell_agent", { sessionId: session.id, agent }).catch((reason) =>
+                                      console.error(
+                                        `Lite could not follow the agent in session ${session.id}:`,
+                                        reason,
+                                      ),
+                                    );
+                                  renameFromPrompt(session.id, text);
+                                }}
+                              />
+                            )}
+                          </Suspense>
+                        </div>
+                      );
+                    })}
                     {selected.running || selectedStarting ? (
                       <fieldset
                         aria-label="Session actions"
@@ -3886,7 +4033,16 @@ function App() {
                                 ?.name ?? ""
                             }
                             auth={accountAuth}
-                            finalFocus={settingsOpen ? false : () => terminalMenu.current?.terminal.textarea}
+                            finalFocus={
+                              settingsOpen
+                                ? false
+                                : () =>
+                                    isChatSession(selected)
+                                      ? document.querySelector<HTMLElement>(
+                                          `[data-context-session="${CSS.escape(selected.id)}"] [data-chat-input]`,
+                                        )
+                                      : terminalMenu.current?.terminal.textarea
+                            }
                             variant="ghost"
                             disabled={selectedStarting}
                             onOpenChange={(open) => {
@@ -3905,36 +4061,57 @@ function App() {
                             onManage={openAccounts}
                           />
                         ) : null}
-                        <ActionIconButton
-                          size="icon-sm"
-                          tooltip="Find in terminal"
-                          aria-label="Find in terminal"
-                          disabled={selectedStarting}
-                          onClick={() =>
-                            document
-                              .querySelector<HTMLElement>(
-                                `[data-context-session="${CSS.escape(selected.id)}"] [data-terminal-search]`,
-                              )
-                              ?.click()
-                          }
-                        >
-                          <Search />
-                        </ActionIconButton>
-                        <ActionIconButton
-                          size="icon-sm"
-                          tooltip="Scroll to bottom"
-                          aria-label="Scroll to bottom"
-                          disabled={selectedStarting}
-                          onClick={() =>
-                            document
-                              .querySelector<HTMLElement>(
-                                `[data-context-session="${CSS.escape(selected.id)}"] [data-terminal-scroll-bottom]`,
-                              )
-                              ?.click()
-                          }
-                        >
-                          <ArrowDownToLine />
-                        </ActionIconButton>
+                        {canUseChat(selected)
+                          ? (() => {
+                              const chat = isChatSession(selected);
+                              const label = chat ? "Switch to Terminal" : "Switch to Unified UI";
+                              return (
+                                <ActionIconButton
+                                  size="icon-sm"
+                                  tooltip={label}
+                                  aria-label={label}
+                                  disabled={selectedStarting}
+                                  onClick={() => toggleUiMode(selected)}
+                                >
+                                  {chat ? <TerminalIcon /> : <MessageSquare />}
+                                </ActionIconButton>
+                              );
+                            })()
+                          : null}
+                        {isChatSession(selected) ? null : (
+                          <>
+                            <ActionIconButton
+                              size="icon-sm"
+                              tooltip="Find in terminal"
+                              aria-label="Find in terminal"
+                              disabled={selectedStarting}
+                              onClick={() =>
+                                document
+                                  .querySelector<HTMLElement>(
+                                    `[data-context-session="${CSS.escape(selected.id)}"] [data-terminal-search]`,
+                                  )
+                                  ?.click()
+                              }
+                            >
+                              <Search />
+                            </ActionIconButton>
+                            <ActionIconButton
+                              size="icon-sm"
+                              tooltip="Scroll to bottom"
+                              aria-label="Scroll to bottom"
+                              disabled={selectedStarting}
+                              onClick={() =>
+                                document
+                                  .querySelector<HTMLElement>(
+                                    `[data-context-session="${CSS.escape(selected.id)}"] [data-terminal-scroll-bottom]`,
+                                  )
+                                  ?.click()
+                              }
+                            >
+                              <ArrowDownToLine />
+                            </ActionIconButton>
+                          </>
+                        )}
                         <SessionActionButtons
                           name={selected.name}
                           starting={selectedStarting}
@@ -4442,6 +4619,8 @@ function App() {
             onKeepAwakeChange={changeKeepAwake}
             remoteSsh={remoteSsh}
             onRemoteSshChange={changeRemoteSsh}
+            defaultChatUi={defaultChatUi}
+            onDefaultChatUiChange={changeDefaultChatUi}
             theme={theme}
             onThemeChange={setTheme}
             terminalFont={terminalFont}
