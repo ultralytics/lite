@@ -1137,6 +1137,8 @@ fn build_chat_command<R: Runtime>(
                 "--output-format",
                 "stream-json",
                 "--include-partial-messages",
+                "--settings",
+                r#"{"showThinkingSummaries":true}"#,
             ]);
             match resume_id {
                 Some(id) => command.args(["--resume", id]),
