@@ -1055,8 +1055,8 @@ export function NewSessionDialog({
             {installing === choice.id ? "Updating…" : "Update"}
           </Button>
         ) : null}
-        {/* Lite follows the conversation picked in these two, which a remote Claude Code does not report. */}
-        {agent === "codex" || (agent === "claude" && !remote) ? (
+        {/* Lite follows the conversation picked locally in these, and remotely in Codex. */}
+        {agent === "codex" || ((agent === "claude" || agent === "gemini") && !remote) ? (
           <ActionIconButton
             type="button"
             variant="outline"

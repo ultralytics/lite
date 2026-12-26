@@ -1956,12 +1956,12 @@ fn agents_sign_in_launch_and_report_through_their_own_cli() {
         workspace.app.handle(),
         &workspace.app.state::<ProviderSessions>(),
         &gemini_session,
-        Some(gemini_conv),
+        Some(gemini_conv.clone()),
     )
     .unwrap();
     let gemini_output = block_on(session_github_output(
         app(),
-        gemini_session,
+        gemini_session.clone(),
         "gemini".into(),
         Some("work".into()),
     ))
@@ -1985,6 +1985,22 @@ fn agents_sign_in_launch_and_report_through_their_own_cli() {
         (usage.model.as_deref(), usage.context_used_percent),
         (Some("gpt-5.5"), Some(50.0))
     );
+    let gemini_usage = read_usage(
+        app(),
+        workspace.app.state(),
+        "gemini".into(),
+        None,
+        None,
+        other(),
+        None,
+        Some(true),
+    );
+    let gemini_usage = block_on(gemini_usage).unwrap().unwrap();
+    assert_eq!(
+        gemini_usage.identity.and_then(|id| id.email),
+        Some("agy@example.com".into())
+    );
+    assert!(!gemini_usage.windows.is_empty());
     for (id, agent, expected) in [
         (codex.clone(), "codex", CODEX_THREAD),
         (saved.clone(), "claude", &saved),
@@ -2001,6 +2017,28 @@ fn agents_sign_in_launch_and_report_through_their_own_cli() {
     output.wait_for("\nran\r");
     assert!(!output.text().contains("[resume]"));
     workspace.type_text(&codex, "\r");
+    // Antigravity passes `-i` on resume only while its recorded conversation database exists.
+    let gemini_db = format!(".gemini/antigravity-cli/conversations/{gemini_conv}.db");
+    let spawn_agy = |name: &str, expected: Option<&str>| {
+        let mut launch = workspace.launch(&gemini_session, name, "gemini");
+        (launch.resume, launch.initial_prompt) = (true, Some("continue".into()));
+        let output = Received::default();
+        assert_eq!(
+            workspace.spawn(&output, launch).unwrap().as_deref(),
+            expected
+        );
+        output.wait_for("\nran\r");
+        let text = output.text();
+        workspace.type_text(&gemini_session, "\r");
+        text
+    };
+    write_home(&gemini_db, "");
+    let text = spawn_agy("resume-agy", Some(gemini_conv.as_str()));
+    assert!(text.contains("[--conversation]") && text.contains("[-i] [continue]"));
+    while next(&exits)["sessionId"] != gemini_session.as_str() {}
+    fs::remove_file(format!("{home}/{gemini_db}")).unwrap();
+    let text = spawn_agy("fresh-agy", None);
+    assert!(!text.contains("[--conversation]") && !text.contains("[-i]"));
 }
 
 // GitHub answers through gh's own sign-in: the state of linked work, the user's repositories, and clones.
