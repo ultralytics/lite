@@ -2176,12 +2176,10 @@ fn chat_parsers_and_base64_handle_all_protocols() {
 
     let mut codex = AdapterState::default();
     codex.cwd = PathBuf::from("/tmp/repo");
-    assert_eq!(
-        parse_line(Protocol::Codex, &mut codex, &json!({"id":1}))
-            .1
-            .len(),
-        3
-    );
+    codex.launch_mode = Some("read-only".into());
+    let replies = parse_line(Protocol::Codex, &mut codex, &json!({"id":1})).1;
+    assert_eq!(replies.len(), 3);
+    assert_eq!(replies[2]["params"]["sandbox"], "read-only");
     assert!(parse_line(Protocol::Codex, &mut codex, &json!({"id":2,"result":{"data":[{"id":"gpt-6","displayName":"GPT-6","supportedReasoningEfforts":[{"reasoningEffort":"high"}],"defaultReasoningEffort":"high"}]}})).0.is_empty());
     let (ev, _, tid) = parse_line(
         Protocol::Codex,

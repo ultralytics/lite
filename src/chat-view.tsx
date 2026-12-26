@@ -40,7 +40,7 @@ import { ScrollArea } from "@/components/ui/scroll-area";
 import { Spinner } from "@/components/ui/spinner";
 import { toast } from "@/components/ui/toast";
 import { AUTH_PROVIDERS } from "@/provider-auth";
-import { type Agent, folderName, type ModelProvider, type Session, sessionLabel } from "@/types";
+import { type Agent, DIRECT_IMAGE, folderName, type ModelProvider, type Session, sessionLabel } from "@/types";
 
 const MarkdownPreview = lazy(() => import("@/code-preview").then((m) => ({ default: m.MarkdownPreview })));
 const PreviewImage = lazy(() => import("@/code-preview").then((m) => ({ default: m.PreviewImage })));
@@ -171,11 +171,11 @@ const ChatRow = memo(function ChatRow({
     case "image": {
       const alt = item.alt || "Generated image";
       const className = "max-h-96 max-w-full self-start rounded-lg";
-      if (/^(?:data:|blob:|https?:\/\/)/i.test(item.src))
+      if (DIRECT_IMAGE.test(item.src))
         return <img src={item.src} alt={alt} title={alt} decoding="async" className={className} />;
       return (
         <Suspense fallback={null}>
-          <PreviewImage src={item.src} alt={alt} rootId={rootId} path={`${cwd}/`} className={className} />
+          <PreviewImage src={item.src} alt={alt} rootId={rootId} className={className} />
         </Suspense>
       );
     }

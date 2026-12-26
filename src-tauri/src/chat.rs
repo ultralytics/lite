@@ -31,35 +31,43 @@ const CLAUDE_MODES: &[(&str, &str)] = &[
     ("plan", "Plan"),
     ("bypassPermissions", "Full access"),
 ];
-const CODEX_MODES: &[(&str, &str, &str, &str, &str)] = &[
-    (
-        "read-only",
-        "Read only",
-        "on-request",
-        "read-only",
-        "readOnly",
-    ),
-    (
-        "workspace-write",
-        "Workspace",
-        "on-request",
-        "workspace-write",
-        "workspaceWrite",
-    ),
-    (
-        "full-auto",
-        "Auto",
-        "never",
-        "workspace-write",
-        "workspaceWrite",
-    ),
-    (
-        "danger-full-access",
-        "Full access",
-        "never",
-        "danger-full-access",
-        "dangerFullAccess",
-    ),
+struct CodexMode {
+    id: &'static str,
+    label: &'static str,
+    approval: &'static str,
+    sandbox: &'static str,
+    sandbox_type: &'static str,
+}
+
+const CODEX_MODES: &[CodexMode] = &[
+    CodexMode {
+        id: "read-only",
+        label: "Read only",
+        approval: "on-request",
+        sandbox: "read-only",
+        sandbox_type: "readOnly",
+    },
+    CodexMode {
+        id: "workspace-write",
+        label: "Workspace",
+        approval: "on-request",
+        sandbox: "workspace-write",
+        sandbox_type: "workspaceWrite",
+    },
+    CodexMode {
+        id: "full-auto",
+        label: "Auto",
+        approval: "never",
+        sandbox: "workspace-write",
+        sandbox_type: "workspaceWrite",
+    },
+    CodexMode {
+        id: "danger-full-access",
+        label: "Full access",
+        approval: "never",
+        sandbox: "danger-full-access",
+        sandbox_type: "dangerFullAccess",
+    },
 ];
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -184,6 +192,7 @@ pub(crate) struct AdapterState {
     pub modes: Vec<ChatMode>,
     pub current_mode: Option<String>,
     pub launch_mode: Option<String>,
+    pub codex_sandbox_type: Option<String>,
     pub mode_uses_config: bool,
     pub has_thought_level: bool,
     pub pending_approvals: HashMap<String, PendingApproval>,
@@ -253,16 +262,8 @@ fn mode_list(items: &[(&str, &str)]) -> Vec<ChatMode> {
         .collect()
 }
 
-fn codex_mode(
-    mode: &str,
-) -> Option<&'static (
-    &'static str,
-    &'static str,
-    &'static str,
-    &'static str,
-    &'static str,
-)> {
-    CODEX_MODES.iter().find(|entry| entry.0 == mode)
+fn codex_mode(mode: &str) -> Option<&'static CodexMode> {
+    CODEX_MODES.iter().find(|entry| entry.id == mode)
 }
 
 fn pstr<'a>(v: &'a Value, ptr: &str) -> Option<&'a str> {
@@ -443,7 +444,9 @@ fn parse_claude(state: &mut AdapterState, msg: &Value) -> ParseOut {
             if state.current_model.is_none() {
                 state.current_model = msg["model"].as_str().map(str::to_owned);
             }
-            if let Some(mode) = msg["permissionMode"].as_str() {
+            if state.current_mode.is_none()
+                && let Some(mode) = msg["permissionMode"].as_str()
+            {
                 state.current_mode = Some(mode.into());
             }
             events.push(state.mark_ready());
@@ -609,14 +612,9 @@ fn codex_start_params(state: &AdapterState) -> Value {
     if let Some(model) = &state.current_model {
         params["model"] = json!(model);
     }
-    if let Some(&(_, _, approval, sandbox, _)) = state
-        .current_mode
-        .as_deref()
-        .or(state.launch_mode.as_deref())
-        .and_then(codex_mode)
-    {
-        params["approvalPolicy"] = json!(approval);
-        params["sandbox"] = json!(sandbox);
+    if let Some(entry) = state.launch_mode.as_deref().and_then(codex_mode) {
+        params["approvalPolicy"] = json!(entry.approval);
+        params["sandbox"] = json!(entry.sandbox);
     }
     params
 }
@@ -752,20 +750,18 @@ fn parse_codex(state: &mut AdapterState, msg: &Value) -> ParseOut {
             }
             state.modes = CODEX_MODES
                 .iter()
-                .map(|&(id, label, _, _, _)| ChatMode {
-                    id: id.into(),
-                    label: label.into(),
+                .map(|e| ChatMode {
+                    id: e.id.into(),
+                    label: e.label.into(),
                 })
                 .collect();
             let approval = pstr(msg, "/result/approvalPolicy");
             let sandbox_type = pstr(msg, "/result/sandbox/type");
-            let mode = CODEX_MODES
+            state.codex_sandbox_type = sandbox_type.map(str::to_owned);
+            state.current_mode = CODEX_MODES
                 .iter()
-                .find(|&&(_, _, a, _, st)| {
-                    sandbox_type == Some(st) && (st != "workspaceWrite" || approval == Some(a))
-                })
-                .map_or("workspace-write", |e| e.0);
-            state.current_mode = Some(mode.into());
+                .find(|e| sandbox_type == Some(e.sandbox_type) && approval == Some(e.approval))
+                .map(|e| e.id.into());
             state.codex_thread_ready = true;
             if state.codex_models_ready {
                 events.push(state.mark_ready());
@@ -919,12 +915,14 @@ fn parse_acp(state: &mut AdapterState, msg: &Value) -> ParseOut {
                     Some((id.into(), m["name"].as_str().unwrap_or(id).into()))
                 })
                 .collect();
-            let used_config = items.is_empty() && opt.is_some();
-            if items.is_empty()
+            let used_config = if items.is_empty()
                 && let Some(opt) = opt
             {
                 items = acp_options(opt);
-            }
+                !items.is_empty()
+            } else {
+                false
+            };
             let current = pstr(result, cur_ptr)
                 .or_else(|| opt.and_then(|c| c["currentValue"].as_str()))
                 .map(str::to_owned);
@@ -1440,15 +1438,17 @@ pub async fn chat_send<R: Runtime>(
                 }
             }
         }
+        let next_model = model.filter(|s| !s.is_empty());
+        let next_effort = reasoning_effort.filter(|s| !s.is_empty());
+        let next_mode = permission_mode.filter(|s| !s.is_empty());
         let mut messages = Vec::new();
+        let (mut model_sent, mut effort_sent, mut mode_sent, mut applied_sandbox) =
+            (false, false, false, None);
         let locked = (|| -> Result<(), String> {
             let mut state = entry.state.lock().map_err(|e| e.to_string())?;
             let provider_id = matches!(entry.protocol, Protocol::Codex | Protocol::Acp)
                 .then(|| state.provider_session_id.clone().ok_or(starting_error))
                 .transpose()?;
-            let next_model = model.filter(|s| !s.is_empty());
-            let next_effort = reasoning_effort.filter(|s| !s.is_empty());
-            let next_mode = permission_mode.filter(|s| !s.is_empty());
             let changed_model = next_model.as_deref().filter(|v| state.current_model.as_deref() != Some(*v));
             let changed_effort = next_effort.as_deref().filter(|v| state.current_effort.as_deref() != Some(*v));
             let changed_mode = next_mode.as_deref().filter(|v| state.current_mode.as_deref() != Some(*v));
@@ -1456,9 +1456,11 @@ pub async fn chat_send<R: Runtime>(
                 Protocol::Claude => {
                     if let Some(m) = changed_model {
                         messages.push(json!({"type":"control_request","request_id":format!("m-{}", state.alloc_id()),"request":{"subtype":"set_model","model":m}}));
+                        model_sent = true;
                     }
                     if let Some(m) = changed_mode {
                         messages.push(json!({"type":"control_request","request_id":format!("p-{}", state.alloc_id()),"request":{"subtype":"set_permission_mode","mode":m}}));
+                        mode_sent = true;
                     }
                     let content = if images.is_empty() {
                         json!(text)
@@ -1482,13 +1484,19 @@ pub async fn chat_send<R: Runtime>(
                     let mut params = json!({"threadId": tid, "input": input});
                     if let Some(m) = next_model.as_deref().or(state.current_model.as_deref()) {
                         params["model"] = json!(m);
+                        model_sent = changed_model.is_some();
                     }
                     if let Some(e) = next_effort.as_deref().or(state.current_effort.as_deref()) {
                         params["effort"] = json!(e);
+                        effort_sent = changed_effort.is_some();
                     }
-                    if let Some(&(_, _, approval, _, sandbox_type)) = changed_mode.and_then(codex_mode) {
-                        params["approvalPolicy"] = json!(approval);
-                        params["sandboxPolicy"] = json!({"type": sandbox_type});
+                    if let Some(mode) = changed_mode.and_then(codex_mode) {
+                        params["approvalPolicy"] = json!(mode.approval);
+                        if state.codex_sandbox_type.as_deref() != Some(mode.sandbox_type) {
+                            params["sandboxPolicy"] = json!({"type": mode.sandbox_type});
+                            applied_sandbox = Some(mode.sandbox_type);
+                        }
+                        mode_sent = true;
                     }
                     let id = state.alloc_id();
                     messages.push(rpc(Some(id), "turn/start", params));
@@ -1498,12 +1506,14 @@ pub async fn chat_send<R: Runtime>(
                     if let Some(m) = changed_model {
                         let id = state.alloc_id();
                         messages.push(rpc(Some(id), "session/set_model", json!({"sessionId":sid,"modelId":m})));
+                        model_sent = true;
                     }
                     if state.has_thought_level && let Some(e) = changed_effort {
                         let id = state.alloc_id();
                         messages.push(rpc(Some(id), "session/set_config_option", json!({"sessionId":sid,"configId":"thought_level","value":e})));
+                        effort_sent = true;
                     }
-                    if let Some(m) = changed_mode {
+                    if let Some(m) = changed_mode && state.modes.iter().any(|item| item.id == m) {
                         let id = state.alloc_id();
                         let req = if state.mode_uses_config {
                             rpc(Some(id), "session/set_config_option", json!({"sessionId":sid,"configId":"mode","value":m}))
@@ -1511,6 +1521,7 @@ pub async fn chat_send<R: Runtime>(
                             rpc(Some(id), "session/set_mode", json!({"sessionId":sid,"modeId":m}))
                         };
                         messages.push(req);
+                        mode_sent = true;
                     }
                     let mut prompt = Vec::new();
                     if !text.is_empty() || images.is_empty() {
@@ -1522,15 +1533,6 @@ pub async fn chat_send<R: Runtime>(
                     messages.push(rpc(Some(id), "session/prompt", json!({"sessionId":sid,"prompt":prompt})));
                 }
             }
-            if next_model.is_some() {
-                state.current_model = next_model;
-            }
-            if entry.protocol != Protocol::Claude && next_effort.is_some() {
-                state.current_effort = next_effort;
-            }
-            if next_mode.is_some() {
-                state.current_mode = next_mode;
-            }
             Ok(())
         })();
         if let Err(err) = locked {
@@ -1539,6 +1541,22 @@ pub async fn chat_send<R: Runtime>(
         }
         for message in messages {
             send_json(&entry.stdin, &message)?;
+        }
+        if (model_sent || effort_sent || mode_sent || applied_sandbox.is_some())
+            && let Ok(mut state) = entry.state.lock()
+        {
+            if model_sent {
+                state.current_model = next_model;
+            }
+            if effort_sent {
+                state.current_effort = next_effort;
+            }
+            if mode_sent {
+                state.current_mode = next_mode;
+            }
+            if let Some(s) = applied_sandbox {
+                state.codex_sandbox_type = Some(s.into());
+            }
         }
         Ok(())
     })

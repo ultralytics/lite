@@ -95,6 +95,8 @@ export function isChatSession(session: Pick<Session, "agent" | "mode" | "host" |
   return canUseChat(session) && session.uiMode === "chat";
 }
 
+export const DIRECT_IMAGE = /^(?:data:|blob:|https?:\/\/)/i;
+
 // The last real segment of a path, on either separator; empty when the path has none.
 export function folderName(path: string): string {
   return path.split(/[\\/]/).filter(Boolean).pop() ?? "";

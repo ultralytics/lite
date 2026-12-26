@@ -27,7 +27,7 @@ import ReactMarkdown from "react-markdown";
 import rehypeRaw from "rehype-raw";
 import rehypeSanitize from "rehype-sanitize";
 import remarkGfm from "remark-gfm";
-import { linkedFilePath } from "@/types";
+import { DIRECT_IMAGE, linkedFilePath } from "@/types";
 
 const languages = {
   bash,
@@ -96,19 +96,25 @@ export function PreviewImage({
   path,
   rootId,
   ...props
-}: ImgHTMLAttributes<HTMLImageElement> & { path: string; rootId?: string }) {
-  const local = Boolean(src && rootId && path && !/^(?:[a-z][a-z\d+.-]*:|\/\/|#)/i.test(src));
+}: ImgHTMLAttributes<HTMLImageElement> & { path?: string; rootId?: string }) {
+  const local = Boolean(
+    src && rootId && (path ? !/^(?:[a-z][a-z\d+.-]*:|\/\/|#)/i.test(src) : !DIRECT_IMAGE.test(src)),
+  );
   const image = useRef<HTMLImageElement>(null);
   const [resolved, setResolved] = useState<string>();
+  const [failed, setFailed] = useState(false);
   useEffect(() => {
     setResolved(undefined);
+    setFailed(false);
     if (!local || !src || !rootId) return;
     let active = true;
     let objectUrl: string | undefined;
     const observer = new IntersectionObserver((entries) => {
       if (!entries[0]?.isIntersecting) return;
       observer.disconnect();
-      void invoke<ArrayBuffer | number[]>("read_image_file", { rootId, path: linkedFilePath(path, src) })
+      const target = path ? linkedFilePath(path, src) : src;
+      if (!target) return;
+      void invoke<ArrayBuffer | number[]>("read_image_file", { rootId, path: target })
         .then((bytes) => {
           if (!active) return;
           objectUrl = URL.createObjectURL(
@@ -118,7 +124,7 @@ export function PreviewImage({
           );
           setResolved(objectUrl);
         })
-        .catch(() => {});
+        .catch(() => active && !path && setFailed(true));
     });
     if (image.current) observer.observe(image.current);
     return () => {
@@ -127,6 +133,7 @@ export function PreviewImage({
       if (objectUrl) URL.revokeObjectURL(objectUrl);
     };
   }, [local, path, rootId, src]);
+  if (failed && !path) return <span className="text-xs text-muted-foreground">Could not load {alt}</span>;
   return <img ref={image} src={local ? resolved : src} alt={alt} loading="lazy" decoding="async" {...props} />;
 }
 
