@@ -469,14 +469,10 @@ export function SettingsDialog({
                   <Switch aria-label="SSH hosts" checked={remoteSsh} onCheckedChange={onRemoteSshChange} />
                 </Setting>
                 <Setting
-                  title="Unified UI by default"
-                  description="Open new local agent sessions in the structured chat view instead of the terminal."
+                  title="Chat view"
+                  description="Open new local agent sessions in chat view instead of the terminal."
                 >
-                  <Switch
-                    aria-label="Unified UI by default"
-                    checked={defaultChatUi}
-                    onCheckedChange={onDefaultChatUiChange}
-                  />
+                  <Switch aria-label="Chat view" checked={defaultChatUi} onCheckedChange={onDefaultChatUiChange} />
                 </Setting>
                 <Setting title="Keep computer awake" description="Prevent sleep while any session is working.">
                   <Switch aria-label="Keep computer awake" checked={keepAwake} onCheckedChange={onKeepAwakeChange} />

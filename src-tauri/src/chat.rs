@@ -163,7 +163,7 @@ impl Protocol {
             "claude" => Ok(Self::Claude),
             "codex" => Ok(Self::Codex),
             "gemini" | "kimi" | "qwen" => Ok(Self::Acp),
-            _ => Err("Unified UI is not available for this session type".into()),
+            _ => Err("Chat view is not available for this session type".into()),
         }
     }
 }

@@ -377,6 +377,7 @@ function ChatComposer({
   const billing = session.agent === "codex" ? (session.provider ?? "openai") : undefined;
   const text = draft.trim();
   const sendable = Boolean(text || images.length);
+  const providerLabel = sessionLabel({ agent: session.agent, provider: session.provider });
 
   const send = () => {
     if (working || !ready || !sendable) return;
@@ -432,7 +433,7 @@ function ChatComposer({
           value={draft}
           data-chat-input
           aria-label="Message"
-          placeholder={`Message ${sessionLabel(session)}`}
+          placeholder={`Message ${providerLabel}`}
           className="block max-h-48 min-h-9 w-full resize-none bg-transparent px-2 py-1.5 text-sm leading-6 outline-none placeholder:text-muted-foreground"
           onChange={(event) => setDraft(event.target.value)}
           onKeyDown={(event) => {
@@ -469,7 +470,7 @@ function ChatComposer({
             }}
           >
             <ProviderIcon agent={session.agent} provider={session.provider} className="size-3.5" />
-            <span className="truncate">{sessionLabel({ agent: session.agent, provider: session.provider })}</span>
+            <span className="truncate">{providerLabel}</span>
           </Picker>
           <Picker
             label="Model"

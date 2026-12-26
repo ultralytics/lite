@@ -4039,7 +4039,7 @@ function App() {
                         {canUseChat(selected)
                           ? (() => {
                               const selectedChat = isChatSession(selected);
-                              const uiLabel = selectedChat ? "Switch to Terminal" : "Switch to Unified UI";
+                              const uiLabel = selectedChat ? "Switch to terminal" : "Switch to chat view";
                               return (
                                 <ActionIconButton
                                   size="icon-sm"

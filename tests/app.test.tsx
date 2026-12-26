@@ -1017,14 +1017,14 @@ describe("app", () => {
     expect(calls.slice(from).filter(([cmd]) => cmd === "delete_session_data").length).toBe(stopped);
   });
 
-  test("unified UI streams thinking, tools, approvals, pastes images, switches mode and provider", async () => {
+  test("chat view streams thinking, tools, approvals, pastes images, switches mode and provider", async () => {
     let launchCount = 0;
     ipc.start_chat = () => (launchCount++ === 0 ? "cl-1" : "cx-1");
     const chatPane = () => document.querySelector<HTMLElement>('[aria-hidden="false"] [data-chat-pane]');
     const chatText = () => chatPane()?.textContent ?? "";
     try {
       await openSettings("General");
-      await toggle("Unified UI by default");
+      await toggle("Chat view");
       expect(localStorage.getItem("lite.uiMode.v1")).toBe("chat");
       await press("Escape", "Escape");
       await waitFor(() => !dialog(), "settings to close");
@@ -1037,6 +1037,7 @@ describe("app", () => {
       expect(started).toMatchObject({ launch: { agent: "claude", resume: false } });
       const emit = (message: Record<string, unknown>) => deliver(started.events.id, message);
       const input = await waitFor(() => document.querySelector<HTMLTextAreaElement>("[data-chat-input]"), "chat input");
+      expect(input.placeholder).toBe("Message Claude Code");
       emit({
         type: "ready",
         providerSessionId: "cl-1",
@@ -1112,7 +1113,7 @@ describe("app", () => {
       delete ipc.start_chat;
       if (localStorage.getItem("lite.uiMode.v1") === "chat") {
         await openSettings("General");
-        await toggle("Unified UI by default");
+        await toggle("Chat view");
         await press("Escape", "Escape");
       }
     }
