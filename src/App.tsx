@@ -130,6 +130,7 @@ import {
   readProviderAuth,
   useAccounts,
 } from "@/provider-auth";
+import { SettingsDialog } from "@/settings-dialog";
 import {
   type EditCommand,
   editShortcut,
@@ -323,7 +324,6 @@ const ReleaseNotes = lazy(() => import("@/code-preview").then((module) => ({ def
 const PermissionOnboarding = lazy(() =>
   import("@/permission-onboarding").then((module) => ({ default: module.PermissionOnboarding })),
 );
-const SettingsDialog = lazy(() => import("@/settings-dialog").then((module) => ({ default: module.SettingsDialog })));
 // The version is known from the start, so the badge shows it throughout and only its color waits on
 // the answer: grey while asking, which is quieter than a spinner that would resize a chip this small.
 const BADGE_VARIANT = {
@@ -1910,8 +1910,6 @@ function App() {
   const notificationsRef = useRef(notifications);
   const permissionsRef = useRef(permissions);
   const permissionSeq = useRef(0);
-  const settingsOpenRef = useRef(false);
-  settingsOpenRef.current = settingsOpen === true;
   const closeRef = useRef<(session: Session) => void>(() => {});
   const signInRef = useRef<(target: SignInTarget) => void>(() => {});
   // The inspector is memoized, so it gets a stable sign-in that reaches the current one.
@@ -2634,15 +2632,14 @@ function App() {
   // Onboarding opens once on new installs without saved sessions or existing overlays.
   useEffect(() => {
     if (localStorage.getItem(ONBOARDING_DONE_KEY) === "true") return;
+    if (localStorage.getItem(NOTIFICATIONS_KEY) !== null) return finishOnboarding();
     const hadSessions = sessionsRef.current.length > 0;
-    if (hadSessions && localStorage.getItem(NOTIFICATIONS_KEY) !== null) return finishOnboarding();
     let cancelled = false;
     void refreshPermissions()
       .then((next) => {
         if (cancelled || !next || localStorage.getItem(ONBOARDING_DONE_KEY) === "true") return;
         if (hadSessions || (next.fullDiskAccess && next.notifications === "authorized")) finishOnboarding();
         else if (
-          !settingsOpenRef.current &&
           !document.querySelector(
             '[data-slot="dialog-content"], [data-slot="context-menu-content"], [data-slot="dropdown-menu-content"]',
           )
@@ -3496,7 +3493,6 @@ function App() {
             permissions={permissions}
             theme={theme}
             onRequest={requestPermission}
-            onRefresh={refreshPermissions}
             onFinish={finishOnboarding}
           />
         </Suspense>
@@ -4523,60 +4519,57 @@ function App() {
               openRef.current(session);
             }}
           />
-          {settingsOpen === true ? (
-            <Suspense fallback={null}>
-              <SettingsDialog
-                tab={settingsTab}
-                onOpenChange={(open) => {
-                  setSettingsOpen(open);
-                  if (!open) setSettingsTab(undefined);
-                }}
-                onSignIn={signIn}
-                notifications={notifications}
-                onNotificationsChange={changeNotifications}
-                permissions={permissions}
-                onRequestPermission={requestPermission}
-                onRefreshPermissions={refreshPermissions}
-                onOpenOnboarding={() => {
-                  setSettingsOpen(false);
-                  setSettingsTab(undefined);
-                  setOnboarding(true);
-                }}
-                keepAwake={keepAwake}
-                onKeepAwakeChange={changeKeepAwake}
-                remoteSsh={remoteSsh}
-                onRemoteSshChange={changeRemoteSsh}
-                theme={theme}
-                onThemeChange={setTheme}
-                terminalFont={terminalFont}
-                onTerminalFontChange={changeTerminalFont}
-                onResetAppearance={() => {
-                  setTheme(systemTheme());
-                  changeTerminalFont("");
-                  zoomTerminal(0);
-                  zoomSidebar(0);
-                  zoomInspector(0);
-                }}
-                versionBadge={
-                  <VersionBadge
-                    version={version}
-                    commit={commit}
-                    built={built}
-                    release={release}
-                    onCheck={() => {
-                      setSettingsOpen(false);
-                      void checkForUpdates();
-                    }}
-                  />
-                }
+          <SettingsDialog
+            open={settingsOpen === true}
+            tab={settingsTab}
+            onOpenChange={(open) => {
+              setSettingsOpen(open);
+              if (!open) setSettingsTab(undefined);
+            }}
+            onSignIn={signIn}
+            notifications={notifications}
+            onNotificationsChange={changeNotifications}
+            permissions={permissions}
+            onRequestPermission={requestPermission}
+            onRefreshPermissions={refreshPermissions}
+            onOpenOnboarding={() => {
+              setSettingsOpen(false);
+              setSettingsTab(undefined);
+              setOnboarding(true);
+            }}
+            keepAwake={keepAwake}
+            onKeepAwakeChange={changeKeepAwake}
+            remoteSsh={remoteSsh}
+            onRemoteSshChange={changeRemoteSsh}
+            theme={theme}
+            onThemeChange={setTheme}
+            terminalFont={terminalFont}
+            onTerminalFontChange={changeTerminalFont}
+            onResetAppearance={() => {
+              setTheme(systemTheme());
+              changeTerminalFont("");
+              zoomTerminal(0);
+              zoomSidebar(0);
+              zoomInspector(0);
+            }}
+            versionBadge={
+              <VersionBadge
+                version={version}
                 commit={commit}
                 built={built}
-                repo={repo}
-                onCheckForUpdates={() => void checkForUpdates()}
-                onFileBrowserChange={() => setFileBrowserVersion((version) => version + 1)}
+                release={release}
+                onCheck={() => {
+                  setSettingsOpen(false);
+                  void checkForUpdates();
+                }}
               />
-            </Suspense>
-          ) : null}
+            }
+            commit={commit}
+            built={built}
+            repo={repo}
+            onCheckForUpdates={() => void checkForUpdates()}
+            onFileBrowserChange={() => setFileBrowserVersion((version) => version + 1)}
+          />
           <Toaster />
         </div>
       </AppContextMenu>

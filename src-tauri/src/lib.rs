@@ -260,31 +260,40 @@ async fn permissions() -> Result<Option<Permissions>, String> {
 async fn request_permission(kind: String) -> Result<Option<Permissions>, String> {
     use objc2_user_notifications::{UNAuthorizationOptions, UNUserNotificationCenter};
 
+    const NOTIFICATIONS_SETTINGS_URL: &str =
+        "x-apple.systempreferences:com.apple.Notifications-Settings.extension";
     let Some(current) = permissions().await? else {
         return Ok(None);
     };
     let url = match (kind.as_str(), current.notifications) {
         ("fullDiskAccess", _) if !current.full_disk_access => {
-            Some("x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles")
+            Some("x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension?Privacy_AllFiles")
         }
-        ("notifications", "denied") => {
-            Some("x-apple.systempreferences:com.apple.Notifications-Settings.extension")
-        }
+        ("notifications", "denied") => Some(NOTIFICATIONS_SETTINGS_URL),
         ("notifications", "notDetermined") => {
             let (sender, receiver) = std::sync::mpsc::channel();
             UNUserNotificationCenter::currentNotificationCenter()
                 .requestAuthorizationWithOptions_completionHandler(
                     UNAuthorizationOptions::Alert | UNAuthorizationOptions::Sound,
-                    &block2::RcBlock::new(move |granted: objc2::runtime::Bool, _| {
-                        let _ = sender.send(granted.as_bool());
-                    }),
+                    &block2::RcBlock::new(
+                        move |granted: objc2::runtime::Bool, error: *mut objc2_foundation::NSError| {
+                            let _ = sender.send((granted.as_bool(), !error.is_null()));
+                        },
+                    ),
                 );
-            let granted = tauri::async_runtime::spawn_blocking(move || receiver.recv())
+            let (granted, failed) = tauri::async_runtime::spawn_blocking(move || receiver.recv())
                 .await
                 .map_err(|error| error.to_string())?
                 .map_err(|error| error.to_string())?;
             let next = permissions().await?;
             if !granted && next.is_some_and(|value| value.notifications == "notDetermined") {
+                if failed {
+                    tauri::async_runtime::spawn_blocking(|| {
+                        open_external(NOTIFICATIONS_SETTINGS_URL)
+                    })
+                    .await
+                    .map_err(|error| error.to_string())??;
+                }
                 return Err("Allow notifications for Lite in macOS System Settings.".into());
             }
             return Ok(next);

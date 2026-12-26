@@ -218,6 +218,7 @@ function Setting({
 }
 
 export function SettingsDialog({
+  open: isOpen,
   tab = "general",
   onOpenChange,
   onSignIn,
@@ -243,6 +244,7 @@ export function SettingsDialog({
   onCheckForUpdates,
   onFileBrowserChange,
 }: {
+  open: boolean;
   // The tab the dialog opens on.
   tab?: string;
   onOpenChange: (open: boolean) => void;
@@ -294,6 +296,7 @@ export function SettingsDialog({
   }, []);
 
   useEffect(() => {
+    if (!isOpen) return;
     setError("");
     void Promise.all([
       read(),
@@ -301,7 +304,7 @@ export function SettingsDialog({
       invoke<boolean>("hide_hidden_files").then(setHideHidden),
       invoke<string>("repositories_directory").then(setRepositories),
     ]).catch((reason) => setError(String(reason)));
-  }, [read, onRefreshPermissions]);
+  }, [isOpen, read, onRefreshPermissions]);
 
   async function update(id: string, change: () => Promise<void>) {
     setError("");
@@ -343,7 +346,7 @@ export function SettingsDialog({
   }
 
   return (
-    <Dialog open onOpenChange={onOpenChange}>
+    <Dialog open={isOpen} onOpenChange={onOpenChange}>
       <DialogContent className="sm:h-[min(45rem,calc(100dvh-2rem))] sm:max-w-4xl">
         <DialogHeader>
           <DialogTitle>Settings</DialogTitle>

@@ -5,6 +5,8 @@
 
 import { describe, expect, spyOn, test } from "bun:test";
 import { Terminal } from "@xterm/xterm";
+import { createRoot } from "react-dom/client";
+import App from "../src/App";
 import { IS_MAC } from "../src/shortcuts";
 import type { Permissions } from "../src/types";
 import { calls, ipc } from "./setup";
@@ -116,7 +118,7 @@ const refocus = async () => {
   window.dispatchEvent(new Event("focus"));
   await settle();
 };
-const onboarding = () => document.querySelector('section[aria-label="Set up Lite"]');
+const onboarding = (root: ParentNode = document) => root.querySelector('section[aria-label="Set up Lite"]');
 
 let shellId = "";
 let claude: Spawn;
@@ -1051,11 +1053,17 @@ describe("app", () => {
     expect(onboarding()?.textContent).toContain("Notifications");
     ipc.request_permission = () => permit(false, "notDetermined");
     await click(byText("Enable Full Disk Access"));
-    await waitFor(() => onboarding()?.textContent?.includes("Turn on Lite in System Settings"), "the Settings hint");
+    await waitFor(
+      () =>
+        onboarding()?.textContent?.includes(
+          "Open Full Disk Access in System Settings, turn on Lite (or add with +), then reopen if prompted.",
+        ),
+      "the Settings hint",
+    );
     permit(true, "notDetermined");
     await refocus();
     await waitFor(
-      () => byText("Continue") && !onboarding()?.textContent?.includes("Turn on Lite in System Settings"),
+      () => byText("Continue") && !onboarding()?.textContent?.includes("Open Full Disk Access in System Settings"),
       "Full Disk Access grant on refocus",
     );
     ipc.request_permission = () => permit(true, "authorized");
@@ -1063,5 +1071,27 @@ describe("app", () => {
     await click(await waitFor(() => byText("Get Started"), "Get Started"));
     expect(onboarding()).toBeNull();
     expect(localStorage.getItem("lite.onboarding.v1")).toBe("true");
+  });
+
+  test("existing install with zero sessions skips onboarding", async () => {
+    const saved = { ...localStorage };
+    const savedPermissions = ipc.permissions;
+    localStorage.clear();
+    localStorage.setItem("lite.notifications", "true");
+    permit(false, "authorized");
+    const host = document.createElement("div");
+    document.body.appendChild(host);
+    const root = createRoot(host);
+    try {
+      root.render(<App />);
+      await waitFor(() => localStorage.getItem("lite.onboarding.v1") === "true", "onboarding skip");
+      expect(onboarding(host)).toBeNull();
+    } finally {
+      root.unmount();
+      host.remove();
+      ipc.permissions = savedPermissions;
+      localStorage.clear();
+      for (const [key, value] of Object.entries(saved)) localStorage.setItem(key, value);
+    }
   });
 });

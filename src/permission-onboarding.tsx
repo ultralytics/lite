@@ -1,7 +1,7 @@
 // Ultralytics 🚀 AGPL-3.0 License - https://ultralytics.com/license
 
 import { BatteryMedium, Circle, CircleCheck, Folder, SquareTerminal, Wifi } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useState } from "react";
 
 import { UltralyticsLogomark } from "@/brand-icons";
 import { Badge } from "@/components/ui/badge";
@@ -74,11 +74,10 @@ type Props = {
   permissions: Permissions;
   theme: Theme;
   onRequest: (kind: PermissionKind) => Promise<void>;
-  onRefresh: () => Promise<unknown>;
   onFinish: () => void;
 };
 
-export function PermissionOnboarding({ permissions, theme, onRequest, onRefresh, onFinish }: Props) {
+export function PermissionOnboarding({ permissions, theme, onRequest, onFinish }: Props) {
   const [opened, setOpened] = useState<PermissionKind | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
@@ -87,15 +86,6 @@ export function PermissionOnboarding({ permissions, theme, onRequest, onRefresh,
   const actions = { fullDiskAccess: "Enable Full Disk Access", notifications: denied ? "Open Settings" : "Allow" };
   const done = allowed.fullDiskAccess && allowed.notifications;
   const later = allowed.fullDiskAccess || allowed.notifications ? "Continue" : "Set up later";
-  const waiting = opened !== null && !allowed[opened];
-
-  useEffect(() => {
-    if (!waiting) return;
-    const id = window.setInterval(() => {
-      if (document.visibilityState === "visible") void onRefresh().catch(() => {});
-    }, 1500);
-    return () => window.clearInterval(id);
-  }, [waiting, onRefresh]);
 
   async function request(kind: PermissionKind) {
     setError("");
@@ -160,8 +150,10 @@ export function PermissionOnboarding({ permissions, theme, onRequest, onRefresh,
           className={cn("mt-3 min-h-4 text-center text-xs", error ? "text-destructive" : "text-muted-foreground")}
         >
           {error ||
-            (waiting && opened === "fullDiskAccess"
-              ? "Turn on Lite in System Settings (or add with +), then reopen if prompted."
+            (opened && !allowed[opened]
+              ? opened === "fullDiskAccess"
+                ? "Open Full Disk Access in System Settings, turn on Lite (or add with +), then reopen if prompted."
+                : "Allow notifications for Lite in System Settings."
               : null)}
         </p>
         <Button variant={done ? "default" : "ghost"} size={done ? "lg" : "sm"} className="mt-3" onClick={onFinish}>
