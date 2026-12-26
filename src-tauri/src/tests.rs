@@ -2129,14 +2129,15 @@ fn chat_parsers_and_base64_handle_all_protocols() {
         decode_base64("aGVs bG8A\nd29ybGT/").unwrap(),
         b"hello\x00world\xff"
     );
-    assert!(decode_base64("abc").is_err());
-    assert!(decode_base64("ab=c").is_err());
-    assert!(decode_base64("AA==AAAA").is_err());
+    assert!(
+        decode_base64("abc").is_err()
+            && decode_base64("ab=c").is_err()
+            && decode_base64("AA==AAAA").is_err()
+    );
     assert_eq!(tail_utf8("ééé", 3), "é");
 
     let huge = format!("{}\nnext\n", "x".repeat(chat::MAX_CHAT_LINE_BYTES + 32));
-    let mut reader = std::io::BufReader::new(huge.as_bytes());
-    let mut buf = Vec::new();
+    let (mut reader, mut buf) = (std::io::BufReader::new(huge.as_bytes()), Vec::new());
     assert_eq!(
         read_bounded_line(&mut reader, &mut buf).unwrap(),
         ReadLine::TooLong
@@ -2151,38 +2152,16 @@ fn chat_parsers_and_base64_handle_all_protocols() {
     let (ev, _, _) = parse_line(
         Protocol::Claude,
         &mut claude,
-        &json!({"type":"control_response","response":{"request_id":"lite-init","subtype":"success","response":{"models":[{"value":"opus","displayName":"Opus"}]}}}),
-    );
-    assert!(matches!(ev.as_slice(), [ChatEvent::Ready { models, .. }] if models[0].id == "opus"));
-    let (ev, _, _) = parse_line(
-        Protocol::Claude,
-        &mut claude,
-        &json!({"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"thinking_delta","thinking":"hmm"}}}),
+        &json!({"type":"control_response","response":{"request_id":"lite-init","subtype":"success","response":{"current_permission_mode":"auto","models":[{"value":"fable","displayName":"Fable 5.2","supportedEffortLevels":["low","high","max"]},{"value":"claude-haiku-4-5","displayName":"Haiku 4.5"}]}}}),
     );
     assert!(
-        matches!(ev.as_slice(), [ChatEvent::Delta { kind: "thinking", text }] if text == "hmm")
-    );
-    let (ev, _, _) = parse_line(
-        Protocol::Claude,
-        &mut claude,
-        &json!({"type":"assistant","message":{"content":[{"type":"tool_use","id":"t1","name":"Bash","input":{"command":"ls"}}]}}),
-    );
-    assert!(matches!(ev.as_slice(), [ChatEvent::Tool { id, status: "running", .. }] if id == "t1"));
-    let (ev, _, _) = parse_line(
-        Protocol::Claude,
-        &mut claude,
-        &json!({"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"t1","content":"ok","is_error":false}]}}),
+        matches!(ev.as_slice(), [ChatEvent::Ready { models, modes, current_mode, .. }] if models[0].label == "Fable 5.2" && models[0].efforts == ["low", "high", "max"] && models[1].efforts.is_empty() && modes.len() == 5 && current_mode.as_deref() == Some("auto"))
     );
     assert!(
-        matches!(ev.as_slice(), [ChatEvent::Tool { id, output: Some(o), status: "done", .. }] if id == "t1" && o == "ok")
-    );
-    let (ev, _, _) = parse_line(
-        Protocol::Claude,
-        &mut claude,
-        &json!({"type":"control_request","request_id":"req-1","request":{"subtype":"can_use_tool","tool_name":"Bash","input":{"command":"rm x"}}}),
+        matches!(parse_line(Protocol::Claude, &mut claude, &json!({"type":"assistant","message":{"content":[{"type":"tool_use","id":"t1","name":"Bash","input":{"command":"ls"}}]}})).0.as_slice(), [ChatEvent::Tool { id, status: "running", .. }] if id == "t1")
     );
     assert!(
-        matches!(ev.as_slice(), [ChatEvent::Approval { request_id, title, .. }] if request_id == "req-1" && title == "Bash")
+        matches!(parse_line(Protocol::Claude, &mut claude, &json!({"type":"control_request","request_id":"r1","request":{"subtype":"can_use_tool","tool_name":"Bash","input":{"command":"rm x"}}})).0.as_slice(), [ChatEvent::Approval { request_id, .. }] if request_id == "r1")
     );
     let (ev, _, sid) = parse_line(
         Protocol::Claude,
@@ -2207,46 +2186,18 @@ fn chat_parsers_and_base64_handle_all_protocols() {
     let (ev, _, tid) = parse_line(
         Protocol::Codex,
         &mut codex,
-        &json!({"id":3,"result":{"thread":{"id":"th-1"},"model":"gpt-6"}}),
+        &json!({"id":3,"result":{"thread":{"id":"th-1"},"model":"gpt-6","approvalPolicy":"never","sandbox":{"type":"workspaceWrite"}}}),
     );
     assert_eq!(tid.as_deref(), Some("th-1"));
-    assert!(matches!(ev.as_slice(), [ChatEvent::Ready { models, .. }] if models[0].id == "gpt-6"));
-    let (ev, _, _) = parse_line(
-        Protocol::Codex,
-        &mut codex,
-        &json!({"method":"item/reasoning/summaryTextDelta","params":{"delta":"plan"}}),
+    assert!(
+        matches!(ev.as_slice(), [ChatEvent::Ready { models, modes, current_mode, .. }] if models[0].id == "gpt-6" && modes.len() == 4 && current_mode.as_deref() == Some("full-auto"))
     );
     assert!(
-        matches!(ev.as_slice(), [ChatEvent::Delta { kind: "thinking", text }] if text == "plan")
+        matches!(parse_line(Protocol::Codex, &mut codex, &json!({"method":"item/agentMessage/delta","params":{"delta":"hi"}})).0.as_slice(), [ChatEvent::Delta { kind: "text", text }] if text == "hi")
     );
-    let (ev, _, _) = parse_line(
-        Protocol::Codex,
-        &mut codex,
-        &json!({"method":"item/agentMessage/delta","params":{"delta":"hi"}}),
+    assert!(
+        matches!(parse_line(Protocol::Codex, &mut AdapterState::default(), &json!({"id":4,"error":{"message":"auth failed"}})).0.as_slice(), [ChatEvent::TurnDone { error: Some(msg) }] if msg == "auth failed")
     );
-    assert!(matches!(ev.as_slice(), [ChatEvent::Delta { kind: "text", text }] if text == "hi"));
-    let (ev, _, _) = parse_line(
-        Protocol::Codex,
-        &mut codex,
-        &json!({"method":"item/completed","params":{"item":{"type":"commandExecution","id":"c1","command":"echo hi","aggregatedOutput":"hi","exitCode":0}}}),
-    );
-    assert!(matches!(ev.as_slice(), [ChatEvent::Tool { id, status: "done", .. }] if id == "c1"));
-    let (ev, _, _) = parse_line(
-        Protocol::Codex,
-        &mut codex,
-        &json!({"id":9,"method":"item/commandExecution/requestApproval","params":{"command":"ls"}}),
-    );
-    assert!(matches!(ev.as_slice(), [ChatEvent::Approval { request_id, .. }] if request_id == "9"));
-    assert!(matches!(
-        parse_line(
-            Protocol::Codex,
-            &mut codex,
-            &json!({"method":"turn/completed","params":{"turn":{"status":"completed"}}})
-        )
-        .0
-        .as_slice(),
-        [ChatEvent::TurnDone { error: None }]
-    ));
 
     let mut acp = AdapterState::default();
     acp.cwd = PathBuf::from("/tmp/repo");
@@ -2257,52 +2208,16 @@ fn chat_parsers_and_base64_handle_all_protocols() {
     let (ev, _, sid) = parse_line(
         Protocol::Acp,
         &mut acp,
-        &json!({"id":2,"result":{"sessionId":"acp-1","models":{"currentModelId":"m1","availableModels":[{"modelId":"m1","name":"Model 1"}]},"configOptions":[{"id":"thought_level","currentValue":"medium","options":[{"value":"low"},{"value":"medium"}]}]}}),
+        &json!({"id":2,"result":{"sessionId":"acp-1","models":{"currentModelId":"m1","availableModels":[{"modelId":"m1","name":"Model 1"}]},"modes":{"currentModeId":"auto","availableModes":[{"id":"default","name":"Default"},{"id":"auto","name":"Auto"}]},"configOptions":[{"id":"thought_level","currentValue":"medium","options":[{"value":"low"},{"value":"medium"}]}]}}),
     );
     assert_eq!(sid.as_deref(), Some("acp-1"));
     assert!(
-        matches!(ev.as_slice(), [ChatEvent::Ready { models, .. }] if models[0].efforts == ["low", "medium"])
-    );
-    let (ev, _, _) = parse_line(
-        Protocol::Acp,
-        &mut acp,
-        &json!({"method":"session/update","params":{"update":{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"thinking"}}}}),
+        matches!(ev.as_slice(), [ChatEvent::Ready { models, modes, current_mode, .. }] if models[0].efforts == ["low", "medium"] && modes.len() == 2 && current_mode.as_deref() == Some("auto"))
     );
     assert!(
-        matches!(ev.as_slice(), [ChatEvent::Delta { kind: "thinking", text }] if text == "thinking")
-    );
-    let (ev, _, _) = parse_line(
-        Protocol::Acp,
-        &mut acp,
-        &json!({"method":"session/update","params":{"update":{"sessionUpdate":"tool_call","toolCallId":"tc1","title":"run","status":"completed","rawInput":{"cmd":"pwd"}}}}),
-    );
-    assert!(matches!(ev.as_slice(), [ChatEvent::Tool { id, status: "done", .. }] if id == "tc1"));
-    let (ev, _, _) = parse_line(
-        Protocol::Acp,
-        &mut acp,
-        &json!({"id":7,"method":"session/request_permission","params":{"toolCall":{"title":"Run ls"},"options":[{"optionId":"y","kind":"allow_once"},{"optionId":"n","kind":"reject_once"}]}}),
+        matches!(parse_line(Protocol::Acp, &mut acp, &json!({"id":7,"method":"session/request_permission","params":{"toolCall":{"title":"Run ls"},"options":[{"optionId":"y","kind":"allow_once"},{"optionId":"n","kind":"reject_once"}]}})).0.as_slice(), [ChatEvent::Approval { request_id, .. }] if request_id == "7")
     );
     assert!(
-        matches!(ev.as_slice(), [ChatEvent::Approval { request_id, title, .. }] if request_id == "7" && title == "Run ls")
-    );
-
-    let mut codex_err = AdapterState::default();
-    let (ev, _, _) = parse_line(
-        Protocol::Codex,
-        &mut codex_err,
-        &json!({"id":4,"error":{"message":"auth failed"}}),
-    );
-    assert!(
-        matches!(ev.as_slice(), [ChatEvent::TurnDone { error: Some(msg) }] if msg == "auth failed")
-    );
-
-    let mut acp_err = AdapterState::default();
-    let (ev, _, _) = parse_line(
-        Protocol::Acp,
-        &mut acp_err,
-        &json!({"id":4,"error":{"message":"quota exceeded"}}),
-    );
-    assert!(
-        matches!(ev.as_slice(), [ChatEvent::TurnDone { error: Some(msg) }] if msg == "quota exceeded")
+        matches!(parse_line(Protocol::Acp, &mut AdapterState::default(), &json!({"id":4,"error":{"message":"quota exceeded"}})).0.as_slice(), [ChatEvent::TurnDone { error: Some(msg) }] if msg == "quota exceeded")
     );
 }

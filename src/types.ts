@@ -21,6 +21,7 @@ export interface Session {
   // Provider model chosen when the session was created; absent for providers that own model choice.
   model?: string;
   reasoningEffort?: string;
+  permissionMode?: string;
   // CLI flags typed when the session was created, passed again on every launch so a resume keeps them.
   flags?: string;
   // Optional structured chat UI view instead of the default PTY terminal.

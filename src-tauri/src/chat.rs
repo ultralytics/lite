@@ -24,7 +24,43 @@ use tauri::{AppHandle, Manager, Runtime, ipc::Channel};
 pub(crate) const MAX_CHAT_LINE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_TOOL_OUTPUT_BYTES: usize = 200_000;
 const RETAINED_BUF_CAP: usize = 64 * 1024;
-const CLAUDE_EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
+const CLAUDE_MODES: &[(&str, &str)] = &[
+    ("default", "Default"),
+    ("acceptEdits", "Accept edits"),
+    ("auto", "Auto"),
+    ("plan", "Plan"),
+    ("bypassPermissions", "Full access"),
+];
+const CODEX_MODES: &[(&str, &str, &str, &str, &str)] = &[
+    (
+        "read-only",
+        "Read only",
+        "on-request",
+        "read-only",
+        "readOnly",
+    ),
+    (
+        "workspace-write",
+        "Workspace",
+        "on-request",
+        "workspace-write",
+        "workspaceWrite",
+    ),
+    (
+        "full-auto",
+        "Auto",
+        "never",
+        "workspace-write",
+        "workspaceWrite",
+    ),
+    (
+        "danger-full-access",
+        "Full access",
+        "never",
+        "danger-full-access",
+        "dangerFullAccess",
+    ),
+];
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -33,6 +69,13 @@ pub struct ChatModel {
     pub label: String,
     pub efforts: Vec<String>,
     pub default_effort: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatMode {
+    pub id: String,
+    pub label: String,
 }
 
 #[derive(Deserialize)]
@@ -55,6 +98,7 @@ pub struct ChatLaunch {
     pub account: Option<String>,
     pub model: Option<String>,
     pub reasoning_effort: Option<String>,
+    pub permission_mode: Option<String>,
     pub flags: Option<String>,
     pub resume: bool,
 }
@@ -67,6 +111,8 @@ pub enum ChatEvent {
         provider_session_id: Option<String>,
         models: Vec<ChatModel>,
         current_model: Option<String>,
+        modes: Vec<ChatMode>,
+        current_mode: Option<String>,
     },
     Delta {
         kind: &'static str,
@@ -135,6 +181,10 @@ pub(crate) struct AdapterState {
     pub models: Vec<ChatModel>,
     pub current_model: Option<String>,
     pub current_effort: Option<String>,
+    pub modes: Vec<ChatMode>,
+    pub current_mode: Option<String>,
+    pub launch_mode: Option<String>,
+    pub mode_uses_config: bool,
     pub has_thought_level: bool,
     pub pending_approvals: HashMap<String, PendingApproval>,
     pub cwd: PathBuf,
@@ -157,7 +207,14 @@ impl AdapterState {
             provider_session_id: self.provider_session_id.clone(),
             models: self.models.clone(),
             current_model: self.current_model.clone(),
+            modes: self.modes.clone(),
+            current_mode: self.current_mode.clone(),
         }
+    }
+
+    fn mark_ready(&mut self) -> ChatEvent {
+        self.ready = true;
+        self.ready_event()
     }
 }
 
@@ -177,11 +234,39 @@ impl ChatSessions {
     fn get(&self, session_id: &str) -> Result<Arc<ChatSession>, String> {
         self.0
             .lock()
-            .map_err(|error| error.to_string())?
+            .map_err(|e| e.to_string())?
             .get(session_id)
             .cloned()
             .ok_or_else(|| "Session is not running".into())
     }
+}
+
+type ParseOut = (Vec<ChatEvent>, Vec<Value>, Option<String>);
+
+fn mode_list(items: &[(&str, &str)]) -> Vec<ChatMode> {
+    items
+        .iter()
+        .map(|&(id, label)| ChatMode {
+            id: id.into(),
+            label: label.into(),
+        })
+        .collect()
+}
+
+fn codex_mode(
+    mode: &str,
+) -> Option<&'static (
+    &'static str,
+    &'static str,
+    &'static str,
+    &'static str,
+    &'static str,
+)> {
+    CODEX_MODES.iter().find(|entry| entry.0 == mode)
+}
+
+fn pstr<'a>(v: &'a Value, ptr: &str) -> Option<&'a str> {
+    v.pointer(ptr).and_then(Value::as_str)
 }
 
 fn rpc(id: Option<u64>, method: &str, params: Value) -> Value {
@@ -218,11 +303,13 @@ fn json_str(value: &Value) -> Option<String> {
 }
 
 fn send_json(stdin: &Mutex<ChildStdin>, value: &Value) -> Result<(), String> {
-    let mut line = serde_json::to_vec(value).map_err(|error| error.to_string())?;
+    let mut line = serde_json::to_vec(value).map_err(|e| e.to_string())?;
     line.push(b'\n');
-    let mut writer = stdin.lock().map_err(|error| error.to_string())?;
-    writer.write_all(&line).map_err(|error| error.to_string())?;
-    writer.flush().map_err(|error| error.to_string())
+    let mut writer = stdin.lock().map_err(|e| e.to_string())?;
+    writer
+        .write_all(&line)
+        .and_then(|_| writer.flush())
+        .map_err(|e| e.to_string())
 }
 
 fn emit_event(channel: &Mutex<Channel<ChatEvent>>, event: ChatEvent) {
@@ -235,29 +322,18 @@ fn image_from_block(block: &Value) -> Option<ChatEvent> {
     let data = block["data"]
         .as_str()
         .map(|d| (block["mimeType"].as_str(), d))
-        .or_else(|| {
-            block
-                .pointer("/source/data")
-                .and_then(Value::as_str)
-                .map(|d| {
-                    (
-                        block.pointer("/source/media_type").and_then(Value::as_str),
-                        d,
-                    )
-                })
-        });
+        .or_else(|| pstr(block, "/source/data").map(|d| (pstr(block, "/source/media_type"), d)));
     if let Some((mime, data)) = data {
-        let mime = mime.unwrap_or("image/png");
         return Some(ChatEvent::Image {
-            src: format!("data:{mime};base64,{data}"),
+            src: format!("data:{};base64,{data}", mime.unwrap_or("image/png")),
             alt: None,
         });
     }
     block["uri"]
         .as_str()
-        .or_else(|| block.pointer("/source/url").and_then(Value::as_str))
+        .or_else(|| pstr(block, "/source/url"))
         .map(|src| ChatEvent::Image {
-            src: src.to_owned(),
+            src: src.into(),
             alt: None,
         })
 }
@@ -307,11 +383,7 @@ fn acp_options(option: &Value) -> Vec<(String, String)> {
         .collect()
 }
 
-pub(crate) fn parse_line(
-    protocol: Protocol,
-    state: &mut AdapterState,
-    msg: &Value,
-) -> (Vec<ChatEvent>, Vec<Value>, Option<String>) {
+pub(crate) fn parse_line(protocol: Protocol, state: &mut AdapterState, msg: &Value) -> ParseOut {
     match protocol {
         Protocol::Claude => parse_claude(state, msg),
         Protocol::Codex => parse_codex(state, msg),
@@ -319,17 +391,13 @@ pub(crate) fn parse_line(
     }
 }
 
-fn parse_claude(
-    state: &mut AdapterState,
-    msg: &Value,
-) -> (Vec<ChatEvent>, Vec<Value>, Option<String>) {
-    let mut events = Vec::new();
-    let mut discovered = None;
+fn parse_claude(state: &mut AdapterState, msg: &Value) -> ParseOut {
+    let (mut events, mut discovered) = (Vec::new(), None);
     if let Some(sid) = msg["session_id"].as_str().filter(|s| !s.is_empty())
         && state.provider_session_id.as_deref() != Some(sid)
     {
-        state.provider_session_id = Some(sid.to_owned());
-        discovered = Some(sid.to_owned());
+        state.provider_session_id = Some(sid.into());
+        discovered = Some(sid.into());
     }
     match msg["type"].as_str().unwrap_or_default() {
         "control_response"
@@ -343,26 +411,42 @@ fn parse_claude(
                 .flatten()
                 .filter_map(|m| {
                     let id = m["value"].as_str()?;
+                    let efforts: Vec<String> = m["supportedEffortLevels"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|e| e.as_str().map(str::to_owned))
+                        .collect();
+                    let default_effort = efforts
+                        .iter()
+                        .find(|e| e.as_str() == "high")
+                        .or_else(|| efforts.first())
+                        .cloned();
                     Some(ChatModel {
-                        id: id.to_owned(),
-                        label: m["displayName"].as_str().unwrap_or(id).to_owned(),
-                        efforts: CLAUDE_EFFORTS.iter().map(|s| (*s).to_owned()).collect(),
-                        default_effort: Some("high".into()),
+                        id: id.into(),
+                        label: m["displayName"].as_str().unwrap_or(id).into(),
+                        efforts,
+                        default_effort,
                     })
                 })
                 .collect();
             if !models.is_empty() {
                 state.models = models;
             }
-            state.ready = true;
-            events.push(state.ready_event());
+            state.modes = mode_list(CLAUDE_MODES);
+            if let Some(mode) = pstr(msg, "/response/response/current_permission_mode") {
+                state.current_mode = Some(mode.into());
+            }
+            events.push(state.mark_ready());
         }
         "system" if msg["subtype"] == "init" => {
             if state.current_model.is_none() {
                 state.current_model = msg["model"].as_str().map(str::to_owned);
             }
-            state.ready = true;
-            events.push(state.ready_event());
+            if let Some(mode) = msg["permissionMode"].as_str() {
+                state.current_mode = Some(mode.into());
+            }
+            events.push(state.mark_ready());
         }
         "stream_event" if msg["event"]["type"] == "content_block_delta" => {
             let d = &msg["event"]["delta"];
@@ -383,14 +467,13 @@ fn parse_claude(
                     && let Some(id) = b["id"].as_str()
                 {
                     let name = b["name"].as_str().unwrap_or("Tool");
-                    let summary = b
-                        .pointer("/input/command")
-                        .or_else(|| b.pointer("/input/file_path"))
-                        .or_else(|| b.pointer("/input/path"))
-                        .and_then(Value::as_str);
+                    let summary = pstr(b, "/input/command")
+                        .or_else(|| pstr(b, "/input/file_path"))
+                        .or_else(|| pstr(b, "/input/path"));
+                    let title = summary.map_or_else(|| name.into(), |s| format!("{name}: {s}"));
                     events.push(ChatEvent::Tool {
-                        id: id.to_owned(),
-                        title: summary.map_or_else(|| name.to_owned(), |s| format!("{name}: {s}")),
+                        id: id.into(),
+                        title,
                         input: json_str(&b["input"]),
                         output: None,
                         append: false,
@@ -410,17 +493,18 @@ fn parse_claude(
                     && let Some(id) = b["tool_use_id"].as_str()
                 {
                     let (output, images) = text_from_blocks(&b["content"]);
+                    let status = if b["is_error"] == true {
+                        "error"
+                    } else {
+                        "done"
+                    };
                     events.push(ChatEvent::Tool {
-                        id: id.to_owned(),
+                        id: id.into(),
                         title: String::new(),
                         input: None,
                         output: output.map(|o| tail_utf8(&o, MAX_TOOL_OUTPUT_BYTES)),
                         append: false,
-                        status: if b["is_error"] == true {
-                            "error"
-                        } else {
-                            "done"
-                        },
+                        status,
                     });
                     events.extend(images);
                 }
@@ -429,16 +513,15 @@ fn parse_claude(
         "control_request" if msg["request"]["subtype"] == "can_use_tool" => {
             if let Some(request_id) = msg["request_id"].as_str() {
                 let input = msg["request"]["input"].clone();
-                state.pending_approvals.insert(
-                    request_id.to_owned(),
-                    PendingApproval::Claude(input.clone()),
-                );
+                state
+                    .pending_approvals
+                    .insert(request_id.into(), PendingApproval::Claude(input.clone()));
                 events.push(ChatEvent::Approval {
-                    request_id: request_id.to_owned(),
+                    request_id: request_id.into(),
                     title: msg["request"]["tool_name"]
                         .as_str()
                         .unwrap_or("Tool")
-                        .to_owned(),
+                        .into(),
                     detail: json_str(&input),
                 });
             }
@@ -450,7 +533,7 @@ fn parse_claude(
                     .as_str()
                     .filter(|s| !s.is_empty())
                     .unwrap_or("Turn failed")
-                    .to_owned()
+                    .into()
             });
             events.push(ChatEvent::TurnDone { error });
         }
@@ -460,7 +543,7 @@ fn parse_claude(
 }
 
 fn codex_item_event(item: &Value, completed: bool) -> Option<ChatEvent> {
-    let id = item["id"].as_str()?.to_owned();
+    let id = item["id"].as_str()?;
     let failed = item["status"] == "failed" || item["exitCode"].as_i64().is_some_and(|c| c != 0);
     let status = if !completed {
         "running"
@@ -471,8 +554,8 @@ fn codex_item_event(item: &Value, completed: bool) -> Option<ChatEvent> {
     };
     match item["type"].as_str()? {
         "commandExecution" => Some(ChatEvent::Tool {
-            id,
-            title: item["command"].as_str().unwrap_or("Command").to_owned(),
+            id: id.into(),
+            title: item["command"].as_str().unwrap_or("Command").into(),
             input: item["cwd"].as_str().map(str::to_owned),
             output: item["aggregatedOutput"]
                 .as_str()
@@ -491,7 +574,7 @@ fn codex_item_event(item: &Value, completed: bool) -> Option<ChatEvent> {
                 })
                 .filter(|s| !s.is_empty());
             Some(ChatEvent::Tool {
-                id,
+                id: id.into(),
                 title: "File changes".into(),
                 input: paths,
                 output: None,
@@ -500,12 +583,12 @@ fn codex_item_event(item: &Value, completed: bool) -> Option<ChatEvent> {
             })
         }
         "mcpToolCall" | "dynamicToolCall" => Some(ChatEvent::Tool {
-            id,
+            id: id.into(),
             title: item["tool"]
                 .as_str()
                 .or_else(|| item["name"].as_str())
                 .unwrap_or("Tool")
-                .to_owned(),
+                .into(),
             input: json_str(&item["arguments"]),
             output: json_str(&item["result"])
                 .or_else(|| json_str(&item["error"]))
@@ -514,7 +597,7 @@ fn codex_item_event(item: &Value, completed: bool) -> Option<ChatEvent> {
             status,
         }),
         "imageView" if completed => item["path"].as_str().map(|src| ChatEvent::Image {
-            src: src.to_owned(),
+            src: src.into(),
             alt: None,
         }),
         _ => None,
@@ -526,13 +609,19 @@ fn codex_start_params(state: &AdapterState) -> Value {
     if let Some(model) = &state.current_model {
         params["model"] = json!(model);
     }
+    if let Some(&(_, _, approval, sandbox, _)) = state
+        .current_mode
+        .as_deref()
+        .or(state.launch_mode.as_deref())
+        .and_then(codex_mode)
+    {
+        params["approvalPolicy"] = json!(approval);
+        params["sandbox"] = json!(sandbox);
+    }
     params
 }
 
-fn parse_codex(
-    state: &mut AdapterState,
-    msg: &Value,
-) -> (Vec<ChatEvent>, Vec<Value>, Option<String>) {
+fn parse_codex(state: &mut AdapterState, msg: &Value) -> ParseOut {
     let (mut events, mut replies, mut discovered) = (Vec::new(), Vec::new(), None);
     if let Some(method) = msg["method"].as_str() {
         let params = &msg["params"];
@@ -552,7 +641,7 @@ fn parse_codex(
                     .insert(key.clone(), PendingApproval::Codex { id: req_id.clone() });
                 events.push(ChatEvent::Approval {
                     request_id: key,
-                    title: title.to_owned(),
+                    title: title.into(),
                     detail: params["reason"]
                         .as_str()
                         .map(str::to_owned)
@@ -562,12 +651,7 @@ fn parse_codex(
             return (events, replies, discovered);
         }
         match method {
-            "turn/started" => {
-                state.active_turn_id = params
-                    .pointer("/turn/id")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned)
-            }
+            "turn/started" => state.active_turn_id = pstr(params, "/turn/id").map(str::to_owned),
             "item/agentMessage/delta" => events.extend(delta("text", params["delta"].as_str())),
             "item/reasoning/summaryTextDelta" | "item/reasoning/textDelta" => {
                 events.extend(delta("thinking", params["delta"].as_str()));
@@ -579,7 +663,7 @@ fn parse_codex(
                     && !out.is_empty()
                 {
                     events.push(ChatEvent::Tool {
-                        id: id.to_owned(),
+                        id: id.into(),
                         title: String::new(),
                         input: None,
                         output: Some(tail_utf8(out, MAX_TOOL_OUTPUT_BYTES)),
@@ -591,14 +675,10 @@ fn parse_codex(
             "turn/completed" => {
                 state.active_turn_id = None;
                 state.pending_approvals.clear();
-                let error = (params.pointer("/turn/status").and_then(Value::as_str)
-                    == Some("failed"))
-                .then(|| {
-                    params
-                        .pointer("/turn/error/message")
-                        .and_then(Value::as_str)
+                let error = (pstr(params, "/turn/status") == Some("failed")).then(|| {
+                    pstr(params, "/turn/error/message")
                         .unwrap_or("Turn failed")
-                        .to_owned()
+                        .into()
                 });
                 events.push(ChatEvent::TurnDone { error });
             }
@@ -636,8 +716,8 @@ fn parse_codex(
                         .filter_map(|e| e["reasoningEffort"].as_str().map(str::to_owned))
                         .collect();
                     Some(ChatModel {
-                        id: id.to_owned(),
-                        label: m["displayName"].as_str().unwrap_or(id).to_owned(),
+                        id: id.into(),
+                        label: m["displayName"].as_str().unwrap_or(id).into(),
                         efforts,
                         default_effort: m["defaultReasoningEffort"].as_str().map(str::to_owned),
                     })
@@ -648,8 +728,7 @@ fn parse_codex(
             }
             state.codex_models_ready = true;
             if state.codex_thread_ready {
-                state.ready = true;
-                events.push(state.ready_event());
+                events.push(state.mark_ready());
             }
         }
         Some(3) if state.resume && msg.get("error").is_some() => {
@@ -658,28 +737,38 @@ fn parse_codex(
             replies.push(rpc(Some(4), "thread/start", codex_start_params(state)));
         }
         Some(3 | 4) if msg.get("error").is_some() => {
-            let error = msg
-                .pointer("/error/message")
-                .and_then(Value::as_str)
+            let error = pstr(msg, "/error/message")
                 .unwrap_or("Could not start Codex thread")
-                .to_owned();
+                .into();
             events.push(ChatEvent::TurnDone { error: Some(error) });
         }
         Some(3 | 4) => {
-            if let Some(tid) = msg.pointer("/result/thread/id").and_then(Value::as_str) {
-                state.provider_session_id = Some(tid.to_owned());
-                discovered = Some(tid.to_owned());
+            if let Some(tid) = pstr(msg, "/result/thread/id") {
+                state.provider_session_id = Some(tid.into());
+                discovered = Some(tid.into());
             }
             if state.current_model.is_none() {
-                state.current_model = msg
-                    .pointer("/result/model")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned);
+                state.current_model = pstr(msg, "/result/model").map(str::to_owned);
             }
+            state.modes = CODEX_MODES
+                .iter()
+                .map(|&(id, label, _, _, _)| ChatMode {
+                    id: id.into(),
+                    label: label.into(),
+                })
+                .collect();
+            let approval = pstr(msg, "/result/approvalPolicy");
+            let sandbox_type = pstr(msg, "/result/sandbox/type");
+            let mode = CODEX_MODES
+                .iter()
+                .find(|&&(_, _, a, _, st)| {
+                    sandbox_type == Some(st) && (st != "workspaceWrite" || approval == Some(a))
+                })
+                .map_or("workspace-write", |e| e.0);
+            state.current_mode = Some(mode.into());
             state.codex_thread_ready = true;
             if state.codex_models_ready {
-                state.ready = true;
-                events.push(state.ready_event());
+                events.push(state.mark_ready());
             }
         }
         _ => {}
@@ -687,10 +776,7 @@ fn parse_codex(
     (events, replies, discovered)
 }
 
-fn parse_acp(
-    state: &mut AdapterState,
-    msg: &Value,
-) -> (Vec<ChatEvent>, Vec<Value>, Option<String>) {
+fn parse_acp(state: &mut AdapterState, msg: &Value) -> ParseOut {
     let (mut events, mut replies, mut discovered) = (Vec::new(), Vec::new(), None);
     if let Some(method) = msg["method"].as_str() {
         let params = &msg["params"];
@@ -716,31 +802,25 @@ fn parse_acp(
             );
             events.push(ChatEvent::Approval {
                 request_id: key,
-                title: params
-                    .pointer("/toolCall/title")
-                    .or_else(|| params.pointer("/toolCall/name"))
-                    .and_then(Value::as_str)
+                title: pstr(params, "/toolCall/title")
+                    .or_else(|| pstr(params, "/toolCall/name"))
                     .unwrap_or("Approve tool")
-                    .to_owned(),
+                    .into(),
                 detail: json_str(&params["toolCall"]["rawInput"])
                     .or_else(|| json_str(&params["toolCall"])),
             });
-            return (events, replies, discovered);
-        }
-        if method == "session/update" {
+        } else if method == "session/update" {
             let u = &params["update"];
             match u["sessionUpdate"].as_str() {
-                Some("agent_thought_chunk") => events.extend(delta(
-                    "thinking",
-                    u.pointer("/content/text").and_then(Value::as_str),
-                )),
+                Some("agent_thought_chunk") => {
+                    events.extend(delta("thinking", pstr(u, "/content/text")))
+                }
                 Some("agent_message_chunk") if u["content"]["type"] == "image" => {
                     events.extend(image_from_block(&u["content"]))
                 }
-                Some("agent_message_chunk") => events.extend(delta(
-                    "text",
-                    u.pointer("/content/text").and_then(Value::as_str),
-                )),
+                Some("agent_message_chunk") => {
+                    events.extend(delta("text", pstr(u, "/content/text")))
+                }
                 Some("tool_call" | "tool_call_update") => {
                     if let Some(id) = u["toolCallId"].as_str() {
                         let (mut output, images) = text_from_blocks(&u["content"]);
@@ -753,12 +833,12 @@ fn parse_acp(
                             _ => "running",
                         };
                         events.push(ChatEvent::Tool {
-                            id: id.to_owned(),
+                            id: id.into(),
                             title: u["title"]
                                 .as_str()
                                 .or_else(|| u["name"].as_str())
                                 .unwrap_or_default()
-                                .to_owned(),
+                                .into(),
                             input: json_str(&u["rawInput"]).or_else(|| json_str(&u["args"])),
                             output,
                             append: false,
@@ -798,17 +878,15 @@ fn parse_acp(
             json!({"cwd": path_text(&state.cwd), "mcpServers": []}),
         ));
     } else if matches!(req_id, Some(2 | 4)) && msg.get("error").is_some() {
-        let error = msg
-            .pointer("/error/message")
-            .and_then(Value::as_str)
+        let error = pstr(msg, "/error/message")
             .unwrap_or("Could not start session")
-            .to_owned();
+            .into();
         events.push(ChatEvent::TurnDone { error: Some(error) });
     } else if matches!(req_id, Some(2 | 4)) {
         let result = &msg["result"];
         if let Some(sid) = result["sessionId"].as_str() {
-            state.provider_session_id = Some(sid.to_owned());
-            discovered = Some(sid.to_owned());
+            state.provider_session_id = Some(sid.into());
+            discovered = Some(sid.into());
         }
         let config: Vec<_> = result["configOptions"]
             .as_array()
@@ -824,55 +902,77 @@ fn parse_acp(
             )
         });
         let make_model = |id: &str, label: &str| ChatModel {
-            id: id.to_owned(),
-            label: label.to_owned(),
+            id: id.into(),
+            label: label.into(),
             efforts: efforts.clone(),
             default_effort: default_effort.clone(),
         };
-        let mut models: Vec<ChatModel> = result
-            .pointer("/models/availableModels")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .filter_map(|m| {
-                let id = m["modelId"].as_str()?;
-                Some(make_model(id, m["name"].as_str().unwrap_or(id)))
-            })
-            .collect();
-        let model_opt = config.iter().copied().find(|c| c["id"] == "model");
-        if models.is_empty()
-            && let Some(opt) = model_opt
-        {
-            models = acp_options(opt)
+        let acp_list = |arr_ptr: &str, id_key: &str, cur_ptr: &str, cfg_id: &str| {
+            let opt = config.iter().copied().find(|c| c["id"] == cfg_id);
+            let mut items: Vec<(String, String)> = result
+                .pointer(arr_ptr)
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(|m| {
+                    let id = m[id_key].as_str()?;
+                    Some((id.into(), m["name"].as_str().unwrap_or(id).into()))
+                })
+                .collect();
+            let used_config = items.is_empty() && opt.is_some();
+            if items.is_empty()
+                && let Some(opt) = opt
+            {
+                items = acp_options(opt);
+            }
+            let current = pstr(result, cur_ptr)
+                .or_else(|| opt.and_then(|c| c["currentValue"].as_str()))
+                .map(str::to_owned);
+            (items, current, used_config)
+        };
+        let (models, current_model, _) = acp_list(
+            "/models/availableModels",
+            "modelId",
+            "/models/currentModelId",
+            "model",
+        );
+        if !models.is_empty() {
+            state.models = models
                 .into_iter()
                 .map(|(id, label)| make_model(&id, &label))
                 .collect();
         }
-        if !models.is_empty() {
-            state.models = models;
-        }
-        if let Some(current) = result
-            .pointer("/models/currentModelId")
-            .and_then(Value::as_str)
-            .or_else(|| model_opt.and_then(|c| c["currentValue"].as_str()))
-        {
-            state.current_model = Some(current.to_owned());
+        if let Some(current) = current_model {
+            state.current_model = Some(current);
         }
         if state.current_effort.is_none() {
             state.current_effort = default_effort;
         }
-        state.ready = true;
-        events.push(state.ready_event());
+        let (modes, current_mode, used_config) = acp_list(
+            "/modes/availableModes",
+            "id",
+            "/modes/currentModeId",
+            "mode",
+        );
+        state.mode_uses_config = used_config;
+        if !modes.is_empty() {
+            state.modes = modes
+                .into_iter()
+                .map(|(id, label)| ChatMode { id, label })
+                .collect();
+        }
+        if let Some(current) = current_mode {
+            state.current_mode = Some(current);
+        }
+        events.push(state.mark_ready());
     } else if req_id.is_some() && req_id == state.prompt_req_id {
         state.prompt_req_id = None;
         state.pending_approvals.clear();
-        let error = msg.get("error").map(|err| {
-            err["message"]
-                .as_str()
-                .unwrap_or("Prompt failed")
-                .to_owned()
+        events.push(ChatEvent::TurnDone {
+            error: msg
+                .get("error")
+                .map(|err| err["message"].as_str().unwrap_or("Prompt failed").into()),
         });
-        events.push(ChatEvent::TurnDone { error });
     }
     (events, replies, discovered)
 }
@@ -907,12 +1007,12 @@ fn stop_if_current(sessions: &ChatSessions, session_id: &str, expected: &Arc<Cha
 }
 
 pub fn stop_session(sessions: &ChatSessions, session_id: &str) -> Result<(), String> {
-    let entry = sessions
+    if let Some(entry) = sessions
         .0
         .lock()
         .map_err(|e| e.to_string())?
-        .remove(session_id);
-    if let Some(entry) = entry {
+        .remove(session_id)
+    {
         stop_entry(&entry);
     }
     Ok(())
@@ -962,8 +1062,8 @@ fn build_chat_command<R: Runtime>(
     }
     let key = api_key_env(agent, launch.provider.as_deref())
         .filter(|_| launch.account.is_none())
-        .and_then(|(_, variable)| {
-            saved_api_key(app, agent, launch.provider.as_deref()).map(|key| (variable, key))
+        .and_then(|(_, var)| {
+            saved_api_key(app, agent, launch.provider.as_deref()).map(|k| (var, k))
         });
     let account_home = if let Some(account) = launch.account.as_deref() {
         let home = prepare_account_home(app, agent, account)?;
@@ -979,10 +1079,18 @@ fn build_chat_command<R: Runtime>(
         }
         Some(home)
     } else {
-        if let Some((variable, value)) = &key {
-            command.env(variable, value);
+        if let Some((var, val)) = &key {
+            command.env(var, val);
         }
         None
+    };
+    let has_flag = |names: &[&str]| {
+        flags.iter().any(|f| {
+            names.iter().any(|n| {
+                f.strip_prefix(n)
+                    .is_some_and(|r| r.is_empty() || r.starts_with('='))
+            })
+        })
     };
     match protocol {
         Protocol::Claude => {
@@ -1008,6 +1116,17 @@ fn build_chat_command<R: Runtime>(
             if let Some(effort) = launch.reasoning_effort.as_deref().filter(|s| !s.is_empty()) {
                 command.args(["--effort", effort]);
             }
+            if !has_flag(&[
+                "--dangerously-skip-permissions",
+                "--allow-dangerously-skip-permissions",
+            ]) {
+                command.arg("--allow-dangerously-skip-permissions");
+            }
+            if let Some(mode) = launch.permission_mode.as_deref().filter(|s| !s.is_empty())
+                && !has_flag(&["--permission-mode", "--dangerously-skip-permissions"])
+            {
+                command.args(["--permission-mode", mode]);
+            }
         }
         Protocol::Codex => {
             command.args(["app-server", "--listen", "stdio://"]);
@@ -1029,8 +1148,8 @@ fn build_chat_command<R: Runtime>(
                     .models
                     .iter()
                     .map(|m| ChatModel {
-                        id: m.slug.to_owned(),
-                        label: m.display_name.to_owned(),
+                        id: m.slug.into(),
+                        label: m.display_name.into(),
                         efforts: efforts.clone(),
                         default_effort: efforts.first().cloned(),
                     })
@@ -1074,8 +1193,10 @@ pub(crate) fn read_bounded_line(
     } else {
         buf.clear();
     }
-    let limit = MAX_CHAT_LINE_BYTES as u64 + 1;
-    let n = reader.by_ref().take(limit).read_until(b'\n', buf)?;
+    let n = reader
+        .by_ref()
+        .take(MAX_CHAT_LINE_BYTES as u64 + 1)
+        .read_until(b'\n', buf)?;
     if n == 0 {
         return Ok(ReadLine::Eof);
     }
@@ -1107,19 +1228,10 @@ pub async fn start_chat<R: Runtime>(
     launch: ChatLaunch,
 ) -> Result<Option<String>, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        validate_account(
-            &launch.agent,
-            launch.provider.as_deref(),
-            launch.account.as_deref(),
-        )?;
+        validate_account(&launch.agent, launch.provider.as_deref(), launch.account.as_deref())?;
         let protocol = Protocol::for_agent(&launch.agent)?;
         let roots = app.state::<Roots>();
-        let known = roots
-            .0
-            .lock()
-            .map_err(|e| e.to_string())?
-            .contains_key(&launch.root_id);
-        let cwd = if known {
+        let cwd = if roots.0.lock().map_err(|e| e.to_string())?.contains_key(&launch.root_id) {
             root_path(&roots, &launch.root_id)?
         } else {
             uuid::Uuid::parse_str(&launch.root_id).map_err(|_| "Invalid folder permission")?;
@@ -1131,19 +1243,8 @@ pub async fn start_chat<R: Runtime>(
         };
 
         let chat_sessions = app.state::<ChatSessions>();
-        if let Some(existing) = chat_sessions
-            .0
-            .lock()
-            .map_err(|e| e.to_string())?
-            .get(&launch.session_id)
-            .cloned()
-        {
-            let alive = existing
-                .child
-                .lock()
-                .map_err(|e| e.to_string())?
-                .as_mut()
-                .is_some_and(|c| matches!(c.try_wait(), Ok(None)));
+        if let Some(existing) = chat_sessions.0.lock().map_err(|e| e.to_string())?.get(&launch.session_id).cloned() {
+            let alive = existing.child.lock().map_err(|e| e.to_string())?.as_mut().is_some_and(|c| matches!(c.try_wait(), Ok(None)));
             if alive {
                 *existing.events.lock().map_err(|e| e.to_string())? = events;
                 let state = existing.state.lock().map_err(|e| e.to_string())?;
@@ -1156,132 +1257,64 @@ pub async fn start_chat<R: Runtime>(
         }
 
         let provider_sessions = app.state::<ProviderSessions>();
-        let (provider_session_id, resume_id) = match (launch.resume, launch.agent == "claude") {
-            (true, true) => {
-                let saved = provider_sessions
-                    .get(&launch.session_id)?
-                    .or_else(|| launch.provider_session_id.clone());
-                let held = provider_sessions.0.lock();
-                let (id, has_history) = claude_launch_id(
-                    &app,
-                    launch.account.as_deref(),
-                    &launch.session_id,
-                    saved.as_deref(),
-                    |candidate| {
-                        !held
-                            .iter()
-                            .flat_map(|map| map.iter())
-                            .any(|(tab, claimed)| tab != &launch.session_id && claimed == candidate)
-                    },
-                );
-                drop(held);
-                let claimed = update_provider_session(
-                    &app,
-                    &provider_sessions,
-                    &launch.session_id,
-                    Some(id.clone()),
-                )?;
-                let chosen = if claimed {
-                    id
-                } else {
-                    uuid::Uuid::new_v4().to_string()
-                };
-                (Some(chosen.clone()), (claimed && has_history).then_some(chosen))
-            }
-            (true, false) => {
-                let saved = provider_sessions
-                    .get(&launch.session_id)?
-                    .or_else(|| launch.provider_session_id.clone());
-                let id = match saved.as_deref() {
-                    Some(known) => update_provider_session(
-                        &app,
-                        &provider_sessions,
-                        &launch.session_id,
-                        Some(known.to_owned()),
-                    )?
-                    .then(|| known.to_owned()),
-                    None => None,
-                };
-                (id.clone(), id)
-            }
-            (false, true) => {
-                let fresh = uuid::Uuid::new_v4().to_string();
-                update_provider_session(
-                    &app,
-                    &provider_sessions,
-                    &launch.session_id,
-                    Some(fresh.clone()),
-                )?;
-                (Some(fresh), None)
-            }
-            (false, false) => {
-                update_provider_session(&app, &provider_sessions, &launch.session_id, None)?;
-                (None, None)
-            }
+        let saved = if launch.resume {
+            provider_sessions.get(&launch.session_id)?.or_else(|| launch.provider_session_id.clone())
+        } else {
+            None
+        };
+        let (provider_session_id, resume_id) = if launch.resume && launch.agent == "claude" {
+            let held = provider_sessions.0.lock();
+            let (id, has_history) = claude_launch_id(&app, launch.account.as_deref(), &launch.session_id, saved.as_deref(), |c| {
+                !held.iter().flat_map(|m| m.iter()).any(|(tab, claimed)| tab != &launch.session_id && claimed == c)
+            });
+            drop(held);
+            let claimed = update_provider_session(&app, &provider_sessions, &launch.session_id, Some(id.clone()))?;
+            let chosen = if claimed { id } else { uuid::Uuid::new_v4().to_string() };
+            (Some(chosen.clone()), (claimed && has_history).then_some(chosen))
+        } else if launch.resume {
+            let id = match saved {
+                Some(known) => update_provider_session(&app, &provider_sessions, &launch.session_id, Some(known.clone()))?.then_some(known),
+                None => None,
+            };
+            (id.clone(), id)
+        } else {
+            let fresh = (launch.agent == "claude").then(|| uuid::Uuid::new_v4().to_string());
+            update_provider_session(&app, &provider_sessions, &launch.session_id, fresh.clone())?;
+            (fresh, None)
         };
 
-        let (mut command, custom_models) = build_chat_command(
-            &app,
-            &launch,
-            protocol,
-            provider_session_id.as_deref(),
-            resume_id.as_deref(),
-        )?;
-        command
-            .current_dir(&cwd)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null());
-        let mut child = spawn_group(&mut command)
-            .map_err(|e| format!("Could not start {}: {e}", launch.agent))?;
+        let (mut command, custom_models) = build_chat_command(&app, &launch, protocol, provider_session_id.as_deref(), resume_id.as_deref())?;
+        command.current_dir(&cwd).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
+        let mut child = spawn_group(&mut command).map_err(|e| format!("Could not start {}: {e}", launch.agent))?;
         let pid = child.id();
-        let Some(stdin) = child.stdin.take() else {
+        let (Some(stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
             stop_group(child);
-            return Err("Could not open session input pipe".into());
-        };
-        let Some(stdout) = child.stdout.take() else {
-            stop_group(child);
-            return Err("Could not open session output pipe".into());
+            return Err("Could not open session pipes".into());
         };
         let stdin = Mutex::new(stdin);
-        let state = Mutex::new(AdapterState {
-            provider_session_id: provider_session_id.clone(),
-            models: custom_models,
-            current_model: launch.model.clone(),
-            current_effort: launch.reasoning_effort.clone(),
-            cwd,
-            resume: resume_id.is_some(),
-            ..AdapterState::default()
-        });
         let init = match protocol {
-            Protocol::Claude => {
-                json!({"type":"control_request","request_id":"lite-init","request":{"subtype":"initialize"}})
-            }
-            Protocol::Codex => rpc(
-                Some(1),
-                "initialize",
-                json!({"clientInfo":{"name":"ultralytics_lite","title":"Lite","version":env!("CARGO_PKG_VERSION")},"capabilities":{"experimentalApi":true}}),
-            ),
-            Protocol::Acp => rpc(
-                Some(1),
-                "initialize",
-                json!({"protocolVersion":1,"clientCapabilities":{}}),
-            ),
+            Protocol::Claude => json!({"type":"control_request","request_id":"lite-init","request":{"subtype":"initialize"}}),
+            Protocol::Codex => rpc(Some(1), "initialize", json!({"clientInfo":{"name":"ultralytics_lite","title":"Lite","version":env!("CARGO_PKG_VERSION")},"capabilities":{"experimentalApi":true}})),
+            Protocol::Acp => rpc(Some(1), "initialize", json!({"protocolVersion":1,"clientCapabilities":{}})),
         };
         if let Err(err) = send_json(&stdin, &init) {
             stop_group(child);
             return Err(err);
         }
 
-        let session_id = launch.session_id.clone();
-        let entry = Arc::new(ChatSession {
-            child: Mutex::new(Some(child)),
-            pid,
-            stdin,
-            protocol,
-            events: Mutex::new(events),
-            state,
+        let state = Mutex::new(AdapterState {
+            provider_session_id: provider_session_id.clone(),
+            models: custom_models,
+            current_model: launch.model.clone(),
+            current_effort: launch.reasoning_effort.clone(),
+            current_mode: None,
+            launch_mode: launch.permission_mode.clone(),
+            cwd,
+            resume: resume_id.is_some(),
+            ..AdapterState::default()
         });
+        let session_id = launch.session_id.clone();
+        let entry = Arc::new(ChatSession { child: Mutex::new(Some(child)), pid, stdin, protocol, events: Mutex::new(events), state });
         let displaced = match chat_sessions.0.lock() {
             Ok(mut map) => map.insert(session_id.clone(), Arc::clone(&entry)),
             Err(err) => {
@@ -1298,9 +1331,7 @@ pub async fn start_chat<R: Runtime>(
             let mut reader = BufReader::new(stdout);
             let mut buf = Vec::new();
             loop {
-                let Ok(status) = read_bounded_line(&mut reader, &mut buf) else {
-                    break;
-                };
+                let Ok(status) = read_bounded_line(&mut reader, &mut buf) else { break };
                 match status {
                     ReadLine::Eof => break,
                     ReadLine::TooLong => {
@@ -1309,36 +1340,20 @@ pub async fn start_chat<R: Runtime>(
                             guard.active_turn_id = None;
                             guard.prompt_req_id = None;
                         }
-                        emit_event(
-                            &entry.events,
-                            ChatEvent::TurnDone {
-                                error: Some("Agent response exceeded the 8 MB line limit".into()),
-                            },
-                        );
+                        emit_event(&entry.events, ChatEvent::TurnDone { error: Some("Agent response exceeded the 8 MB line limit".into()) });
                         continue;
                     }
                     ReadLine::Line => {}
                 }
-                if !buf.is_empty()
-                    && let Ok(text) = std::str::from_utf8(&buf)
-                    && let Ok(msg) = serde_json::from_str::<Value>(text.trim())
-                {
+                if !buf.is_empty() && let Ok(text) = std::str::from_utf8(&buf) && let Ok(msg) = serde_json::from_str::<Value>(text.trim()) {
                     let (out, replies, discovered) = match entry.state.lock() {
                         Ok(mut guard) => parse_line(protocol, &mut guard, &msg),
                         Err(_) => break,
                     };
                     if let Some(id) = discovered {
-                        let _ = update_provider_session(
-                            &reader_app,
-                            &reader_app.state::<ProviderSessions>(),
-                            &session_id,
-                            Some(id),
-                        );
+                        let _ = update_provider_session(&reader_app, &reader_app.state::<ProviderSessions>(), &session_id, Some(id));
                     }
-                    if replies
-                        .iter()
-                        .any(|reply| send_json(&entry.stdin, reply).is_err())
-                    {
+                    if replies.iter().any(|reply| send_json(&entry.stdin, reply).is_err()) {
                         break;
                     }
                     for event in out {
@@ -1395,45 +1410,28 @@ pub async fn chat_send<R: Runtime>(
     images: Vec<ChatImageInput>,
     model: Option<String>,
     reasoning_effort: Option<String>,
+    permission_mode: Option<String>,
 ) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || {
         let entry = app.state::<ChatSessions>().get(&session_id)?;
-        let starting_error = if entry.protocol == Protocol::Codex {
-            "Codex thread is still starting"
-        } else {
-            "Session is still starting"
-        };
-        if entry.protocol == Protocol::Codex
-            && entry
-                .state
-                .lock()
-                .map_err(|e| e.to_string())?
-                .provider_session_id
-                .is_none()
-        {
+        let starting_error = if entry.protocol == Protocol::Codex { "Codex thread is still starting" } else { "Session is still starting" };
+        if entry.protocol == Protocol::Codex && entry.state.lock().map_err(|e| e.to_string())?.provider_session_id.is_none() {
             return Err(starting_error.into());
         }
         let max_encoded = MAX_IMAGE_BYTES.div_ceil(3) * 4;
-        for image in &images {
-            let non_ws = image
-                .data_base64
-                .bytes()
-                .filter(|b| !b.is_ascii_whitespace())
-                .count() as u64;
-            if non_ws > max_encoded {
-                return Err("Image is larger than 10 MB".into());
-            }
+        if images.iter().any(|img| img.data_base64.bytes().filter(|b| !b.is_ascii_whitespace()).count() as u64 > max_encoded) {
+            return Err("Image is larger than 10 MB".into());
         }
         let mut temp_paths = Vec::new();
         if entry.protocol == Protocol::Codex {
             for image in &images {
-                let result = decode_base64(&image.data_base64).and_then(|bytes| {
+                let res = decode_base64(&image.data_base64).and_then(|bytes| {
                     if bytes.len() as u64 > MAX_IMAGE_BYTES {
                         return Err("Image is larger than 10 MB".into());
                     }
                     write_temp_image(&app, image, &bytes)
                 });
-                match result {
+                match res {
                     Ok(path) => temp_paths.push(path),
                     Err(err) => {
                         remove_temp_images(temp_paths);
@@ -1445,40 +1443,27 @@ pub async fn chat_send<R: Runtime>(
         let mut messages = Vec::new();
         let locked = (|| -> Result<(), String> {
             let mut state = entry.state.lock().map_err(|e| e.to_string())?;
-            let provider_id = if matches!(entry.protocol, Protocol::Codex | Protocol::Acp) {
-                Some(
-                    state
-                        .provider_session_id
-                        .clone()
-                        .ok_or(starting_error)?,
-                )
-            } else {
-                None
-            };
+            let provider_id = matches!(entry.protocol, Protocol::Codex | Protocol::Acp)
+                .then(|| state.provider_session_id.clone().ok_or(starting_error))
+                .transpose()?;
             let next_model = model.filter(|s| !s.is_empty());
             let next_effort = reasoning_effort.filter(|s| !s.is_empty());
-            let model_changed = next_model.is_some() && next_model != state.current_model;
-            let effort_changed = next_effort.is_some() && next_effort != state.current_effort;
-            if let Some(m) = &next_model {
-                state.current_model = Some(m.clone());
-            }
-            if entry.protocol != Protocol::Claude
-                && let Some(e) = &next_effort
-            {
-                state.current_effort = Some(e.clone());
-            }
+            let next_mode = permission_mode.filter(|s| !s.is_empty());
+            let changed_model = next_model.as_deref().filter(|v| state.current_model.as_deref() != Some(*v));
+            let changed_effort = next_effort.as_deref().filter(|v| state.current_effort.as_deref() != Some(*v));
+            let changed_mode = next_mode.as_deref().filter(|v| state.current_mode.as_deref() != Some(*v));
             match entry.protocol {
                 Protocol::Claude => {
-                    if model_changed && let Some(m) = &next_model {
+                    if let Some(m) = changed_model {
                         messages.push(json!({"type":"control_request","request_id":format!("m-{}", state.alloc_id()),"request":{"subtype":"set_model","model":m}}));
+                    }
+                    if let Some(m) = changed_mode {
+                        messages.push(json!({"type":"control_request","request_id":format!("p-{}", state.alloc_id()),"request":{"subtype":"set_permission_mode","mode":m}}));
                     }
                     let content = if images.is_empty() {
                         json!(text)
                     } else {
-                        let mut blocks: Vec<Value> = images
-                            .iter()
-                            .map(|img| json!({"type":"image","source":{"type":"base64","media_type":img.mime_type,"data":img.data_base64}}))
-                            .collect();
+                        let mut blocks: Vec<Value> = images.iter().map(|img| json!({"type":"image","source":{"type":"base64","media_type":img.mime_type,"data":img.data_base64}})).collect();
                         if !text.is_empty() {
                             blocks.push(json!({"type":"text","text":text}));
                         }
@@ -1492,53 +1477,59 @@ pub async fn chat_send<R: Runtime>(
                     if !text.is_empty() || temp_paths.is_empty() {
                         input.push(json!({"type":"text","text":text}));
                     }
-                    for path in &temp_paths {
-                        input.push(json!({"type":"localImage","path":path_text(path)}));
-                    }
+                    input.extend(temp_paths.iter().map(|p| json!({"type":"localImage","path":path_text(p)})));
                     state.temp_images.extend(std::mem::take(&mut temp_paths));
                     let mut params = json!({"threadId": tid, "input": input});
-                    if let Some(m) = &state.current_model {
+                    if let Some(m) = next_model.as_deref().or(state.current_model.as_deref()) {
                         params["model"] = json!(m);
                     }
-                    if let Some(e) = &state.current_effort {
+                    if let Some(e) = next_effort.as_deref().or(state.current_effort.as_deref()) {
                         params["effort"] = json!(e);
+                    }
+                    if let Some(&(_, _, approval, _, sandbox_type)) = changed_mode.and_then(codex_mode) {
+                        params["approvalPolicy"] = json!(approval);
+                        params["sandboxPolicy"] = json!({"type": sandbox_type});
                     }
                     let id = state.alloc_id();
                     messages.push(rpc(Some(id), "turn/start", params));
                 }
                 Protocol::Acp => {
                     let sid = provider_id.ok_or(starting_error)?;
-                    if model_changed && let Some(m) = &next_model {
+                    if let Some(m) = changed_model {
                         let id = state.alloc_id();
-                        messages.push(rpc(
-                            Some(id),
-                            "session/set_model",
-                            json!({"sessionId":sid,"modelId":m}),
-                        ));
+                        messages.push(rpc(Some(id), "session/set_model", json!({"sessionId":sid,"modelId":m})));
                     }
-                    if effort_changed && state.has_thought_level && let Some(e) = &next_effort {
+                    if state.has_thought_level && let Some(e) = changed_effort {
                         let id = state.alloc_id();
-                        messages.push(rpc(
-                            Some(id),
-                            "session/set_config_option",
-                            json!({"sessionId":sid,"configId":"thought_level","value":e}),
-                        ));
+                        messages.push(rpc(Some(id), "session/set_config_option", json!({"sessionId":sid,"configId":"thought_level","value":e})));
+                    }
+                    if let Some(m) = changed_mode {
+                        let id = state.alloc_id();
+                        let req = if state.mode_uses_config {
+                            rpc(Some(id), "session/set_config_option", json!({"sessionId":sid,"configId":"mode","value":m}))
+                        } else {
+                            rpc(Some(id), "session/set_mode", json!({"sessionId":sid,"modeId":m}))
+                        };
+                        messages.push(req);
                     }
                     let mut prompt = Vec::new();
                     if !text.is_empty() || images.is_empty() {
                         prompt.push(json!({"type":"text","text":text}));
                     }
-                    for img in &images {
-                        prompt.push(json!({"type":"image","data":img.data_base64,"mimeType":img.mime_type}));
-                    }
+                    prompt.extend(images.iter().map(|img| json!({"type":"image","data":img.data_base64,"mimeType":img.mime_type})));
                     let id = state.alloc_id();
                     state.prompt_req_id = Some(id);
-                    messages.push(rpc(
-                        Some(id),
-                        "session/prompt",
-                        json!({"sessionId":sid,"prompt":prompt}),
-                    ));
+                    messages.push(rpc(Some(id), "session/prompt", json!({"sessionId":sid,"prompt":prompt})));
                 }
+            }
+            if next_model.is_some() {
+                state.current_model = next_model;
+            }
+            if entry.protocol != Protocol::Claude && next_effort.is_some() {
+                state.current_effort = next_effort;
+            }
+            if next_mode.is_some() {
+                state.current_mode = next_mode;
             }
             Ok(())
         })();
@@ -1562,26 +1553,13 @@ pub async fn chat_cancel<R: Runtime>(app: AppHandle<R>, session_id: String) -> R
         let payload = {
             let mut state = entry.state.lock().map_err(|e| e.to_string())?;
             match entry.protocol {
-                Protocol::Claude => {
-                    json!({"type":"control_request","request_id":format!("c-{}", state.alloc_id()),"request":{"subtype":"interrupt"}})
-                }
+                Protocol::Claude => json!({"type":"control_request","request_id":format!("c-{}", state.alloc_id()),"request":{"subtype":"interrupt"}}),
                 Protocol::Codex => {
-                    let (Some(tid), Some(turn_id)) = (
-                        state.provider_session_id.clone(),
-                        state.active_turn_id.clone(),
-                    ) else {
-                        return Ok(());
-                    };
-                    rpc(
-                        Some(state.alloc_id()),
-                        "turn/interrupt",
-                        json!({"threadId": tid, "turnId": turn_id}),
-                    )
+                    let (Some(tid), Some(turn_id)) = (state.provider_session_id.clone(), state.active_turn_id.clone()) else { return Ok(()) };
+                    rpc(Some(state.alloc_id()), "turn/interrupt", json!({"threadId": tid, "turnId": turn_id}))
                 }
                 Protocol::Acp => {
-                    let Some(sid) = state.provider_session_id.clone() else {
-                        return Ok(());
-                    };
+                    let Some(sid) = state.provider_session_id.clone() else { return Ok(()) };
                     rpc(None, "session/cancel", json!({"sessionId": sid}))
                 }
             }
@@ -1610,16 +1588,10 @@ pub async fn chat_approve<R: Runtime>(
             .ok_or("Approval request is no longer pending")?;
         let payload = match pending {
             PendingApproval::Claude(input) => {
-                let response = if allow {
-                    json!({"behavior":"allow","updatedInput":input})
-                } else {
-                    json!({"behavior":"deny","message":"Denied by user"})
-                };
+                let response = if allow { json!({"behavior":"allow","updatedInput":input}) } else { json!({"behavior":"deny","message":"Denied by user"}) };
                 json!({"type":"control_response","response":{"subtype":"success","request_id":request_id,"response":response}})
             }
-            PendingApproval::Codex { id } => {
-                json!({"jsonrpc":"2.0","id":id,"result":{"decision": if allow { "accept" } else { "decline" }}})
-            }
+            PendingApproval::Codex { id } => json!({"jsonrpc":"2.0","id":id,"result":{"decision": if allow { "accept" } else { "decline" }}}),
             PendingApproval::Acp { id, allow: a, deny } => {
                 let outcome = match if allow { a } else { deny } {
                     Some(option_id) => json!({"outcome":"selected","optionId":option_id}),
@@ -1635,18 +1607,17 @@ pub async fn chat_approve<R: Runtime>(
 }
 
 pub(crate) fn decode_base64(input: &str) -> Result<Vec<u8>, String> {
-    let val = |byte: u8| match byte {
-        b'A'..=b'Z' => Some(byte - b'A'),
-        b'a'..=b'z' => Some(byte - b'a' + 26),
-        b'0'..=b'9' => Some(byte - b'0' + 52),
+    let val = |b: u8| match b {
+        b'A'..=b'Z' => Some(b - b'A'),
+        b'a'..=b'z' => Some(b - b'a' + 26),
+        b'0'..=b'9' => Some(b - b'0' + 52),
         b'+' => Some(62),
         b'/' => Some(63),
         _ => None,
     };
     let mut out = Vec::with_capacity(input.len() / 4 * 3);
     let mut q = [0_u8; 4];
-    let mut len = 0;
-    let mut saw_pad = false;
+    let (mut len, mut saw_pad) = (0, false);
     for byte in input.bytes().filter(|b| !b.is_ascii_whitespace()) {
         if saw_pad {
             return Err("Invalid base64 image data".into());
@@ -1654,8 +1625,10 @@ pub(crate) fn decode_base64(input: &str) -> Result<Vec<u8>, String> {
         q[len] = byte;
         len += 1;
         if len == 4 {
-            let a = val(q[0]).ok_or("Invalid base64 image data")?;
-            let b = val(q[1]).ok_or("Invalid base64 image data")?;
+            let (a, b) = (
+                val(q[0]).ok_or("Invalid base64 image data")?,
+                val(q[1]).ok_or("Invalid base64 image data")?,
+            );
             out.push((a << 2) | (b >> 4));
             if q[2] != b'=' {
                 let c = val(q[2]).ok_or("Invalid base64 image data")?;

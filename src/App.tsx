@@ -176,6 +176,9 @@ const loadChatStore = () =>
     chatStore = undefined;
     throw reason;
   }));
+const withChat = (fn: (store: typeof import("@/chat-store")) => void) => {
+  if (chatStore) void chatStore.then(fn).catch(() => {});
+};
 type SessionGrouping = "none" | "repository" | "directory" | "state";
 type SessionSort = "newest" | "oldest" | "name-asc" | "name-desc" | "manual";
 type SessionView = { grouping: SessionGrouping; sort: SessionSort; activity: boolean };
@@ -2718,6 +2721,7 @@ function App() {
               account: session.account ?? null,
               model: session.model ?? null,
               reasoningEffort: session.reasoningEffort ?? null,
+              permissionMode: session.permissionMode ?? null,
               flags: session.flags ?? null,
               resume: resume === true,
             },
@@ -2765,17 +2769,13 @@ function App() {
             const store = await loadChatStore();
             const sendPrompt = () => {
               if (runs.current.get(session.id)?.id !== runId) return;
-              store.updateChat(session.id, (cur) => ({
-                working: true,
-                items: store.pushed(cur.items, { kind: "user", text: prompt, images: [] }),
-              }));
-              void invoke("chat_send", {
-                sessionId: session.id,
-                text: prompt,
-                images: [],
-                model: session.model ?? null,
-                reasoningEffort: session.reasoningEffort ?? null,
-              }).catch((reason) => store.handleChatEvent(session.id, { type: "turnDone", error: String(reason) }));
+              void store
+                .sendChatMessage(session.id, prompt, [], {
+                  model: session.model,
+                  reasoningEffort: session.reasoningEffort,
+                  permissionMode: session.permissionMode,
+                })
+                .catch(() => {});
             };
             if (chatReady) sendPrompt();
             else sendPendingPrompt = sendPrompt;
@@ -3149,7 +3149,7 @@ function App() {
     clearWorking(session.id);
     // The resumed process draws its conversation again, so the old output is not replayed above it.
     resetOutput(session.id);
-    if (chatStore) void chatStore.then((store) => store.resetChat(session.id)).catch(() => {});
+    withChat((store) => store.resetChat(session.id));
     let stopped: Session;
     try {
       stopped = await prepare({ ...session, running: false });
@@ -3186,6 +3186,7 @@ function App() {
           accountLabel: undefined,
           model: undefined,
           reasoningEffort: undefined,
+          permissionMode: undefined,
           flags: undefined,
           providerSessionId: undefined,
           uiMode: "chat",
@@ -3266,7 +3267,7 @@ function App() {
       error ||= String(reason);
     }
     clearOutput(session.id);
-    if (chatStore) void chatStore.then((store) => store.clearChat(session.id)).catch(() => {});
+    withChat((store) => store.clearChat(session.id));
     clearInspectorCache(session.id);
     if (error) setError(`Session closed, but local cleanup failed: ${error}`);
     return { error, restorable };
@@ -3405,7 +3406,7 @@ function App() {
         const next = sessionsRef.current.find((item) => item.id !== session.id && !item.archivedAt)?.id ?? "";
         setSelectedId((current) => (current === session.id ? next : current));
         clearOutput(session.id);
-        if (chatStore) void chatStore.then((store) => store.clearChat(session.id)).catch(() => {});
+        withChat((store) => store.clearChat(session.id));
       },
       async (reason) => {
         if (await launch(session, true)) setError(`Session could not be archived: ${String(reason)}`);
@@ -4011,11 +4012,9 @@ function App() {
                                   active={isActive}
                                   onOpenFile={setFileRequest}
                                   onSwitchProvider={(agent, provider) => switchChatProvider(session, agent, provider)}
-                                  onModelChange={(model, reasoningEffort) =>
+                                  onOptionsChange={(patch) =>
                                     setSessions((current) =>
-                                      current.map((item) =>
-                                        item.id === session.id ? { ...item, model, reasoningEffort } : item,
-                                      ),
+                                      current.map((item) => (item.id === session.id ? { ...item, ...patch } : item)),
                                     )
                                   }
                                   onPrompt={(text) => renameFromPrompt(session.id, text)}

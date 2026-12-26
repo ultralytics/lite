@@ -90,7 +90,7 @@ function HighlightedCode({ source, language, className }: { source: string; lang
   return <code className={`hljs ${className ?? ""}`} dangerouslySetInnerHTML={{ __html: html }} />;
 }
 
-function PreviewImage({
+export function PreviewImage({
   src,
   alt = "",
   path,

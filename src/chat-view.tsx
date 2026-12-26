@@ -20,11 +20,11 @@ import { ProviderIcon } from "@/brand-icons";
 import {
   type Attachment,
   type ChatItem,
+  type ChatOptions,
   decideApproval,
-  pushed,
   readChat,
+  sendChatMessage,
   subscribeChat,
-  updateChat,
 } from "@/chat-store";
 import { ActionIconButton, Button } from "@/components/ui/button";
 import {
@@ -42,9 +42,9 @@ import { toast } from "@/components/ui/toast";
 import { AUTH_PROVIDERS } from "@/provider-auth";
 import { type Agent, folderName, type ModelProvider, type Session, sessionLabel } from "@/types";
 
-const MarkdownPreview = lazy(() => import("@/code-preview").then((module) => ({ default: module.MarkdownPreview })));
+const MarkdownPreview = lazy(() => import("@/code-preview").then((m) => ({ default: m.MarkdownPreview })));
+const PreviewImage = lazy(() => import("@/code-preview").then((m) => ({ default: m.PreviewImage })));
 
-// The same limit read_image_file applies
 const MAX_IMAGE_BYTES = 10_000_000;
 const PROVIDERS = Object.values(AUTH_PROVIDERS);
 const PROVIDER_OPTIONS = PROVIDERS.map(({ id, agent, provider }) => ({
@@ -53,33 +53,13 @@ const PROVIDER_OPTIONS = PROVIDERS.map(({ id, agent, provider }) => ({
   icon: <ProviderIcon agent={agent} provider={provider} />,
 }));
 const NOOP_SUBSCRIBE = () => () => {};
+const PRE = "max-h-64 overflow-auto rounded-md bg-muted/60 p-2.5 font-mono text-xs whitespace-pre-wrap wrap-anywhere";
+const SHELL_TOOL = /^(?:\S*[\\/])?(?:(?:ba|z|fi)?sh|pwsh|powershell|shell|exec|run|command|terminal)\b/i;
 
-function ChatImage({ src, alt, rootId, className }: { src: string; alt: string; rootId: string; className: string }) {
-  const direct = /^(?:data:|blob:|https?:\/\/)/i.test(src);
-  const [loaded, setLoaded] = useState<string>();
-  const [failed, setFailed] = useState(false);
-  useEffect(() => {
-    if (direct) return;
-    let active = true;
-    let objectUrl: string | undefined;
-    void invoke<ArrayBuffer | number[]>("read_image_file", { rootId, path: src })
-      .then((bytes) => {
-        if (!active) return;
-        objectUrl = URL.createObjectURL(
-          new Blob([bytes instanceof ArrayBuffer ? bytes : Uint8Array.from(bytes)], {
-            type: /\.svg$/i.test(src) ? "image/svg+xml" : "",
-          }),
-        );
-        setLoaded(objectUrl);
-      })
-      .catch(() => active && setFailed(true));
-    return () => {
-      active = false;
-      if (objectUrl) URL.revokeObjectURL(objectUrl);
-    };
-  }, [direct, rootId, src]);
-  if (failed) return <span className="text-xs text-muted-foreground">Could not load {alt}</span>;
-  return <img src={direct ? src : loaded} alt={alt} title={alt} decoding="async" className={className} />;
+interface ChatHandlers {
+  onSwitchProvider: (agent: Agent, provider?: ModelProvider) => void;
+  onOptionsChange: (patch: ChatOptions) => void;
+  onPrompt: (text: string) => void;
 }
 
 function Disclosure({ summary, className, children }: { summary: ReactNode; className?: string; children: ReactNode }) {
@@ -104,8 +84,6 @@ function Disclosure({ summary, className, children }: { summary: ReactNode; clas
   );
 }
 
-const PRE = "max-h-64 overflow-auto rounded-md bg-muted/60 p-2.5 font-mono text-xs whitespace-pre-wrap wrap-anywhere";
-
 // Rows are memoized so a streamed delta renders only the block it extends. `live` is narrowed to states that
 // actually change when a turn ends so completed Markdown, tools, and decided approvals stay skipped.
 const ChatRow = memo(function ChatRow({
@@ -129,8 +107,8 @@ const ChatRow = memo(function ChatRow({
         <div className="ml-auto flex max-w-[85%] flex-col gap-2 rounded-xl bg-muted/60 px-3 py-2 text-sm">
           {item.images.length ? (
             <div className="flex flex-wrap gap-2">
-              {item.images.map(({ src, name }, index) => (
-                <img key={index} src={src} alt={name} title={name} decoding="async" className="max-h-40 rounded-md" />
+              {item.images.map(({ src, name }, i) => (
+                <img key={i} src={src} alt={name} title={name} decoding="async" className="max-h-40 rounded-md" />
               ))}
             </div>
           ) : null}
@@ -162,11 +140,7 @@ const ChatRow = memo(function ChatRow({
         </Disclosure>
       );
     case "tool": {
-      const Icon = /^(?:\S*[\\/])?(?:(?:ba|z|fi)?sh|pwsh|powershell|shell|exec|run|command|terminal)\b/i.test(
-        item.title,
-      )
-        ? Terminal
-        : Wrench;
+      const Icon = SHELL_TOOL.test(item.title) ? Terminal : Wrench;
       return (
         <Disclosure
           className="-ml-2"
@@ -194,15 +168,17 @@ const ChatRow = memo(function ChatRow({
         </Disclosure>
       );
     }
-    case "image":
+    case "image": {
+      const alt = item.alt || "Generated image";
+      const className = "max-h-96 max-w-full self-start rounded-lg";
+      if (/^(?:data:|blob:|https?:\/\/)/i.test(item.src))
+        return <img src={item.src} alt={alt} title={alt} decoding="async" className={className} />;
       return (
-        <ChatImage
-          src={item.src}
-          alt={item.alt || "Generated image"}
-          rootId={rootId}
-          className="max-h-96 max-w-full self-start rounded-lg"
-        />
+        <Suspense fallback={null}>
+          <PreviewImage src={item.src} alt={alt} rootId={rootId} path={`${cwd}/`} className={className} />
+        </Suspense>
       );
+    }
     case "approval": {
       const answer = (decision: "allow" | "deny") => {
         decideApproval(sessionId, item.key, decision);
@@ -300,27 +276,19 @@ function Picker({
 function ChatComposer({
   session,
   active,
-  ready,
-  working,
-  models,
-  currentModel,
+  chat,
   onSend,
   onSwitchProvider,
-  onModelChange,
+  onOptionsChange,
   onPrompt,
-}: {
+}: ChatHandlers & {
   session: Session;
   active: boolean;
-  ready: boolean;
-  working: boolean;
-  models: ReturnType<typeof readChat>["models"];
-  currentModel: string | null;
+  chat: ReturnType<typeof readChat>;
   onSend: () => void;
-  onSwitchProvider: (agent: Agent, provider?: ModelProvider) => void;
-  onModelChange: (model: string, reasoningEffort?: string) => void;
-  onPrompt: (text: string) => void;
 }) {
   const { id: sessionId, rootId } = session;
+  const { ready, working, models, currentModel, modes, currentMode } = chat;
   const [draft, setDraft] = useState("");
   const [images, setImages] = useState<Attachment[]>([]);
   const input = useRef<HTMLTextAreaElement>(null);
@@ -328,9 +296,8 @@ function ChatComposer({
 
   useEffect(() => {
     const focused = document.activeElement;
-    if (active && (!focused || focused === document.body || focused.closest("[data-chat-pane]"))) {
+    if (active && (!focused || focused === document.body || focused.closest("[data-chat-pane]")))
       input.current?.focus();
-    }
   }, [active]);
 
   // biome-ignore lint/correctness/useExhaustiveDependencies: the draft is what changes the height being measured
@@ -348,9 +315,8 @@ function ChatComposer({
         continue;
       }
       const reader = new FileReader();
-      reader.onload = () => {
-        setImages((current) => [...current, { name: file.name, mimeType: file.type, src: String(reader.result) }]);
-      };
+      reader.onload = () =>
+        setImages((cur) => [...cur, { name: file.name, mimeType: file.type, src: String(reader.result) }]);
       reader.readAsDataURL(file);
     }
   }, []);
@@ -361,14 +327,16 @@ function ChatComposer({
     const dropped = getCurrentWebview().onDragDropEvent(({ payload }) => {
       if (payload.type !== "drop") return;
       for (const path of payload.paths) {
-        const extension = /\.(png|jpe?g|gif|webp)$/i.exec(path)?.[1].toLowerCase();
-        if (!extension) continue;
-        const mimeType = `image/${extension === "jpg" ? "jpeg" : extension}`;
+        const ext = /\.(png|jpe?g|gif|webp)$/i.exec(path)?.[1].toLowerCase();
+        if (!ext) continue;
         void invoke<ArrayBuffer | number[]>("read_image_file", { rootId, path })
-          .then((bytes) => {
-            const raw = bytes instanceof ArrayBuffer ? bytes : Uint8Array.from(bytes);
-            attach([new File([raw], folderName(path), { type: mimeType })]);
-          })
+          .then((bytes) =>
+            attach([
+              new File([bytes instanceof ArrayBuffer ? bytes : Uint8Array.from(bytes)], folderName(path), {
+                type: `image/${ext === "jpg" ? "jpeg" : ext}`,
+              }),
+            ]),
+          )
           .catch((reason) =>
             toast.add({ title: `Could not attach ${folderName(path)}`, description: String(reason), type: "error" }),
           );
@@ -382,8 +350,10 @@ function ChatComposer({
   const chosenEffort =
     session.reasoningEffort && (!model || model.efforts.includes(session.reasoningEffort))
       ? session.reasoningEffort
-      : null;
+      : undefined;
   const effort = chosenEffort ?? model?.defaultEffort ?? "";
+  const modeId = session.permissionMode || currentMode || "";
+  const mode = modes.find((item) => item.id === modeId);
   const billing = session.agent === "codex" ? (session.provider ?? "openai") : undefined;
   const text = draft.trim();
   const sendable = Boolean(text || images.length);
@@ -392,39 +362,20 @@ function ChatComposer({
     if (working || !ready || !sendable) return;
     const sentDraft = draft;
     const sentImages = images;
-    let optimisticKey: number | undefined;
     onSend();
-    updateChat(sessionId, (chat) => {
-      const next = pushed(chat.items, { kind: "user", text, images: sentImages });
-      optimisticKey = next[next.length - 1]?.key;
-      return { working: true, items: next };
-    });
     setDraft("");
     setImages([]);
-    void invoke("chat_send", {
-      sessionId,
-      text,
-      images: sentImages.map(({ name, mimeType, src }) => ({
-        name,
-        mimeType,
-        dataBase64: src.slice(src.indexOf(",") + 1),
-      })),
-      model: session.model || null,
+    void sendChatMessage(sessionId, text, sentImages, {
+      model: session.model,
       reasoningEffort: chosenEffort,
+      permissionMode: session.permissionMode,
     })
       .then(() => {
         if (text) onPrompt(text);
       })
-      .catch((reason) => {
-        updateChat(sessionId, (chat) => ({
-          working: false,
-          items: pushed(
-            chat.items.filter((item) => item.key !== optimisticKey),
-            { kind: "error", text: String(reason) },
-          ),
-        }));
-        setDraft((current) => current || sentDraft);
-        setImages((current) => (current.length ? current : sentImages));
+      .catch(() => {
+        setDraft((cur) => cur || sentDraft);
+        setImages((cur) => (cur.length ? cur : sentImages));
       });
   };
 
@@ -433,8 +384,8 @@ function ChatComposer({
       <div className="rounded-xl border bg-card/60 p-2 transition-colors focus-within:border-ring">
         {images.length ? (
           <ul className="flex flex-wrap gap-2 pb-2">
-            {images.map((image, index) => (
-              <li key={index} className="flex max-w-52 items-center gap-1.5 rounded-md bg-muted/60 p-1 text-xs">
+            {images.map((image, i) => (
+              <li key={i} className="flex max-w-52 items-center gap-1.5 rounded-md bg-muted/60 p-1 text-xs">
                 <img
                   src={image.src}
                   alt={image.name}
@@ -447,7 +398,7 @@ function ChatComposer({
                   variant="ghost"
                   size="icon-xs"
                   aria-label={`Remove ${image.name}`}
-                  onClick={() => setImages((current) => current.filter((item) => item !== image))}
+                  onClick={() => setImages((cur) => cur.filter((item) => item !== image))}
                 >
                   <X />
                 </Button>
@@ -496,8 +447,11 @@ function ChatComposer({
             empty={ready ? "No models reported" : "Models load with the session"}
             onPick={(id) => {
               const next = models.find((item) => item.id === id);
-              const kept = next?.efforts.find((item) => item === chosenEffort);
-              onModelChange(id, kept ?? next?.defaultEffort ?? undefined);
+              onOptionsChange({
+                model: id,
+                reasoningEffort:
+                  next?.efforts.find((item) => item === chosenEffort) ?? next?.defaultEffort ?? undefined,
+              });
             }}
           >
             <span className="truncate">{model?.label || modelId || "Default"}</span>
@@ -507,9 +461,19 @@ function ChatComposer({
               label="Reasoning effort"
               value={effort}
               options={model.efforts.map((item) => ({ value: item, label: item }))}
-              onPick={(next) => onModelChange(modelId, next)}
+              onPick={(reasoningEffort) => onOptionsChange({ model: modelId, reasoningEffort })}
             >
               <span className="truncate">{effort || "Effort"}</span>
+            </Picker>
+          ) : null}
+          {modes.length ? (
+            <Picker
+              label="Mode"
+              value={modeId}
+              options={modes.map((item) => ({ value: item.id, label: item.label }))}
+              onPick={(permissionMode) => onOptionsChange({ permissionMode })}
+            >
+              <span className="truncate">{mode?.label || modeId || "Default"}</span>
             </Picker>
           ) : null}
           <input
@@ -560,22 +524,20 @@ export const ChatView = memo(function ChatView({
   active,
   onOpenFile,
   onSwitchProvider,
-  onModelChange,
+  onOptionsChange,
   onPrompt,
-}: {
+}: ChatHandlers & {
   session: Session;
   active: boolean;
   onOpenFile: (file: { path: string; line?: number }) => void;
-  onSwitchProvider: (agent: Agent, provider?: ModelProvider) => void;
-  onModelChange: (model: string, reasoningEffort?: string) => void;
-  onPrompt: (text: string) => void;
 }) {
   const { id: sessionId, rootId, cwd } = session;
   const subscribe = useCallback(
     (listener: () => void) => (active ? subscribeChat(sessionId, listener) : NOOP_SUBSCRIBE()),
     [active, sessionId],
   );
-  const { items, models, currentModel, ready, working } = useSyncExternalStore(subscribe, () => readChat(sessionId));
+  const chat = useSyncExternalStore(subscribe, () => readChat(sessionId));
+  const { items, working } = chat;
   const content = useRef<HTMLDivElement>(null);
   const pinned = useRef(true);
   const lastTop = useRef(0);
@@ -594,7 +556,6 @@ export const ChatView = memo(function ChatView({
   const pinToBottom = useCallback(() => {
     pinned.current = true;
   }, []);
-
   const last = items[items.length - 1];
   return (
     <section aria-label="Chat" data-chat-pane={sessionId} className="flex h-full min-w-0 flex-col bg-background pt-11">
@@ -647,13 +608,10 @@ export const ChatView = memo(function ChatView({
       <ChatComposer
         session={session}
         active={active}
-        ready={ready}
-        working={working}
-        models={models}
-        currentModel={currentModel}
+        chat={chat}
         onSend={pinToBottom}
         onSwitchProvider={onSwitchProvider}
-        onModelChange={onModelChange}
+        onOptionsChange={onOptionsChange}
         onPrompt={onPrompt}
       />
     </section>
