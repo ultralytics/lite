@@ -75,16 +75,7 @@ import {
   useShortcutKeys,
 } from "@/shortcuts";
 import type { Theme } from "@/theme";
-import {
-  agentLabel,
-  type PermissionKind,
-  type PermissionState,
-  type PermissionStatus,
-  permissionState,
-  type SignInTarget,
-  sessionLabel,
-  tilde,
-} from "@/types";
+import { agentLabel, type PermissionKind, type Permissions, type SignInTarget, sessionLabel, tilde } from "@/types";
 
 // A row inside a section's list: the list draws the frame, each row only the line above it.
 const ROW = "rounded-none border-x-0 border-b-0 first:border-t-0";
@@ -258,9 +249,9 @@ export function SettingsDialog({
   onSignIn: (target: SignInTarget) => void;
   notifications: boolean;
   onNotificationsChange: (enabled: boolean) => Promise<void>;
-  permissions: PermissionStatus[];
-  onRequestPermission: (kind: PermissionKind) => Promise<PermissionState>;
-  onRefreshPermissions: () => Promise<PermissionStatus[]>;
+  permissions: Permissions | null;
+  onRequestPermission: (kind: PermissionKind) => Promise<void>;
+  onRefreshPermissions: () => Promise<void>;
   onOpenOnboarding: () => void;
   keepAwake: boolean;
   onKeepAwakeChange: (enabled: boolean) => void;
@@ -289,8 +280,8 @@ export function SettingsDialog({
   const [busy, setBusy] = useState("");
   const [error, setError] = useState("");
   const [recording, setRecording] = useState<ShortcutId | null>(null);
-  const allowed = (kind: PermissionKind) => permissionState(permissions, kind) === "authorized";
-  const notificationsDenied = permissionState(permissions, "notifications") === "denied";
+  const notificationsAllowed = permissions?.notifications === "authorized";
+  const notificationsDenied = permissions?.notifications === "denied";
 
   // The keys Lite holds, one per vendor, in the vendors' own order.
   const saved = KEY_PROVIDERS.flatMap((option) => {
@@ -312,7 +303,7 @@ export function SettingsDialog({
     ]).catch((reason) => setError(String(reason)));
   }, [read, onRefreshPermissions]);
 
-  async function update(id: string, change: () => Promise<unknown>) {
+  async function update(id: string, change: () => Promise<void>) {
     setError("");
     setBusy(id);
     try {
@@ -348,7 +339,7 @@ export function SettingsDialog({
     onKeepAwakeChange(false);
     onRemoteSshChange(false);
     saveShortcuts({});
-    if (allowed("notifications") && !notifications) await onNotificationsChange(true);
+    if (notificationsAllowed && !notifications) await onNotificationsChange(true);
   }
 
   return (
@@ -482,11 +473,11 @@ export function SettingsDialog({
                   <Switch aria-label="Keep computer awake" checked={keepAwake} onCheckedChange={onKeepAwakeChange} />
                 </Setting>
               </Section>
-              {permissions.length ? (
+              {permissions ? (
                 <Section
                   title="Permissions"
                   action={
-                    permissions.every(({ state }) => state === "authorized") ? null : (
+                    permissions.fullDiskAccess && notificationsAllowed ? null : (
                       <Button variant="ghost" size="sm" onClick={onOpenOnboarding}>
                         Set up…
                       </Button>
@@ -497,7 +488,7 @@ export function SettingsDialog({
                     title="Full Disk Access"
                     description="Let agents and the file browser read protected folders without prompts."
                   >
-                    {allowed("fullDiskAccess") ? (
+                    {permissions.fullDiskAccess ? (
                       <span className="flex h-7 items-center gap-1.5 text-sm text-muted-foreground">
                         <Check className="size-4 text-success" />
                         Allowed
@@ -533,7 +524,7 @@ export function SettingsDialog({
                     ) : (
                       <Switch
                         aria-label="Notifications"
-                        checked={notifications && allowed("notifications")}
+                        checked={notifications && notificationsAllowed}
                         disabled={!!busy}
                         onCheckedChange={(checked) =>
                           void update("notifications", () => onNotificationsChange(checked))

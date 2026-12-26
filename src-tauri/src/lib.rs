@@ -188,24 +188,13 @@ fn install_notification_delegate(app: &AppHandle) {
         .setDelegate(Some(ProtocolObject::from_ref(&**delegate)));
 }
 
-fn macos_app_bundle_path() -> Option<PathBuf> {
-    if !cfg!(target_os = "macos") {
-        return None;
-    }
-    std::env::current_exe().ok()?.ancestors().find_map(|path| {
-        path.extension()
-            .is_some_and(|extension| extension == "app")
-            .then(|| path.to_path_buf())
-    })
-}
-
 fn macos_app_bundle() -> bool {
-    macos_app_bundle_path().is_some()
-}
-
-#[cfg(target_os = "macos")]
-fn is_translocated(bundle: &Path) -> bool {
-    bundle.to_string_lossy().contains("/AppTranslocation/")
+    cfg!(target_os = "macos")
+        && std::env::current_exe().is_ok_and(|executable| {
+            executable
+                .ancestors()
+                .any(|path| path.extension().is_some_and(|extension| extension == "app"))
+        })
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -215,7 +204,7 @@ enum PermissionKind {
     Notifications,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 enum PermissionState {
     NotDetermined,
@@ -223,11 +212,11 @@ enum PermissionState {
     Denied,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
-struct PermissionStatus {
-    kind: PermissionKind,
-    state: PermissionState,
+struct Permissions {
+    full_disk_access: bool,
+    notifications: PermissionState,
 }
 
 #[tauri::command]
@@ -237,34 +226,7 @@ fn notification_session(pending: State<'_, PendingNotification>) -> Option<Strin
 
 #[cfg(target_os = "macos")]
 fn full_disk_access_granted() -> bool {
-    let probe = |path: PathBuf, is_dir: bool| {
-        let result = if is_dir {
-            fs::read_dir(path).map(|_| ())
-        } else {
-            fs::File::open(path).map(|_| ())
-        };
-        match result {
-            Ok(()) => Some(true),
-            Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => Some(false),
-            Err(_) => None,
-        }
-    };
-    if let Some(home) = std::env::home_dir() {
-        for (relative, is_dir) in [
-            ("Library/Mail", true),
-            ("Library/Messages", true),
-            ("Library/Safari/Bookmarks.plist", false),
-        ] {
-            if let Some(granted) = probe(home.join(relative), is_dir) {
-                return granted;
-            }
-        }
-    }
-    probe(
-        PathBuf::from("/Library/Application Support/com.apple.TCC/TCC.db"),
-        false,
-    )
-    .unwrap_or(false)
+    fs::File::open("/Library/Application Support/com.apple.TCC/TCC.db").is_ok()
 }
 
 #[cfg(target_os = "macos")]
@@ -296,123 +258,78 @@ fn start_notification_permission_query() -> std::sync::mpsc::Receiver<Permission
 const NOTIFICATION_SETTINGS_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[cfg(target_os = "macos")]
-async fn notification_permission_state() -> Result<PermissionState, String> {
-    let receiver = start_notification_permission_query();
-    tauri::async_runtime::spawn_blocking(move || {
-        receiver.recv_timeout(NOTIFICATION_SETTINGS_TIMEOUT)
-    })
-    .await
-    .map_err(|error| error.to_string())?
-    .map_err(|error| error.to_string())
-}
-
-#[cfg(target_os = "macos")]
 #[tauri::command]
-async fn permission_statuses() -> Result<Vec<PermissionStatus>, String> {
+async fn permissions() -> Result<Option<Permissions>, String> {
     if !macos_app_bundle() {
-        return Ok(Vec::new());
+        return Ok(None);
     }
     let receiver = start_notification_permission_query();
     let (full_disk_access, notifications) = tauri::async_runtime::spawn_blocking(move || {
-        let fda = if full_disk_access_granted() {
-            PermissionState::Authorized
-        } else {
-            PermissionState::NotDetermined
-        };
+        let full_disk_access = full_disk_access_granted();
         let notifications = receiver
             .recv_timeout(NOTIFICATION_SETTINGS_TIMEOUT)
             .map_err(|error| error.to_string())?;
-        Ok::<_, String>((fda, notifications))
+        Ok::<_, String>((full_disk_access, notifications))
     })
     .await
     .map_err(|error| error.to_string())??;
-    Ok(vec![
-        PermissionStatus {
-            kind: PermissionKind::FullDiskAccess,
-            state: full_disk_access,
-        },
-        PermissionStatus {
-            kind: PermissionKind::Notifications,
-            state: notifications,
-        },
-    ])
+    Ok(Some(Permissions {
+        full_disk_access,
+        notifications,
+    }))
 }
 
 #[cfg(not(target_os = "macos"))]
 #[tauri::command]
-async fn permission_statuses() -> Result<Vec<PermissionStatus>, String> {
-    Ok(Vec::new())
+async fn permissions() -> Result<Option<Permissions>, String> {
+    Ok(None)
 }
 
 #[cfg(target_os = "macos")]
 #[tauri::command]
-async fn request_permission(kind: PermissionKind) -> Result<PermissionState, String> {
+async fn request_permission(kind: PermissionKind) -> Result<Option<Permissions>, String> {
     use objc2_user_notifications::{UNAuthorizationOptions, UNUserNotificationCenter};
 
-    if !macos_app_bundle() {
-        return Ok(PermissionState::Denied);
-    }
-    match kind {
-        PermissionKind::FullDiskAccess => tauri::async_runtime::spawn_blocking(|| {
-            if full_disk_access_granted() {
-                return Ok(PermissionState::Authorized);
-            }
-            open_external(
-                "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles",
-            )?;
-            Ok(PermissionState::NotDetermined)
-        })
-        .await
-        .map_err(|error| error.to_string())?,
-        PermissionKind::Notifications => {
-            match notification_permission_state().await? {
-                PermissionState::Authorized => return Ok(PermissionState::Authorized),
-                PermissionState::Denied => {
-                    tauri::async_runtime::spawn_blocking(|| {
-                        open_external(
-                            "x-apple.systempreferences:com.apple.Notifications-Settings.extension",
-                        )
-                    })
-                    .await
-                    .map_err(|error| error.to_string())??;
-                    return Ok(PermissionState::Denied);
-                }
-                PermissionState::NotDetermined => {}
-            }
+    let Some(current) = permissions().await? else {
+        return Ok(None);
+    };
+    let settings_url = match (kind, current.notifications) {
+        (PermissionKind::FullDiskAccess, _) if !current.full_disk_access => {
+            Some("x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles")
+        }
+        (PermissionKind::Notifications, PermissionState::Denied) => {
+            Some("x-apple.systempreferences:com.apple.Notifications-Settings.extension")
+        }
+        (PermissionKind::Notifications, PermissionState::NotDetermined) => {
             let (sender, receiver) = std::sync::mpsc::channel();
             UNUserNotificationCenter::currentNotificationCenter()
                 .requestAuthorizationWithOptions_completionHandler(
                     UNAuthorizationOptions::Alert | UNAuthorizationOptions::Sound,
-                    &block2::RcBlock::new(move |granted: objc2::runtime::Bool, _| {
-                        let _ = sender.send(granted.as_bool());
+                    &block2::RcBlock::new(move |_granted: objc2::runtime::Bool, _| {
+                        let _ = sender.send(());
                     }),
                 );
             let _ = tauri::async_runtime::spawn_blocking(move || receiver.recv())
                 .await
                 .map_err(|error| error.to_string())?
                 .map_err(|error| error.to_string())?;
-            notification_permission_state().await
+            return permissions().await;
         }
+        _ => None,
+    };
+    if let Some(url) = settings_url {
+        tauri::async_runtime::spawn_blocking(move || open_external(url))
+            .await
+            .map_err(|error| error.to_string())??;
     }
+    Ok(Some(current))
 }
 
 #[cfg(not(target_os = "macos"))]
 #[tauri::command]
-async fn request_permission(kind: PermissionKind) -> Result<PermissionState, String> {
+async fn request_permission(kind: PermissionKind) -> Result<Option<Permissions>, String> {
     let _ = kind;
-    Ok(PermissionState::Denied)
-}
-
-#[tauri::command]
-async fn reveal_app() -> Result<(), String> {
-    let bundle = macos_app_bundle_path().ok_or("Lite is not running from an app bundle")?;
-    #[cfg(target_os = "macos")]
-    if is_translocated(&bundle) {
-        return Err("Drag Lite into your Applications folder to add it in System Settings".into());
-    }
-    tauri::async_runtime::spawn_blocking(move || reveal_path(&bundle))
-        .await
-        .map_err(|error| error.to_string())?
+    Ok(None)
 }
 
 #[cfg(target_os = "macos")]
@@ -6620,25 +6537,16 @@ fn open_directory(root_id: String, roots: State<'_, Roots>) -> Result<(), String
     open_external(&path_text(&path))
 }
 
-fn run_status(command: &mut Command, context: &str) -> Result<(), String> {
-    let status = command
-        .status()
-        .map_err(|error| format!("{context}: {error}"))?;
-    if status.success() {
-        Ok(())
-    } else {
-        Err(format!("{context}: {status}"))
-    }
-}
-
 // Shows an entry in the system file manager, selected where the system can select it. Linux has no
 // one file manager to ask, so there it opens the folder that holds the entry.
 fn reveal_path(path: &Path) -> Result<(), String> {
     #[cfg(target_os = "macos")]
-    return run_status(
-        Command::new("open").arg("-R").arg(path),
-        "Could not show the file",
-    );
+    return Command::new("open")
+        .arg("-R")
+        .arg(path)
+        .status()
+        .map(|_| ())
+        .map_err(|error| format!("Could not show the file: {error}"));
     // Explorer reads the path after the comma whole only when it is quoted, which Command would
     // not do for a path without spaces, and a Windows path cannot hold a quote of its own.
     #[cfg(target_os = "windows")]
@@ -6665,10 +6573,13 @@ fn open_external(url: &str) -> Result<(), String> {
     };
     #[cfg(all(unix, not(target_os = "macos")))]
     let mut command = Command::new("xdg-open");
-    run_status(
-        command.arg(url).stdout(Stdio::null()).stderr(Stdio::null()),
-        "Could not open the link",
-    )
+    command
+        .arg(url)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|_| ())
+        .map_err(|error| format!("Could not open the link: {error}"))
 }
 
 fn configure_session_command(
@@ -10223,7 +10134,11 @@ fn move_to_applications(bundle: &Path) -> Result<PathBuf, String> {
 async fn install_update(app: AppHandle) -> Result<(), String> {
     // Lite reopens from where it can be updated, and the update is offered there again.
     #[cfg(target_os = "macos")]
-    if let Some(bundle) = macos_app_bundle_path().filter(|bundle| is_translocated(bundle)) {
+    if let Some(bundle) = std::env::current_exe()
+        .ok()
+        .and_then(|executable| executable.ancestors().nth(3).map(Path::to_path_buf))
+        .filter(|bundle| bundle.to_string_lossy().contains("/AppTranslocation/"))
+    {
         tauri::async_runtime::spawn_blocking(move || {
             let moved = move_to_applications(&bundle)?;
             if Command::new("/usr/bin/open")
@@ -10512,9 +10427,8 @@ pub fn run() {
             provider_auth,
             save_api_key,
             delete_api_key,
-            permission_statuses,
+            permissions,
             request_permission,
-            reveal_app,
             notification_session,
             send_notification,
             check_update,

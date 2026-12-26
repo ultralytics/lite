@@ -149,12 +149,9 @@ import { applyTheme, contentZoomStyle, initialTheme, systemTheme, type Theme, us
 import {
   type Agent,
   defaultSessionName,
-  firstIncompletePermission,
   folderName,
   type PermissionKind,
-  type PermissionState,
-  type PermissionStatus,
-  permissionState,
+  type Permissions,
   repoName,
   type Session,
   type SignInTarget,
@@ -344,6 +341,8 @@ const RELEASE_NOTE = {
 
 const NOTIFICATIONS_KEY = "lite.notifications";
 const ONBOARDING_DONE_KEY = "lite.onboarding.v1";
+const nextPermission = (permissions: Permissions): PermissionKind | null =>
+  !permissions.fullDiskAccess ? "fullDiskAccess" : permissions.notifications !== "authorized" ? "notifications" : null;
 const KEEP_AWAKE_KEY = "lite.keep-awake";
 const TERMINAL_FONT_FAMILY_KEY = "lite.terminal.fontFamily";
 
@@ -1808,8 +1807,8 @@ function App() {
   const [fileRequest, setFileRequest] = useState<{ path: string; line?: number }>();
   const clearFileRequest = useCallback(() => setFileRequest(undefined), []);
   const [notifications, setNotifications] = useState(() => localStorage.getItem(NOTIFICATIONS_KEY) !== "false");
-  // What macOS allows Lite, empty where there is nothing to ask for.
-  const [permissions, setPermissions] = useState<PermissionStatus[]>([]);
+  // What macOS allows Lite, null where there is nothing to ask for.
+  const [permissions, setPermissions] = useState<Permissions | null>(null);
   const [onboardingStep, setOnboardingStep] = useState<PermissionKind | null>(null);
   const onboarding = onboardingStep !== null;
   const [keepAwake, setKeepAwake] = useState(() => localStorage.getItem(KEEP_AWAKE_KEY) === "true");
@@ -1912,7 +1911,6 @@ function App() {
   const selectedRef = useRef<Session>(undefined);
   const notificationsRef = useRef(notifications);
   const permissionsRef = useRef(permissions);
-  const refreshInFlight = useRef<Promise<PermissionStatus[]> | null>(null);
   const closeRef = useRef<(session: Session) => void>(() => {});
   const signInRef = useRef<(target: SignInTarget) => void>(() => {});
   // The inspector is memoized, so it gets a stable sign-in that reaches the current one.
@@ -2589,45 +2587,34 @@ function App() {
   // Every reading of what macOS allows Lite comes through here. A notification grant made in System Settings while
   // Lite runs is the user turning alerts on, so the preference follows it.
   const applyPermissions = useCallback(
-    (statuses: PermissionStatus[]) => {
+    (next: Permissions | null) => {
       const previous = permissionsRef.current;
-      const before = permissionState(previous, "notifications");
-      if (before && before !== "authorized" && permissionState(statuses, "notifications") === "authorized")
+      if (previous?.notifications && previous.notifications !== "authorized" && next?.notifications === "authorized")
         saveNotifications(true);
-      const changed =
-        previous.length !== statuses.length ||
-        statuses.some((entry, index) => entry.kind !== previous[index]?.kind || entry.state !== previous[index]?.state);
-      if (changed) {
-        permissionsRef.current = statuses;
-        setPermissions(statuses);
+      if (previous?.fullDiskAccess !== next?.fullDiskAccess || previous?.notifications !== next?.notifications) {
+        permissionsRef.current = next;
+        setPermissions(next);
       }
-      return statuses;
+      return next;
     },
     [saveNotifications],
   );
 
-  const refreshPermissions = useCallback(() => {
-    if (refreshInFlight.current) return refreshInFlight.current;
-    const reading: Promise<PermissionStatus[]> = invoke<PermissionStatus[]>("permission_statuses")
-      .then((statuses) => (refreshInFlight.current === reading ? applyPermissions(statuses) : permissionsRef.current))
-      .finally(() => {
-        if (refreshInFlight.current === reading) refreshInFlight.current = null;
-      });
-    refreshInFlight.current = reading;
-    return reading;
-  }, [applyPermissions]);
+  const refreshPermissions = useCallback(
+    () =>
+      invoke<Permissions | null>("permissions").then((next) => {
+        applyPermissions(next);
+        return next;
+      }),
+    [applyPermissions],
+  );
 
   const requestPermission = useCallback(
     async (kind: PermissionKind) => {
-      const state = await invoke<PermissionState>("request_permission", { kind });
-      refreshInFlight.current = null;
-      if (kind === "notifications" && state !== "notDetermined") saveNotifications(state === "authorized");
-      const current = permissionsRef.current;
-      const next = current.some((entry) => entry.kind === kind)
-        ? current.map((entry) => (entry.kind === kind ? { kind, state } : entry))
-        : [...current, { kind, state }];
+      const next = await invoke<Permissions | null>("request_permission", { kind });
+      if (kind === "notifications" && next && next.notifications !== "notDetermined")
+        saveNotifications(next.notifications === "authorized");
       applyPermissions(next);
-      return state;
     },
     [applyPermissions, saveNotifications],
   );
@@ -2643,7 +2630,7 @@ function App() {
   const finishOnboarding = useCallback(() => {
     localStorage.setItem(ONBOARDING_DONE_KEY, "true");
     if (localStorage.getItem(NOTIFICATIONS_KEY) === null)
-      saveNotifications(permissionState(permissionsRef.current, "notifications") === "authorized");
+      saveNotifications(permissionsRef.current?.notifications === "authorized");
     setOnboardingStep(null);
   }, [saveNotifications]);
 
@@ -2652,11 +2639,15 @@ function App() {
   useEffect(() => {
     if (localStorage.getItem(ONBOARDING_DONE_KEY) === "true") return;
     const hadSessions = sessionsRef.current.length > 0;
+    if (hadSessions && localStorage.getItem(NOTIFICATIONS_KEY) !== null) {
+      finishOnboarding();
+      return;
+    }
     let cancelled = false;
     void refreshPermissions()
-      .then((statuses) => {
-        if (cancelled || !statuses.length || localStorage.getItem(ONBOARDING_DONE_KEY) === "true") return;
-        const step = firstIncompletePermission(statuses);
+      .then((next) => {
+        if (cancelled || !next || localStorage.getItem(ONBOARDING_DONE_KEY) === "true") return;
+        const step = nextPermission(next);
         if (!step || hadSessions) finishOnboarding();
         else if (
           !document.querySelector(
@@ -3501,7 +3492,14 @@ function App() {
     }
   }
 
-  const toggleTheme = () => setTheme(theme === "dark" ? "light" : "dark");
+  const refreshPermissionsVoid = useCallback(async () => {
+    await refreshPermissions();
+  }, [refreshPermissions]);
+
+  const closeSettings = () => {
+    setSettingsOpen(false);
+    setSettingsTab(undefined);
+  };
 
   function changeUpdateOpen(open: boolean) {
     if (!open && (updateStatus === "checking" || updateStatus === "installing")) return;
@@ -3512,17 +3510,14 @@ function App() {
   return (
     <TooltipProvider>
       {/* Onboarding sits beside the workspace context menu so shortcuts and menus stay isolated to the workspace. */}
-      {onboarding ? (
+      {onboarding && permissions ? (
         <Suspense fallback={<div className="fixed inset-0 z-40 bg-background" />}>
           <PermissionOnboarding
-            statuses={permissions}
+            permissions={permissions}
             step={onboardingStep}
-            theme={theme}
-            onToggleTheme={toggleTheme}
             onStepChange={setOnboardingStep}
             onRequest={requestPermission}
-            onRefresh={refreshPermissions}
-            onRevealApp={() => invoke("reveal_app")}
+            onRefresh={refreshPermissionsVoid}
             onFinish={finishOnboarding}
           />
         </Suspense>
@@ -3659,16 +3654,23 @@ function App() {
               >
                 <Activity />
               </ActionIconButton>
-              <ActionIconButton
-                size="icon-sm"
-                className="relative"
-                tooltip={theme === "dark" ? "Light mode" : "Dark mode"}
-                aria-label={theme === "dark" ? "Switch to light mode" : "Switch to dark mode"}
-                onClick={toggleTheme}
-              >
-                <Sun className="size-4 rotate-0 scale-100 transition-transform motion-reduce:transition-none dark:-rotate-90 dark:scale-0" />
-                <Moon className="absolute size-4 rotate-90 scale-0 transition-transform motion-reduce:transition-none dark:rotate-0 dark:scale-100" />
-              </ActionIconButton>
+              <Tooltip>
+                <TooltipTrigger
+                  render={
+                    <Button
+                      variant="ghost"
+                      size="icon-sm"
+                      className="relative"
+                      onClick={() => setTheme(theme === "dark" ? "light" : "dark")}
+                      aria-label={theme === "dark" ? "Switch to light mode" : "Switch to dark mode"}
+                    />
+                  }
+                >
+                  <Sun className="size-4 rotate-0 scale-100 transition-transform motion-reduce:transition-none dark:-rotate-90 dark:scale-0" />
+                  <Moon className="absolute size-4 rotate-90 scale-0 transition-transform motion-reduce:transition-none dark:rotate-0 dark:scale-100" />
+                </TooltipTrigger>
+                <TooltipContent>{theme === "dark" ? "Light mode" : "Dark mode"}</TooltipContent>
+              </Tooltip>
               <Tooltip>
                 <TooltipTrigger
                   render={
@@ -4523,7 +4525,7 @@ function App() {
               {
                 id: "toggle-theme",
                 label: theme === "dark" ? "Switch to light theme" : "Switch to dark theme",
-                run: toggleTheme,
+                run: () => setTheme(theme === "dark" ? "light" : "dark"),
               },
               { id: "activity", label: "Open activity", run: () => setActivityOpen(true) },
               { id: "settings", label: "Open settings", shortcut: "settings", run: () => setSettingsOpen(true) },
@@ -4547,19 +4549,18 @@ function App() {
               <SettingsDialog
                 tab={settingsTab}
                 onOpenChange={(open) => {
-                  setSettingsOpen(open);
-                  if (!open) setSettingsTab(undefined);
+                  if (open) setSettingsOpen(true);
+                  else closeSettings();
                 }}
                 onSignIn={signIn}
                 notifications={notifications}
                 onNotificationsChange={changeNotifications}
                 permissions={permissions}
                 onRequestPermission={requestPermission}
-                onRefreshPermissions={refreshPermissions}
+                onRefreshPermissions={refreshPermissionsVoid}
                 onOpenOnboarding={() => {
-                  setSettingsOpen(false);
-                  setSettingsTab(undefined);
-                  setOnboardingStep(firstIncompletePermission(permissions) ?? permissions[0].kind);
+                  closeSettings();
+                  setOnboardingStep((permissions && nextPermission(permissions)) || "fullDiskAccess");
                 }}
                 keepAwake={keepAwake}
                 onKeepAwakeChange={changeKeepAwake}

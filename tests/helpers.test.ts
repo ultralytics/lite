@@ -3,16 +3,7 @@
 import { describe, expect, test } from "bun:test";
 
 import { storedFontSize, zoomedFontSize } from "../src/theme";
-import {
-  defaultSessionName,
-  firstIncompletePermission,
-  folderName,
-  type PermissionStatus,
-  permissionState,
-  repoName,
-  sessionLabel,
-  tilde,
-} from "../src/types";
+import { defaultSessionName, folderName, repoName, sessionLabel, tilde } from "../src/types";
 
 describe("paths and labels", () => {
   test("folder names and home folders read the same on every platform", () => {
@@ -44,19 +35,5 @@ describe("theme", () => {
     expect(zoomedFontSize("zoom", 20, 0)).toBe(13);
     localStorage.setItem("zoom", "99");
     expect(storedFontSize("zoom")).toBe(13);
-  });
-});
-
-describe("permission steps", () => {
-  test("setup starts at the first missing permission and reads state by kind", () => {
-    const statuses: PermissionStatus[] = [
-      { kind: "fullDiskAccess", state: "authorized" },
-      { kind: "notifications", state: "denied" },
-    ];
-    expect(firstIncompletePermission(statuses)).toBe("notifications");
-    expect(firstIncompletePermission(statuses.slice(0, 1))).toBeNull();
-    expect(permissionState(statuses, "fullDiskAccess")).toBe("authorized");
-    expect(permissionState(statuses, "notifications")).toBe("denied");
-    expect(permissionState([], "notifications")).toBeUndefined();
   });
 });

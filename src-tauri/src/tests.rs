@@ -2111,35 +2111,20 @@ LISTEN 0 128 0.0.0.0:8080 0.0.0.0:* users:((\"claude\",pid=1234,fd=8))
 #[cfg(not(windows))]
 #[test]
 fn permission_commands_serialize_and_report_unbundled_state() {
-    let statuses = vec![
-        PermissionStatus {
-            kind: PermissionKind::FullDiskAccess,
-            state: PermissionState::NotDetermined,
-        },
-        PermissionStatus {
-            kind: PermissionKind::Notifications,
-            state: PermissionState::Authorized,
-        },
-        PermissionStatus {
-            kind: PermissionKind::Notifications,
-            state: PermissionState::Denied,
-        },
-    ];
+    let value = Permissions {
+        full_disk_access: false,
+        notifications: PermissionState::NotDetermined,
+    };
     assert_eq!(
-        serde_json::to_value(statuses).unwrap(),
-        serde_json::json!([
-            { "kind": "fullDiskAccess", "state": "notDetermined" },
-            { "kind": "notifications", "state": "authorized" },
-            { "kind": "notifications", "state": "denied" },
-        ])
+        serde_json::to_value(value).unwrap(),
+        serde_json::json!({
+            "fullDiskAccess": false,
+            "notifications": "notDetermined",
+        })
     );
-    assert!(block_on(permission_statuses()).unwrap().is_empty());
+    assert_eq!(block_on(permissions()).unwrap(), None);
     assert_eq!(
         block_on(request_permission(PermissionKind::FullDiskAccess)).unwrap(),
-        PermissionState::Denied
-    );
-    assert_eq!(
-        block_on(reveal_app()).unwrap_err(),
-        "Lite is not running from an app bundle"
+        None
     );
 }

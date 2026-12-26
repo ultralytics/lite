@@ -6,7 +6,7 @@
 import { describe, expect, spyOn, test } from "bun:test";
 import { Terminal } from "@xterm/xterm";
 import { IS_MAC } from "../src/shortcuts";
-import type { PermissionState } from "../src/types";
+import type { PermissionState, Permissions } from "../src/types";
 import { calls, ipc } from "./setup";
 
 const settle = (ms = 0) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -108,18 +108,16 @@ const terminalFind = async () => {
 const matches = () => pane().querySelector("[aria-live]")?.textContent ?? "";
 
 // What macOS reports to Lite, and coming back to the window, which is when Lite reads it again
-const permit = (fullDiskAccess: PermissionState, notifications: PermissionState) => {
-  ipc.permission_statuses = () => [
-    { kind: "fullDiskAccess", state: fullDiskAccess },
-    { kind: "notifications", state: notifications },
-  ];
+const permit = (fullDiskAccess: boolean, notifications: PermissionState): Permissions => {
+  const value = { fullDiskAccess, notifications };
+  ipc.permissions = () => value;
+  return value;
 };
 const refocus = async () => {
   window.dispatchEvent(new Event("focus"));
   await settle();
 };
 const onboarding = () => document.querySelector('section[aria-label="Set up Lite"]');
-const reads = (cmd: string) => calls.filter(([name]) => name === cmd).length;
 
 let shellId = "";
 let claude: Spawn;
@@ -127,7 +125,7 @@ let worktreeId = "";
 
 describe("app", () => {
   test("starts up, switches theme, and opens settings, a new session and the palette", async () => {
-    for (const cmd of ["startup_ready", "local_repo", "permission_statuses"]) await recorded(cmd, 0);
+    for (const cmd of ["startup_ready", "local_repo", "permissions"]) await recorded(cmd, 0);
     const dark = document.documentElement.classList.contains("dark");
     await click(button(dark ? "Switch to light mode" : "Switch to dark mode"));
     expect(document.documentElement.classList.contains("dark")).toBe(!dark);
@@ -768,7 +766,7 @@ describe("app", () => {
     };
     const settings = () => dialog()?.textContent ?? "";
     // Read each time Settings opens
-    permit("notDetermined", "authorized");
+    permit(false, "authorized");
     ipc.hide_hidden_files = () => true;
     let keys: Record<string, string> = { codex: "sk-pr" };
     ipc.provider_auth = () => [
@@ -857,13 +855,11 @@ describe("app", () => {
     // On by default: turning it off is remembered, and turning it on asks the system, which can refuse
     await toggle("Notifications");
     expect(localStorage.getItem("lite.notifications")).toBe("false");
+    ipc.request_permission = () => permit(false, "authorized");
     await toggle("Notifications");
     await waitFor(() => localStorage.getItem("lite.notifications") === "true", "notifications to turn back on");
     await toggle("Notifications");
-    ipc.request_permission = () => {
-      permit("notDetermined", "denied");
-      return "denied";
-    };
+    ipc.request_permission = () => permit(false, "denied");
     await toggle("Notifications");
     await waitFor(() => settings().includes("Blocked in macOS System Settings."), "the refusal");
     from = calls.length;
@@ -871,17 +867,17 @@ describe("app", () => {
     expect(await recorded("request_permission", from)).toEqual({ kind: "notifications" });
     expect(localStorage.getItem("lite.notifications")).toBe("false");
     // A grant made in System Settings is read on the way back, and turns alerts on
-    permit("notDetermined", "authorized");
+    permit(false, "authorized");
     await refocus();
     await waitFor(() => localStorage.getItem("lite.notifications") === "true", "the grant");
     expect(document.querySelector('[role="switch"][aria-label="Notifications"]')?.getAttribute("aria-checked")).toBe(
       "true",
     );
-    ipc.request_permission = () => "notDetermined";
+    ipc.request_permission = () => permit(false, "authorized");
     from = calls.length;
     await click(byText("Enable Full Disk Access"));
     expect(await recorded("request_permission", from)).toEqual({ kind: "fullDiskAccess" });
-    permit("authorized", "authorized");
+    permit(true, "authorized");
     await refocus();
     await waitFor(() => settings().includes("Allowed") && !byText("Set up…"), "both permissions");
 
@@ -1052,115 +1048,51 @@ describe("app", () => {
     expect(calls.slice(from).filter(([cmd]) => cmd === "delete_session_data").length).toBe(stopped);
   });
 
-  test("Set up walks through both permissions over the workspace, which keeps its shortcuts to itself", async () => {
+  test("onboarding guides a new install through both permissions and skips existing installs", async () => {
     const shown = () => onboarding()?.textContent ?? "";
-    const later = () => byText("Set up later") as HTMLButtonElement;
-    const dot = (label: string) => onboarding()?.querySelector(`nav [aria-label="${label}"]`);
-    permit("notDetermined", "notDetermined");
+    permit(false, "notDetermined");
     await press(",", "Comma", mod);
     await click(await waitFor(() => byText("Set up…"), "the setup button"));
-    await waitFor(() => !dialog(), "Settings to close");
-    await waitFor(() => onboarding(), "onboarding to mount");
-    for (const label of ["Access project folders", "Not allowed", "Set up later"]) expect(shown()).toContain(label);
-    expect(byText("Back")).toBeUndefined();
-    expect(byText("Show Lite in Finder")).toBeUndefined();
+    await waitFor(() => !dialog() && onboarding(), "onboarding to mount");
+    expect(shown()).toContain("Access project folders");
     expect(document.querySelector("[inert] header")).not.toBeNull();
-    await press(",", "Comma", mod);
-    expect(dialog()).toBeNull();
-
-    // Nothing is read at rest. Enter opens System Settings, and only then does Lite look for the grant.
-    await hurry(async () => {
-      const read = reads("permission_statuses");
-      await settle(100);
-      expect(reads("permission_statuses")).toBe(read);
-      ipc.request_permission = () => "notDetermined";
-      let from = calls.length;
-      await press("Enter", "Enter");
-      expect(await recorded("request_permission", from)).toEqual({ kind: "fullDiskAccess" });
-      ipc.reveal_app = () => {
-        throw new Error("no Finder");
-      };
-      from = calls.length;
-      await click(await waitFor(() => byText("Show Lite in Finder"), "the Finder button"));
-      await recorded("reveal_app", from);
-      await waitFor(() => shown().includes("no Finder"), "the error");
-      permit("authorized", "notDetermined");
-      await waitFor(() => byText("Continue"), "the grant without a focus change");
-      const last = reads("permission_statuses");
-      await settle(100);
-      expect(reads("permission_statuses")).toBe(last);
-    });
-    // The step stays put once allowed, with what no longer applies out of reach
-    expect(shown()).toContain("Access project folders");
-    expect(byText("Show Lite in Finder")).toBeUndefined();
-    expect(later().disabled).toBe(true);
-    expect(later().getAttribute("aria-hidden")).toBe("true");
-
-    await click(byText("Continue"));
+    ipc.request_permission = () => permit(false, "notDetermined");
+    let from = calls.length;
+    await click(byText("Enable Full Disk Access"));
+    expect(await recorded("request_permission", from)).toEqual({ kind: "fullDiskAccess" });
+    await waitFor(() => shown().includes("In System Settings, turn on Lite"), "the Settings hint");
+    permit(true, "notDetermined");
+    await refocus();
+    await click(await waitFor(() => byText("Continue"), "Full Disk Access granted"));
     expect(shown()).toContain("Know when agents finish");
-    expect(dot("Step 2 of 2, Notifications")?.getAttribute("aria-current")).toBe("step");
-    await click(byText("Back"));
-    expect(shown()).toContain("Access project folders");
-    await click(dot("Step 2 of 2, Notifications"));
-    ipc.request_permission = () => {
-      permit("authorized", "authorized");
-      return "authorized";
-    };
+    ipc.request_permission = () => permit(true, "authorized");
+    from = calls.length;
     await click(byText("Allow"));
+    expect(await recorded("request_permission", from)).toEqual({ kind: "notifications" });
     await click(await waitFor(() => byText("Get Started"), "the last step"));
     expect(onboarding()).toBeNull();
-    expect(document.querySelector("[inert] header")).toBeNull();
     expect(localStorage.getItem("lite.onboarding.v1")).toBe("true");
-  });
 
-  test("a new install opens on the first missing permission, and an existing one goes to its sessions", async () => {
     const { createRoot } = await import("react-dom/client");
     const { default: App } = await import("../src/App");
     const start = async (stored: Record<string, string>) => {
       for (const key of ["lite.onboarding.v1", "lite.notifications", "lite.sessions.v1"]) localStorage.removeItem(key);
       for (const [key, value] of Object.entries(stored)) localStorage.setItem(key, value);
-      const from = calls.length;
       const root = createRoot(document.body.appendChild(document.createElement("div")));
       root.render(<App />);
-      await recorded("permission_statuses", from);
       await settle(20);
       return () => root.unmount();
     };
-    permit("notDetermined", "notDetermined");
+    permit(true, "denied");
     let stop = await start({});
-    await waitFor(() => onboarding()?.textContent?.includes("Access project folders"), "onboarding to open");
-    await click(byText("Set up later"));
-    expect(onboarding()?.textContent).toContain("Know when agents finish");
-    expect(localStorage.getItem("lite.onboarding.v1")).toBeNull();
-    await click(byText("Set up later"));
-    expect(onboarding()).toBeNull();
-    expect(localStorage.getItem("lite.onboarding.v1")).toBe("true");
-    expect(localStorage.getItem("lite.notifications")).toBe("false");
+    await waitFor(() => onboarding()?.textContent?.includes("Open Settings"), "Notifications step");
     stop();
-
-    // macOS restarts Lite to apply Full Disk Access, so setup picks up at what is left
-    permit("authorized", "denied");
-    stop = await start({});
-    await waitFor(() => onboarding()?.textContent?.includes("Know when agents finish"), "Notifications step");
-    expect(byText("Open Settings")).toBeDefined();
-    stop();
-
-    permit("authorized", "authorized");
-    stop = await start({});
-    expect(onboarding()).toBeNull();
-    expect(localStorage.getItem("lite.notifications")).toBe("true");
-    stop();
-
-    permit("notDetermined", "notDetermined");
-    const archived = {
-      id: "old",
-      name: "old",
-      rootId: "root:/home/lite",
-      cwd: "/home/lite",
-      agent: "shell",
-      archivedAt: 1,
-    };
-    stop = await start({ "lite.sessions.v1": JSON.stringify([archived]) });
+    permit(false, "notDetermined");
+    stop = await start({
+      "lite.sessions.v1": JSON.stringify([
+        { id: "old", name: "old", rootId: "root:/home/lite", cwd: "/home/lite", agent: "shell", archivedAt: 1 },
+      ]),
+    });
     expect(onboarding()).toBeNull();
     expect(localStorage.getItem("lite.onboarding.v1")).toBe("true");
     stop();

@@ -29,11 +29,10 @@ export const ipc: Record<string, (args: Record<string, unknown>) => unknown> = {
   follow_directory: ({ path }) => ({ id: `root:${path}`, path, host: null }),
   github_repositories: () => ({ signedIn: true, repositories: [] }),
   monospace_fonts: () => ["Menlo"],
-  permission_statuses: () => [],
+  permissions: () => null,
   provider_auth: () => [],
   repositories_directory: () => "/home/lite/repos",
-  request_permission: () => "authorized",
-  reveal_app: () => null,
+  request_permission: () => null,
 };
 export const calls: [string, Record<string, unknown>][] = [];
 mockWindows("main");
