@@ -266,9 +266,9 @@ async fn request_permission(kind: String) -> Result<Option<Permissions>, String>
         return Ok(None);
     };
     let url = match (kind.as_str(), current.notifications) {
-        ("fullDiskAccess", _) if !current.full_disk_access => {
-            Some("x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension?Privacy_AllFiles")
-        }
+        ("fullDiskAccess", _) if !current.full_disk_access => Some(
+            "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension?Privacy_AllFiles",
+        ),
         ("notifications", "denied") => Some(NOTIFICATIONS_SETTINGS_URL),
         ("notifications", "notDetermined") => {
             let (sender, receiver) = std::sync::mpsc::channel();
@@ -276,7 +276,8 @@ async fn request_permission(kind: String) -> Result<Option<Permissions>, String>
                 .requestAuthorizationWithOptions_completionHandler(
                     UNAuthorizationOptions::Alert | UNAuthorizationOptions::Sound,
                     &block2::RcBlock::new(
-                        move |granted: objc2::runtime::Bool, error: *mut objc2_foundation::NSError| {
+                        move |granted: objc2::runtime::Bool,
+                              error: *mut objc2_foundation::NSError| {
                             let _ = sender.send((granted.as_bool(), !error.is_null()));
                         },
                     ),
