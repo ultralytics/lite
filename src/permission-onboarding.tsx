@@ -1,47 +1,93 @@
 // Ultralytics 🚀 AGPL-3.0 License - https://ultralytics.com/license
 
-import { Bell, ChevronLeft, Circle, CircleCheck, Folder } from "lucide-react";
+import { BatteryMedium, Circle, CircleCheck, Folder, SquareTerminal, Wifi } from "lucide-react";
 import { useEffect, useState } from "react";
 
+import { UltralyticsLogomark } from "@/brand-icons";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
+import type { Theme } from "@/theme";
 import type { PermissionKind, Permissions } from "@/types";
 
-const ORDER: PermissionKind[] = ["fullDiskAccess", "notifications"];
-
-const COPY: Record<PermissionKind, { title: string; subtitle: string; label: string }> = {
+// A two-color wash under three soft glows reads as a blurred photo without the cost of a blur filter.
+const wash = (top: string, bottom: string, left: string, right: string, center: string) =>
+  `radial-gradient(circle 170px at 18% 85%, ${left}, transparent),
+  radial-gradient(circle 160px at 90% 12%, ${right}, transparent),
+  radial-gradient(circle 110px at 52% 45%, ${center}, transparent), linear-gradient(135deg, ${top}, ${bottom})`;
+const BACKDROPS: Record<PermissionKind, Record<Theme, string>> = {
   fullDiskAccess: {
-    title: "Access project folders",
-    subtitle: "Let Lite and your coding agents read protected folders without repeated prompts.",
-    label: "Full Disk Access",
+    light: wash("#e2e7ed", "#d5dce5", "#b4c2d2", "#eef2f6", "#c6d1dd"),
+    dark: wash("#1a1f26", "#13171c", "#33414f", "#2a3541", "#222b35"),
   },
   notifications: {
-    title: "Know when agents finish",
-    subtitle: "Get a macOS alert when a background session is ready.",
-    label: "Notifications",
+    light: wash("#f8f0dd", "#f1e0bf", "#fcf7ea", "#efc782", "#eed3a2"),
+    dark: wash("#2a2319", "#1c1710", "#40341f", "#614a27", "#4a3920"),
   },
 };
+const PANEL = "rounded-xl border border-border/80 bg-popover/95 text-popover-foreground shadow-lg";
+
+// The macOS privacy list. Lite's switch turns on when the preview around it is marked ready.
+const fullDiskScene = (
+  <div className={cn(PANEL, "relative mx-auto mt-11 w-[200px] p-3")}>
+    <div className="absolute -top-[18px] -right-3.5 flex -space-x-1.5">
+      <Folder className={cn(PANEL, "size-[30px] rounded-lg p-1.5 text-muted-foreground shadow-md")} />
+      <SquareTerminal className={cn(PANEL, "size-[30px] rounded-lg p-1.5 text-muted-foreground shadow-md")} />
+    </div>
+    <p className="text-[10.5px] leading-none font-semibold">Full Disk Access</p>
+    <div className="mt-2.5 flex h-9 items-center gap-2 rounded-lg bg-muted px-2.5">
+      <UltralyticsLogomark className="size-4" />
+      <span className="flex-1 text-[10.5px] font-medium">Lite</span>
+      <span className="flex h-3.5 w-6 rounded-full bg-foreground/20 p-[1.5px] transition-colors duration-300 before:size-[11px] before:rounded-full before:bg-white before:shadow-sm before:transition-[translate] before:duration-300 group-data-[ready=true]:bg-success group-data-[ready=true]:before:translate-x-2.5 motion-reduce:transition-none motion-reduce:before:transition-none" />
+    </div>
+  </div>
+);
+
+// The banner macOS drops in under the menu bar, with a green dot when the preview is marked ready.
+const notificationsScene = (
+  <>
+    <div className="flex h-[18px] items-center justify-end gap-2 bg-background/45 px-2.5 text-[8.5px] font-medium">
+      <Wifi className="size-2.5" />
+      <BatteryMedium className="size-3" />
+      Thu 10:42
+    </div>
+    <div className={cn(PANEL, "mx-auto mt-10 flex w-[240px] items-center gap-2.5 p-2.5")}>
+      <span className="relative flex size-8 shrink-0 items-center justify-center rounded-lg border border-border/80 bg-background after:absolute after:-top-1 after:-right-1 after:size-2.5 after:rounded-full after:border-2 after:border-popover after:bg-success after:opacity-0 after:transition-opacity after:duration-300 group-data-[ready=true]:after:opacity-100 motion-reduce:after:transition-none">
+        <UltralyticsLogomark className="size-[18px]" />
+      </span>
+      <div className="min-w-0 flex-1 text-[10.5px] leading-[14px]">
+        <p className="flex justify-between font-semibold">
+          Ready <span className="text-[9px] font-normal text-muted-foreground">now</span>
+        </p>
+        <p className="truncate text-muted-foreground">Claude Code · ultralytics/lite</p>
+      </div>
+    </div>
+  </>
+);
+
+const CARDS = [
+  ["fullDiskAccess", "Full Disk Access", "Read Desktop, Documents, and Downloads without prompts.", fullDiskScene],
+  ["notifications", "Notifications", "Alert you when a background session finishes.", notificationsScene],
+] as const;
 
 type Props = {
   permissions: Permissions;
-  step: PermissionKind;
-  onStepChange: (step: PermissionKind) => void;
+  theme: Theme;
   onRequest: (kind: PermissionKind) => Promise<void>;
-  onRefresh: () => Promise<void>;
+  onRefresh: () => Promise<unknown>;
   onFinish: () => void;
 };
 
-function PermissionStep({ permissions, step, onStepChange, onRequest, onRefresh, onFinish }: Props) {
+export function PermissionOnboarding({ permissions, theme, onRequest, onRefresh, onFinish }: Props) {
+  const [opened, setOpened] = useState<PermissionKind | null>(null);
   const [busy, setBusy] = useState(false);
-  const [openedSettings, setOpenedSettings] = useState(false);
   const [error, setError] = useState("");
-  const ready = step === "fullDiskAccess" ? permissions.fullDiskAccess : permissions.notifications === "authorized";
-  const denied = step === "notifications" && permissions.notifications === "denied";
-  const waiting = openedSettings && !ready;
-  const next = ORDER[ORDER.indexOf(step) + 1] ?? null;
-  const advance = () => (next ? onStepChange(next) : onFinish());
-  const Icon = step === "fullDiskAccess" ? Folder : Bell;
+  const denied = permissions.notifications === "denied";
+  const allowed = { ...permissions, notifications: permissions.notifications === "authorized" };
+  const actions = { fullDiskAccess: "Enable Full Disk Access", notifications: denied ? "Open Settings" : "Allow" };
+  const done = allowed.fullDiskAccess && allowed.notifications;
+  const later = allowed.fullDiskAccess || allowed.notifications ? "Continue" : "Set up later";
+  const waiting = opened !== null && !allowed[opened];
 
   useEffect(() => {
     if (!waiting) return;
@@ -51,13 +97,12 @@ function PermissionStep({ permissions, step, onStepChange, onRequest, onRefresh,
     return () => window.clearInterval(id);
   }, [waiting, onRefresh]);
 
-  async function act() {
-    if (ready) return advance();
+  async function request(kind: PermissionKind) {
     setError("");
     setBusy(true);
     try {
-      await onRequest(step);
-      setOpenedSettings(step === "fullDiskAccess" || denied);
+      await onRequest(kind);
+      if (kind === "fullDiskAccess" || denied) setOpened(kind);
     } catch (reason) {
       setError(String(reason));
     } finally {
@@ -65,113 +110,61 @@ function PermissionStep({ permissions, step, onStepChange, onRequest, onRefresh,
     }
   }
 
-  let label = "Allow";
-  if (ready) label = next ? "Continue" : "Get Started";
-  else if (step === "fullDiskAccess") label = "Enable Full Disk Access";
-  else if (denied) label = "Open Settings";
-
-  return (
-    <div className="flex w-full max-w-[380px] flex-col items-center text-center">
-      <div
-        aria-hidden="true"
-        className="relative mb-5 flex size-14 items-center justify-center rounded-2xl border bg-muted/50"
-      >
-        <Icon className="size-6 text-foreground" />
-        <span
-          className={cn(
-            "absolute -top-1 -right-1 size-3 rounded-full border-2 border-background bg-success transition-opacity motion-reduce:transition-none",
-            !ready && "opacity-0",
-          )}
-        />
-      </div>
-      <h1 className="text-xl font-semibold tracking-tight text-foreground">{COPY[step].title}</h1>
-      <p className="mt-1.5 max-w-[320px] text-sm text-balance text-muted-foreground">{COPY[step].subtitle}</p>
-      <Badge
-        variant="outline"
-        render={<output />}
-        className={cn("mt-5 h-7 gap-1.5 bg-muted/60 px-3", !ready && "[&>svg]:size-2.5!")}
-      >
-        {ready ? <CircleCheck className="text-success" /> : <Circle className="text-muted-foreground" />}
-        {ready ? "Allowed" : "Not allowed"}
-      </Badge>
-      <Button autoFocus size="lg" className="mt-4 w-[260px]" disabled={busy} onClick={() => void act()}>
-        {label}
-      </Button>
-      <Button
-        variant="ghost"
-        size="sm"
-        className="mt-2 font-normal text-muted-foreground disabled:opacity-0"
-        disabled={ready}
-        aria-hidden={ready}
-        onClick={advance}
-      >
-        Set up later
-      </Button>
-      <div className="mt-1 min-h-8 text-xs">
-        {error ? (
-          <p role="alert" className="text-destructive">
-            {error}
-          </p>
-        ) : waiting && step === "fullDiskAccess" ? (
-          <p className="max-w-[300px] text-muted-foreground">
-            In System Settings, turn on Lite (or click + to add it from Applications), then reopen Lite if prompted.
-          </p>
-        ) : null}
-      </div>
-    </div>
-  );
-}
-
-export function PermissionOnboarding(props: Props) {
-  const { step, onStepChange } = props;
-  const index = ORDER.indexOf(step);
-  const previous = ORDER[index - 1] ?? null;
-
   return (
     <section
       aria-label="Set up Lite"
-      className="fixed inset-0 z-40 flex flex-col bg-background text-foreground select-none"
+      className="fixed inset-0 z-40 flex flex-col items-center justify-center overflow-y-auto bg-background px-6 py-8 text-foreground select-none"
     >
-      <header
-        data-tauri-drag-region="deep"
-        className="flex h-9 shrink-0 items-center px-3 in-data-[titlebar=overlay]:pl-[86px]"
-      >
-        {previous ? (
-          <Button
-            variant="outline"
-            size="sm"
-            className="rounded-full pr-3 pl-2 text-muted-foreground"
-            onClick={() => onStepChange(previous)}
-          >
-            <ChevronLeft />
-            Back
-          </Button>
-        ) : null}
-      </header>
-      <div className="flex min-h-0 flex-1 items-center justify-center overflow-y-auto px-6 py-8">
-        <PermissionStep key={step} {...props} />
+      <div data-tauri-drag-region="deep" className="fixed inset-x-0 top-0 h-9" />
+      <UltralyticsLogomark className="size-9 shrink-0" />
+      <h1 className="mt-3 text-xl font-semibold tracking-tight">Set up Lite</h1>
+      <p className="mt-1 text-center text-[13px] text-muted-foreground">
+        Allow macOS permissions so Lite and your coding agents run uninterrupted.
+      </p>
+      <div className="mt-6 grid w-full max-w-[600px] grid-cols-1 gap-4 sm:grid-cols-2">
+        {CARDS.map(([kind, title, description, scene]) => {
+          const ready = allowed[kind];
+          return (
+            <div key={kind} data-ready={ready} className="group flex flex-col rounded-2xl border bg-card/50 p-3.5">
+              <div
+                aria-hidden="true"
+                className="relative h-[156px] w-full overflow-hidden rounded-xl border border-border/80"
+                style={{ background: BACKDROPS[kind][theme] }}
+              >
+                {scene}
+              </div>
+              <div className="mt-3 flex items-center justify-between">
+                <h2 className="text-sm font-semibold">{title}</h2>
+                <Badge variant="outline" render={<output />} className={cn(!ready && "[&>svg]:size-2.5!")}>
+                  {ready ? <CircleCheck className="text-success" /> : <Circle className="text-muted-foreground" />}
+                  {ready ? "Allowed" : "Not allowed"}
+                </Badge>
+              </div>
+              <p className="mt-1 mb-3 text-xs text-pretty text-muted-foreground">{description}</p>
+              <Button
+                size="sm"
+                variant={ready ? "outline" : "default"}
+                className="mt-auto w-full"
+                disabled={ready || busy}
+                onClick={() => void request(kind)}
+              >
+                {ready ? "Allowed" : actions[kind]}
+              </Button>
+            </div>
+          );
+        })}
       </div>
-      <nav aria-label="Setup steps" className="flex shrink-0 justify-center pb-4">
-        {ORDER.map((kind, at) => (
-          <button
-            key={kind}
-            type="button"
-            aria-label={`Step ${at + 1} of ${ORDER.length}, ${COPY[kind].label}`}
-            aria-current={kind === step ? "step" : undefined}
-            className="flex size-6 items-center justify-center rounded-full outline-none hover:bg-foreground/5 focus-visible:ring-2 focus-visible:ring-ring"
-            onClick={() => onStepChange(kind)}
-          >
-            <span
-              className={cn(
-                "h-[7px] rounded-full transition-[width,background-color] motion-reduce:transition-none",
-                at === index ? "w-3.5 bg-foreground" : "w-[7px]",
-                at < index && "bg-muted-foreground",
-                at > index && "border-[1.5px] border-muted-foreground/75",
-              )}
-            />
-          </button>
-        ))}
-      </nav>
+      <p role="alert" className="mt-3 min-h-4 text-center text-xs text-destructive">
+        {error ||
+          (waiting && opened === "fullDiskAccess" && (
+            <span className="text-muted-foreground">
+              Turn on Lite in System Settings (or add with +), then reopen if prompted.
+            </span>
+          ))}
+      </p>
+      <Button variant={done ? "default" : "ghost"} size={done ? "lg" : "sm"} className="mt-3" onClick={onFinish}>
+        {done ? "Get Started" : later}
+      </Button>
     </section>
   );
 }

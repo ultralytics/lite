@@ -251,7 +251,7 @@ export function SettingsDialog({
   onNotificationsChange: (enabled: boolean) => Promise<void>;
   permissions: Permissions | null;
   onRequestPermission: (kind: PermissionKind) => Promise<void>;
-  onRefreshPermissions: () => Promise<void>;
+  onRefreshPermissions: () => Promise<unknown>;
   onOpenOnboarding: () => void;
   keepAwake: boolean;
   onKeepAwakeChange: (enabled: boolean) => void;
@@ -477,11 +477,11 @@ export function SettingsDialog({
                 <Section
                   title="Permissions"
                   action={
-                    permissions.fullDiskAccess && notificationsAllowed ? null : (
+                    !(permissions.fullDiskAccess && notificationsAllowed) ? (
                       <Button variant="ghost" size="sm" onClick={onOpenOnboarding}>
                         Set up…
                       </Button>
-                    )
+                    ) : null
                   }
                 >
                   <Setting

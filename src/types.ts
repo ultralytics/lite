@@ -150,8 +150,4 @@ export interface GitStatus {
 }
 
 export type PermissionKind = "fullDiskAccess" | "notifications";
-export type PermissionState = "notDetermined" | "authorized" | "denied";
-export interface Permissions {
-  fullDiskAccess: boolean;
-  notifications: PermissionState;
-}
+export type Permissions = { fullDiskAccess: boolean; notifications: "notDetermined" | "authorized" | "denied" };

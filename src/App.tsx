@@ -341,8 +341,6 @@ const RELEASE_NOTE = {
 
 const NOTIFICATIONS_KEY = "lite.notifications";
 const ONBOARDING_DONE_KEY = "lite.onboarding.v1";
-const nextPermission = (permissions: Permissions): PermissionKind | null =>
-  !permissions.fullDiskAccess ? "fullDiskAccess" : permissions.notifications !== "authorized" ? "notifications" : null;
 const KEEP_AWAKE_KEY = "lite.keep-awake";
 const TERMINAL_FONT_FAMILY_KEY = "lite.terminal.fontFamily";
 
@@ -1809,8 +1807,7 @@ function App() {
   const [notifications, setNotifications] = useState(() => localStorage.getItem(NOTIFICATIONS_KEY) !== "false");
   // What macOS allows Lite, null where there is nothing to ask for.
   const [permissions, setPermissions] = useState<Permissions | null>(null);
-  const [onboardingStep, setOnboardingStep] = useState<PermissionKind | null>(null);
-  const onboarding = onboardingStep !== null;
+  const [onboarding, setOnboarding] = useState(false);
   const [keepAwake, setKeepAwake] = useState(() => localStorage.getItem(KEEP_AWAKE_KEY) === "true");
   const [remoteSsh, setRemoteSsh] = useState(() => localStorage.getItem(REMOTE_SSH_KEY) === "true");
   const [closeWarningCount, setCloseWarningCount] = useState(0);
@@ -2584,12 +2581,12 @@ function App() {
     setNotifications(enabled);
   }, []);
 
-  // Every reading of what macOS allows Lite comes through here. A notification grant made in System Settings while
-  // Lite runs is the user turning alerts on, so the preference follows it.
   const applyPermissions = useCallback(
-    (next: Permissions | null) => {
+    (next: Permissions | null, requested?: PermissionKind) => {
       const previous = permissionsRef.current;
-      if (previous?.notifications && previous.notifications !== "authorized" && next?.notifications === "authorized")
+      if (requested === "notifications" && next && next.notifications !== "notDetermined")
+        saveNotifications(next.notifications === "authorized");
+      else if (previous && previous.notifications !== "authorized" && next?.notifications === "authorized")
         saveNotifications(true);
       if (previous?.fullDiskAccess !== next?.fullDiskAccess || previous?.notifications !== next?.notifications) {
         permissionsRef.current = next;
@@ -2601,24 +2598,15 @@ function App() {
   );
 
   const refreshPermissions = useCallback(
-    () =>
-      invoke<Permissions | null>("permissions").then((next) => {
-        applyPermissions(next);
-        return next;
-      }),
+    () => invoke<Permissions | null>("permissions").then(applyPermissions),
     [applyPermissions],
   );
-
   const requestPermission = useCallback(
     async (kind: PermissionKind) => {
-      const next = await invoke<Permissions | null>("request_permission", { kind });
-      if (kind === "notifications" && next && next.notifications !== "notDetermined")
-        saveNotifications(next.notifications === "authorized");
-      applyPermissions(next);
+      applyPermissions(await invoke<Permissions | null>("request_permission", { kind }), kind);
     },
-    [applyPermissions, saveNotifications],
+    [applyPermissions],
   );
-
   const changeNotifications = useCallback(
     async (enabled: boolean) => {
       if (enabled) await requestPermission("notifications");
@@ -2626,55 +2614,44 @@ function App() {
     },
     [requestPermission, saveNotifications],
   );
-
   const finishOnboarding = useCallback(() => {
     localStorage.setItem(ONBOARDING_DONE_KEY, "true");
     if (localStorage.getItem(NOTIFICATIONS_KEY) === null)
       saveNotifications(permissionsRef.current?.notifications === "authorized");
-    setOnboardingStep(null);
+    setOnboarding(false);
   }, [saveNotifications]);
-
-  // Onboarding is for a new install: one that already completed setup stays quiet at launch, and one with saved
-  // sessions or everything allowed marks setup done. After opening, only the user moves or closes it.
+  // Onboarding opens once on new installs without saved sessions or existing overlays.
   useEffect(() => {
     if (localStorage.getItem(ONBOARDING_DONE_KEY) === "true") return;
     const hadSessions = sessionsRef.current.length > 0;
-    if (hadSessions && localStorage.getItem(NOTIFICATIONS_KEY) !== null) {
-      finishOnboarding();
-      return;
-    }
+    if (hadSessions && localStorage.getItem(NOTIFICATIONS_KEY) !== null) return finishOnboarding();
     let cancelled = false;
     void refreshPermissions()
       .then((next) => {
         if (cancelled || !next || localStorage.getItem(ONBOARDING_DONE_KEY) === "true") return;
-        const step = nextPermission(next);
-        if (!step || hadSessions) finishOnboarding();
+        if (hadSessions || (next.fullDiskAccess && next.notifications === "authorized")) finishOnboarding();
         else if (
           !document.querySelector(
             '[data-slot="dialog-content"], [data-slot="context-menu-content"], [data-slot="dropdown-menu-content"]',
           )
         )
-          setOnboardingStep(step);
+          setOnboarding(true);
       })
       .catch(() => {});
     return () => {
       cancelled = true;
     };
   }, [refreshPermissions, finishOnboarding]);
-
-  // Permissions change in System Settings, so read them again when returning to Lite while onboarding or Settings is open.
   useEffect(() => {
-    if (!onboarding && settingsOpen !== true) return;
-    const read = () => {
-      if (document.visibilityState === "visible") void refreshPermissions().catch(() => {});
-    };
+    if ((!onboarding && settingsOpen !== true) || !permissions) return;
+    const read = () => document.visibilityState === "visible" && void refreshPermissions().catch(() => {});
     window.addEventListener("focus", read);
     document.addEventListener("visibilitychange", read);
     return () => {
       window.removeEventListener("focus", read);
       document.removeEventListener("visibilitychange", read);
     };
-  }, [onboarding, settingsOpen, refreshPermissions]);
+  }, [onboarding, settingsOpen, permissions, refreshPermissions]);
 
   const changeKeepAwake = useCallback((enabled: boolean) => {
     localStorage.setItem(KEEP_AWAKE_KEY, String(enabled));
@@ -3492,15 +3469,6 @@ function App() {
     }
   }
 
-  const refreshPermissionsVoid = useCallback(async () => {
-    await refreshPermissions();
-  }, [refreshPermissions]);
-
-  const closeSettings = () => {
-    setSettingsOpen(false);
-    setSettingsTab(undefined);
-  };
-
   function changeUpdateOpen(open: boolean) {
     if (!open && (updateStatus === "checking" || updateStatus === "installing")) return;
     setUpdateOpen(open);
@@ -3509,15 +3477,13 @@ function App() {
 
   return (
     <TooltipProvider>
-      {/* Onboarding sits beside the workspace context menu so shortcuts and menus stay isolated to the workspace. */}
       {onboarding && permissions ? (
         <Suspense fallback={<div className="fixed inset-0 z-40 bg-background" />}>
           <PermissionOnboarding
             permissions={permissions}
-            step={onboardingStep}
-            onStepChange={setOnboardingStep}
+            theme={theme}
             onRequest={requestPermission}
-            onRefresh={refreshPermissionsVoid}
+            onRefresh={refreshPermissions}
             onFinish={finishOnboarding}
           />
         </Suspense>
@@ -4549,18 +4515,19 @@ function App() {
               <SettingsDialog
                 tab={settingsTab}
                 onOpenChange={(open) => {
-                  if (open) setSettingsOpen(true);
-                  else closeSettings();
+                  setSettingsOpen(open);
+                  if (!open) setSettingsTab(undefined);
                 }}
                 onSignIn={signIn}
                 notifications={notifications}
                 onNotificationsChange={changeNotifications}
                 permissions={permissions}
                 onRequestPermission={requestPermission}
-                onRefreshPermissions={refreshPermissionsVoid}
+                onRefreshPermissions={refreshPermissions}
                 onOpenOnboarding={() => {
-                  closeSettings();
-                  setOnboardingStep((permissions && nextPermission(permissions)) || "fullDiskAccess");
+                  setSettingsOpen(false);
+                  setSettingsTab(undefined);
+                  setOnboarding(true);
                 }}
                 keepAwake={keepAwake}
                 onKeepAwakeChange={changeKeepAwake}

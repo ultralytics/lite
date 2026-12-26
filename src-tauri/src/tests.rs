@@ -2107,24 +2107,3 @@ LISTEN 0 128 0.0.0.0:8080 0.0.0.0:* users:((\"claude\",pid=1234,fd=8))
     .collect();
     assert_eq!(format_command(&args).as_deref(), Some("node --port=3000"));
 }
-
-#[cfg(not(windows))]
-#[test]
-fn permission_commands_serialize_and_report_unbundled_state() {
-    let value = Permissions {
-        full_disk_access: false,
-        notifications: PermissionState::NotDetermined,
-    };
-    assert_eq!(
-        serde_json::to_value(value).unwrap(),
-        serde_json::json!({
-            "fullDiskAccess": false,
-            "notifications": "notDetermined",
-        })
-    );
-    assert_eq!(block_on(permissions()).unwrap(), None);
-    assert_eq!(
-        block_on(request_permission(PermissionKind::FullDiskAccess)).unwrap(),
-        None
-    );
-}

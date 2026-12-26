@@ -197,26 +197,11 @@ fn macos_app_bundle() -> bool {
         })
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-enum PermissionKind {
-    FullDiskAccess,
-    Notifications,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-enum PermissionState {
-    NotDetermined,
-    Authorized,
-    Denied,
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct Permissions {
     full_disk_access: bool,
-    notifications: PermissionState,
+    notifications: &'static str,
 }
 
 #[tauri::command]
@@ -225,51 +210,36 @@ fn notification_session(pending: State<'_, PendingNotification>) -> Option<Strin
 }
 
 #[cfg(target_os = "macos")]
-fn full_disk_access_granted() -> bool {
-    fs::File::open("/Library/Application Support/com.apple.TCC/TCC.db").is_ok()
-}
-
-#[cfg(target_os = "macos")]
-fn start_notification_permission_query() -> std::sync::mpsc::Receiver<PermissionState> {
+#[tauri::command]
+async fn permissions() -> Result<Option<Permissions>, String> {
     use objc2_user_notifications::{
         UNAuthorizationStatus, UNNotificationSettings, UNUserNotificationCenter,
     };
 
+    if !macos_app_bundle() {
+        return Ok(None);
+    }
     let (sender, receiver) = std::sync::mpsc::channel();
     UNUserNotificationCenter::currentNotificationCenter()
         .getNotificationSettingsWithCompletionHandler(&block2::RcBlock::new(
             move |settings: std::ptr::NonNull<UNNotificationSettings>| {
                 // SAFETY: UserNotifications passes a valid settings object for the callback lifetime.
-                let status = unsafe { settings.as_ref() }.authorizationStatus();
-                let state = match status {
+                let state = match unsafe { settings.as_ref() }.authorizationStatus() {
                     UNAuthorizationStatus::Authorized
                     | UNAuthorizationStatus::Provisional
-                    | UNAuthorizationStatus::Ephemeral => PermissionState::Authorized,
-                    UNAuthorizationStatus::Denied => PermissionState::Denied,
-                    _ => PermissionState::NotDetermined,
+                    | UNAuthorizationStatus::Ephemeral => "authorized",
+                    UNAuthorizationStatus::Denied => "denied",
+                    _ => "notDetermined",
                 };
                 let _ = sender.send(state);
             },
         ));
-    receiver
-}
-
-#[cfg(target_os = "macos")]
-const NOTIFICATION_SETTINGS_TIMEOUT: Duration = Duration::from_secs(5);
-
-#[cfg(target_os = "macos")]
-#[tauri::command]
-async fn permissions() -> Result<Option<Permissions>, String> {
-    if !macos_app_bundle() {
-        return Ok(None);
-    }
-    let receiver = start_notification_permission_query();
     let (full_disk_access, notifications) = tauri::async_runtime::spawn_blocking(move || {
-        let full_disk_access = full_disk_access_granted();
+        let fda = fs::File::open("/Library/Application Support/com.apple.TCC/TCC.db").is_ok();
         let notifications = receiver
-            .recv_timeout(NOTIFICATION_SETTINGS_TIMEOUT)
+            .recv_timeout(Duration::from_secs(5))
             .map_err(|error| error.to_string())?;
-        Ok::<_, String>((full_disk_access, notifications))
+        Ok::<_, String>((fda, notifications))
     })
     .await
     .map_err(|error| error.to_string())??;
@@ -287,20 +257,20 @@ async fn permissions() -> Result<Option<Permissions>, String> {
 
 #[cfg(target_os = "macos")]
 #[tauri::command]
-async fn request_permission(kind: PermissionKind) -> Result<Option<Permissions>, String> {
+async fn request_permission(kind: String) -> Result<Option<Permissions>, String> {
     use objc2_user_notifications::{UNAuthorizationOptions, UNUserNotificationCenter};
 
     let Some(current) = permissions().await? else {
         return Ok(None);
     };
-    let settings_url = match (kind, current.notifications) {
-        (PermissionKind::FullDiskAccess, _) if !current.full_disk_access => {
+    let url = match (kind.as_str(), current.notifications) {
+        ("fullDiskAccess", _) if !current.full_disk_access => {
             Some("x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles")
         }
-        (PermissionKind::Notifications, PermissionState::Denied) => {
+        ("notifications", "denied") => {
             Some("x-apple.systempreferences:com.apple.Notifications-Settings.extension")
         }
-        (PermissionKind::Notifications, PermissionState::NotDetermined) => {
+        ("notifications", "notDetermined") => {
             let (sender, receiver) = std::sync::mpsc::channel();
             UNUserNotificationCenter::currentNotificationCenter()
                 .requestAuthorizationWithOptions_completionHandler(
@@ -309,7 +279,7 @@ async fn request_permission(kind: PermissionKind) -> Result<Option<Permissions>,
                         let _ = sender.send(());
                     }),
                 );
-            let _ = tauri::async_runtime::spawn_blocking(move || receiver.recv())
+            tauri::async_runtime::spawn_blocking(move || receiver.recv())
                 .await
                 .map_err(|error| error.to_string())?
                 .map_err(|error| error.to_string())?;
@@ -317,7 +287,7 @@ async fn request_permission(kind: PermissionKind) -> Result<Option<Permissions>,
         }
         _ => None,
     };
-    if let Some(url) = settings_url {
+    if let Some(url) = url {
         tauri::async_runtime::spawn_blocking(move || open_external(url))
             .await
             .map_err(|error| error.to_string())??;
@@ -327,7 +297,7 @@ async fn request_permission(kind: PermissionKind) -> Result<Option<Permissions>,
 
 #[cfg(not(target_os = "macos"))]
 #[tauri::command]
-async fn request_permission(kind: PermissionKind) -> Result<Option<Permissions>, String> {
+async fn request_permission(kind: String) -> Result<Option<Permissions>, String> {
     let _ = kind;
     Ok(None)
 }
