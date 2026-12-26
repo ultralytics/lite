@@ -202,9 +202,8 @@ export function MarkdownPreview({
           },
           code({ className, children, ...props }) {
             const language = /language-([\w-]+)/.exec(className ?? "")?.[1];
-            const source = String(children).replace(/\n$/, "");
             return language ? (
-              <HighlightedCode source={source} language={language} />
+              <HighlightedCode source={String(children ?? "").replace(/\n$/, "")} language={language} />
             ) : (
               <code {...props}>{children}</code>
             );
