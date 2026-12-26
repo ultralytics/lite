@@ -6,7 +6,7 @@ import { useState } from "react";
 import { UltralyticsLogomark } from "@/brand-icons";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import { cn } from "@/lib/utils";
+import { cn, including, without } from "@/lib/utils";
 import type { Theme } from "@/theme";
 import type { PermissionKind, Permissions } from "@/types";
 
@@ -79,7 +79,7 @@ type Props = {
 
 export function PermissionOnboarding({ permissions, theme, onRequest, onFinish }: Props) {
   const [opened, setOpened] = useState<PermissionKind | null>(null);
-  const [busy, setBusy] = useState(false);
+  const [busy, setBusy] = useState(() => new Set<string>());
   const [error, setError] = useState("");
   const denied = permissions.notifications === "denied";
   const allowed = { ...permissions, notifications: permissions.notifications === "authorized" };
@@ -89,14 +89,14 @@ export function PermissionOnboarding({ permissions, theme, onRequest, onFinish }
 
   async function request(kind: PermissionKind) {
     setError("");
-    setBusy(true);
+    setBusy((current) => including(current, kind));
     try {
       await onRequest(kind);
       if (kind === "fullDiskAccess" || denied) setOpened(kind);
     } catch (reason) {
       setError(String(reason));
     } finally {
-      setBusy(false);
+      setBusy((current) => without(current, kind));
     }
   }
 
@@ -136,7 +136,7 @@ export function PermissionOnboarding({ permissions, theme, onRequest, onFinish }
                   size="sm"
                   variant={ready ? "outline" : "default"}
                   className="mt-auto w-full"
-                  disabled={ready || busy}
+                  disabled={ready || busy.has(kind)}
                   onClick={() => void request(kind)}
                 >
                   {ready ? "Allowed" : actions[kind]}
