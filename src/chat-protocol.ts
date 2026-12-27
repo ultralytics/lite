@@ -279,12 +279,10 @@ function claude({ emit, write }: Connection): ChatDriver {
         reasoningEffort: (effortLevel) => request("apply_flag_settings", { settings: { effortLevel } }),
         permissionMode: (mode) => request("set_permission_mode", { mode }),
       });
-      const content = images.map(
-        ({ mimeType, src }): Json => ({
-          type: "image",
-          source: { type: "base64", media_type: mimeType, data: base64(src) },
-        }),
-      );
+      const content = images.map(({ mimeType, src }): Json => ({
+        type: "image",
+        source: { type: "base64", media_type: mimeType, data: base64(src) },
+      }));
       if (text) content.push({ type: "text", text });
       write({ type: "user", message: { role: "user", content } });
     },
@@ -367,7 +365,7 @@ function codex({ cwd, emit, write }: Connection): ChatDriver {
       };
       // One turn at a time, since each can carry images and arrives on a single line
       const turns: Json[] = [];
-      for (let cursor: Json = resumeId && null; cursor !== undefined && turns.length < MAX_TURNS; ) {
+      for (let cursor: Json = resumeId && null; cursor !== undefined && turns.length < MAX_TURNS;) {
         const page = { threadId, cursor, limit: 1, sortDirection: "desc", itemsView: "full" };
         const { data, nextCursor } = await request("thread/turns/list", page);
         turns.unshift(...data);

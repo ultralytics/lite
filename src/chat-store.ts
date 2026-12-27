@@ -196,7 +196,7 @@ export function connectChat(session: Session, resume: boolean, hooks: ChatHooks)
       const [rest, ...more] = decoder.decode(data, { stream: true }).split("\n");
       const lines = [line + rest, ...more];
       line = lines.pop() ?? "";
-      // One message Lite misreads must not take the rest of this output, or its acknowledgement, with it
+      // One message Lite misreads must not take the rest of this output, or its acknowledgment, with it
       for (const text of lines)
         try {
           if (text.startsWith("{")) driver.receive(JSON.parse(text));
