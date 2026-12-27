@@ -127,6 +127,7 @@ const ChatRow = memo(function ChatRow({
             // Links resolve against a file's folder, and the trailing slash makes that the session's own
             path={`${cwd}/`}
             onOpenPath={openPath}
+            linkImages
           />
         </Suspense>
       );
@@ -187,6 +188,7 @@ const ChatRow = memo(function ChatRow({
             alt="From the agent"
             path={`${cwd}/`}
             rootId={rootId}
+            linkImages
             className="max-h-96 max-w-full self-start rounded-lg"
           />
         </Suspense>
@@ -565,11 +567,15 @@ function ChatComposer({
 export const ChatView = memo(function ChatView({
   session,
   active,
+  trusted,
+  onTrust,
   onOpenFile,
   ...handlers
 }: ChatHandlers & {
   session: Session;
   active: boolean;
+  trusted: boolean;
+  onTrust: () => void;
   onOpenFile: (file: { path: string; line?: number }) => void;
 }) {
   const { id: sessionId, rootId, cwd } = session;
@@ -617,9 +623,14 @@ export const ChatView = memo(function ChatView({
                 <EmptyMedia variant="icon">
                   <ProviderIcon agent={session.agent} provider={session.provider} className="size-5" />
                 </EmptyMedia>
-                <EmptyTitle>{folderName(cwd) || session.name}</EmptyTitle>
-                <EmptyDescription>Describe a change or ask about this folder</EmptyDescription>
+                <EmptyTitle>{trusted ? folderName(cwd) || session.name : "Trust this folder?"}</EmptyTitle>
+                <EmptyDescription className="wrap-anywhere">
+                  {trusted
+                    ? "Describe a change or ask about this folder"
+                    : `Agents can run hooks and other code from ${cwd} as soon as they start.`}
+                </EmptyDescription>
               </EmptyHeader>
+              {trusted ? null : <Button onClick={onTrust}>Trust and start</Button>}
             </Empty>
           )}
           {items.map((item) => (
@@ -644,7 +655,9 @@ export const ChatView = memo(function ChatView({
           ) : null}
         </div>
       </ScrollArea>
-      <ChatComposer session={session} active={active} chat={chat} onSend={pinToBottom} {...handlers} />
+      {trusted ? (
+        <ChatComposer session={session} active={active} chat={chat} onSend={pinToBottom} {...handlers} />
+      ) : null}
     </section>
   );
 });

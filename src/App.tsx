@@ -172,6 +172,7 @@ const WORKING_KEY = "lite.working.v1";
 const SESSION_VIEW_KEY = "lite.sessionView.v1";
 const REMOTE_SSH_KEY = "lite.remoteSsh.v1";
 const DEFAULT_UI_MODE_KEY = "lite.uiMode.v1";
+const TRUSTED_FOLDERS_KEY = "lite.trustedFolders.v1";
 type SessionGrouping = "none" | "repository" | "directory" | "state";
 type SessionSort = "newest" | "oldest" | "name-asc" | "name-desc" | "manual";
 type SessionView = { grouping: SessionGrouping; sort: SessionSort; activity: boolean };
@@ -1042,6 +1043,11 @@ function loadRecentFolders(sessions: Session[]): string[] {
   // Before Lite kept this list, the folders of the open sessions were the ones it knew.
   return stored ? JSON.parse(stored) : sessions.reduceRight(rememberFolder, []);
 }
+
+// Over pipes a CLI skips its own trust question and runs the folder's hooks, so a chat waits for Lite's. A
+// worktree Lite made counts as its repository.
+const trustFolder = (session: Session) => (session.worktree && session.repo) || session.cwd;
+const trustedFolders = (): string[] => JSON.parse(localStorage.getItem(TRUSTED_FOLDERS_KEY) ?? "[]");
 
 function loadWorking(): Set<string> {
   try {
@@ -2635,6 +2641,10 @@ function App() {
       recoveryFailures.current.delete(session.id);
       const runId = crypto.randomUUID();
       const chat = isChatSession(session);
+      if (chat && !trustedFolders().includes(trustFolder(session))) {
+        setStartingIds((current) => without(current, session.id));
+        return false;
+      }
       // Let the terminal measure its pane before the child draws its first prompt.
       const fitted = new Promise<ITerminalDimensions>((fit) => runs.current.set(session.id, { id: runId, fit }));
       setStartingIds((current) => new Set(current).add(session.id));
@@ -3949,6 +3959,14 @@ function App() {
                                     session={session}
                                     active={active}
                                     starting={startingIds.has(session.id)}
+                                    trusted={trustedFolders().includes(trustFolder(session))}
+                                    onTrust={() => {
+                                      localStorage.setItem(
+                                        TRUSTED_FOLDERS_KEY,
+                                        JSON.stringify([...trustedFolders(), trustFolder(session)]),
+                                      );
+                                      void resumeSession(session);
+                                    }}
                                     onResume={() => void launch(session, true)}
                                     onOpenFile={setFileRequest}
                                     onSwitchProvider={(agent, provider) =>

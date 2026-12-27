@@ -100,13 +100,15 @@ function updateChat(sessionId: string, change: Partial<Chat>) {
         item.kind === "approval" && !item.decision ? { ...item, decision: "expired" as const } : item,
       );
   chats.set(sessionId, { ...next, items: bounded(items) });
-  // Text streams faster than the screen refreshes, and each redraw parses the whole message again
+  // Each redraw parses the whole message again, which takes longer than a frame once it is long. A hidden window
+  // gets no frame, so it draws once when it is back.
   if (drawing.has(sessionId)) return;
   drawing.add(sessionId);
-  requestAnimationFrame(() => {
+  const draw = () => {
     drawing.delete(sessionId);
     for (const listener of listeners.get(sessionId) ?? []) listener();
-  });
+  };
+  setTimeout(() => requestAnimationFrame(draw), 100);
 }
 
 function push(sessionId: string, content: ChatContent, change?: Partial<Chat>) {

@@ -1051,6 +1051,10 @@ describe("app", () => {
     await click(button("New session"));
     await click(byText("Local"));
     await click(await enabled("Start Claude Code"));
+    // The CLI would run the folder's hooks as it starts, so it waits for the answer
+    const trust = await waitFor(() => byText("Trust and start"), "the trust question");
+    expect(calls.slice(from).map(([cmd]) => cmd)).not.toContain("spawn_session");
+    await click(trust);
     expect(await recorded("spawn_session", from)).toMatchObject({ launch: { agent: "claude", chat: true } });
     await ready();
     const input = pane()?.querySelector("textarea") as HTMLTextAreaElement;
@@ -1084,8 +1088,10 @@ describe("app", () => {
     await shows("Bash: ls");
     await click(await waitFor(() => byText("Allow"), "the approval"));
     await heard(from, '"request_id":"ask","subtype":"success","response":{"behavior":"allow"');
-    await say(delta({ type: "text_delta", text: "Looks good" }), { type: "result", is_error: false });
-    await shows("Looks good");
+    const reply = "Looks good ![chart](https:/example.com/a.png)";
+    await say(delta({ type: "text_delta", text: reply }), { type: "result", is_error: false });
+    await shows("Looks good chart");
+    expect(pane()?.querySelector('img[src^="https:"]')).toBeNull();
     await waitFor(() => button("Send message"), "the turn to end");
 
     // A turn that ends without an answer takes its question with it
