@@ -69,7 +69,7 @@ const CARDS = [
   [
     "fullDiskAccess",
     "Full Disk Access",
-    "Read Desktop, Documents, and Downloads without prompts.",
+    "Let Lite and its agents read all your files, Mail and Messages included, without prompts.",
     "var(--color-slate-500)",
     fullDiskScene,
   ],

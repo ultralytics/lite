@@ -879,7 +879,7 @@ describe("app", () => {
     expect(await recorded("request_permission", from)).toEqual({ kind: "fullDiskAccess" });
     permit(true, "authorized");
     await refocus();
-    await waitFor(() => settings().includes("Allowed") && !byText("Set up…"), "both permissions");
+    await waitFor(() => settings().includes("Allowed"), "both permissions");
 
     let finish: (error: Error) => void = () => {};
     ipc.check_update = () => ({
@@ -1048,51 +1048,32 @@ describe("app", () => {
     expect(calls.slice(from).filter(([cmd]) => cmd === "delete_session_data").length).toBe(stopped);
   });
 
-  test("onboarding shows both permissions on one page and finishes cleanly", async () => {
-    permit(false, "notDetermined");
-    await press(",", "Comma", mod);
-    await click(await waitFor(() => byText("Set up…"), "the setup button"));
-    await waitFor(onboarding, "onboarding to mount");
-    expect(onboarding()?.textContent).toContain("Full Disk Access");
-    expect(onboarding()?.textContent).toContain("Notifications");
-    ipc.request_permission = () => permit(false, "notDetermined");
-    await click(byText("Enable Full Disk Access"));
-    await waitFor(
-      () =>
-        onboarding()?.textContent?.includes(
-          "Open Full Disk Access in System Settings, turn on Lite (or add with +), then reopen if prompted.",
-        ),
-      "the Settings hint",
-    );
-    permit(true, "notDetermined");
-    await refocus();
-    await waitFor(
-      () => byText("Continue") && !onboarding()?.textContent?.includes("Open Full Disk Access in System Settings"),
-      "Full Disk Access grant on refocus",
-    );
-    ipc.request_permission = () => permit(true, "authorized");
-    await click(byText("Allow"));
-    await click(await waitFor(() => byText("Get Started"), "Get Started"));
-    expect(onboarding()).toBeNull();
-    expect(localStorage.getItem("lite.notifications")).toBe("true");
-  });
-
-  test("onboarding opens on a new install only, and Escape puts it off", async () => {
+  test("onboarding opens on a new install only, and Escape or both grants finish it", async () => {
     const saved = { ...localStorage };
     const host = document.createElement("div");
     document.body.appendChild(host);
-    permit(false, "notDetermined");
     try {
-      for (const stored of ["true", null]) {
+      for (const [stored, grant] of [[null], [null, true], ["true"]] as const) {
+        permit(false, "notDetermined");
         localStorage.clear();
         if (stored) localStorage.setItem("lite.notifications", stored);
         const from = calls.length;
         const root = createRoot(host);
         root.render(<App />);
         await recorded("startup_ready", from);
-        await settle(50);
-        expect(!onboarding()).toBe(stored !== null);
-        if (!stored) await press("Escape", "Escape");
+        if (stored) await settle(50);
+        else await waitFor(onboarding, "onboarding to open");
+        if (grant) {
+          ipc.request_permission = () => null;
+          await click(byText("Enable Full Disk Access"));
+          await waitFor(() => onboarding()?.textContent?.includes("turn on Lite"), "the Settings hint");
+          permit(true, "notDetermined");
+          await refocus();
+          await waitFor(() => byText("Continue"), "Full Disk Access grant on refocus");
+          ipc.request_permission = () => permit(true, "authorized");
+          await click(byText("Allow"));
+          await click(await waitFor(() => byText("Get Started"), "Get Started"));
+        } else if (!stored) await press("Escape", "Escape");
         expect(onboarding()).toBeNull();
         expect(localStorage.getItem("lite.notifications")).toBe("true");
         root.unmount();

@@ -227,7 +227,6 @@ export function SettingsDialog({
   permissions,
   onRequestPermission,
   onRefreshPermissions,
-  onOpenOnboarding,
   keepAwake,
   onKeepAwakeChange,
   remoteSsh,
@@ -254,7 +253,6 @@ export function SettingsDialog({
   permissions: Permissions | null;
   onRequestPermission: (kind: PermissionKind) => Promise<void>;
   onRefreshPermissions: () => Promise<unknown>;
-  onOpenOnboarding: () => void;
   keepAwake: boolean;
   onKeepAwakeChange: (enabled: boolean) => void;
   remoteSsh: boolean;
@@ -477,19 +475,10 @@ export function SettingsDialog({
                 </Setting>
               </Section>
               {permissions ? (
-                <Section
-                  title="Permissions"
-                  action={
-                    !(permissions.fullDiskAccess && notificationsAllowed) ? (
-                      <Button variant="ghost" size="sm" onClick={onOpenOnboarding}>
-                        Set up…
-                      </Button>
-                    ) : null
-                  }
-                >
+                <Section title="Permissions">
                   <Setting
                     title="Full Disk Access"
-                    description="Let agents and the file browser read protected folders without prompts."
+                    description="Let Lite and its agents read all your files, Mail and Messages included, without prompts."
                   >
                     {permissions.fullDiskAccess ? (
                       <span className="flex h-7 items-center gap-1.5 text-sm text-muted-foreground">

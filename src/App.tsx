@@ -2599,18 +2599,21 @@ function App() {
     saveNotifications(notificationsRef.current);
     setOnboarding(false);
   }, [saveNotifications]);
-  // Onboarding opens on installs that have never settled notifications and have no session to interrupt.
+  // Onboarding opens on installs that have never settled notifications. One with sessions to interrupt gets only the
+  // macOS notification prompt.
   useEffect(() => {
     if (localStorage.getItem(NOTIFICATIONS_KEY) !== null) return;
     void refreshPermissions()
       .then((next) => {
         if (!next) return;
+        if (sessionsRef.current.length && next.notifications === "notDetermined")
+          return requestPermission("notifications");
         if (sessionsRef.current.length || (next.fullDiskAccess && next.notifications === "authorized"))
           finishOnboarding();
         else setOnboarding(true);
       })
       .catch(() => {});
-  }, [refreshPermissions, finishOnboarding]);
+  }, [refreshPermissions, requestPermission, finishOnboarding]);
   useEffect(() => {
     if (!onboarding && settingsOpen !== true) return;
     const read = () => void refreshPermissions().catch(() => {});
@@ -4485,11 +4488,6 @@ function App() {
             permissions={permissions}
             onRequestPermission={requestPermission}
             onRefreshPermissions={refreshPermissions}
-            onOpenOnboarding={() => {
-              setSettingsOpen(false);
-              setSettingsTab(undefined);
-              setOnboarding(true);
-            }}
             keepAwake={keepAwake}
             onKeepAwakeChange={changeKeepAwake}
             remoteSsh={remoteSsh}
