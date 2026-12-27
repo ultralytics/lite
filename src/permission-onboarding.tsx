@@ -11,14 +11,9 @@ import { Switch } from "@/components/ui/switch";
 import { cn, including, without } from "@/lib/utils";
 import type { PermissionKind, Permissions } from "@/types";
 
-// One theme color, tinted into the background under three soft glows, reads as a blurred photo without the cost of a
-// blur filter.
-const wash = (color: string) => {
-  const tint = (percent: number) => `color-mix(in oklab, ${color} ${percent}%, var(--background))`;
-  return `radial-gradient(circle 170px at 18% 85%, ${tint(30)}, transparent),
-  radial-gradient(circle 160px at 90% 12%, ${tint(40)}, transparent),
-  radial-gradient(circle 110px at 52% 45%, ${tint(24)}, transparent), linear-gradient(135deg, ${tint(12)}, ${tint(20)})`;
-};
+// One theme color tinted into the background. Radial glows over it speckle in WebKit.
+const wash = (color: string) =>
+  `linear-gradient(135deg, color-mix(in oklab, ${color} 12%, var(--background)), color-mix(in oklab, ${color} 32%, var(--background)))`;
 const PANEL = "rounded-xl border border-border/80 bg-popover/95 text-popover-foreground shadow-lg";
 
 // The macOS privacy list. Lite's switch turns on once access is allowed.
