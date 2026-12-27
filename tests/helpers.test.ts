@@ -81,7 +81,7 @@ describe("chat protocols", () => {
     await driver.start();
     expect(written.at(-1)).toMatchObject({ method: "thread/start", params: { config: { model: "gpt-6" } } });
     expect(events.at(-1)).toMatchObject({ type: "ready", current: { model: "gpt-6", permissionMode: "auto" } });
-    expect(driver.send("hi", [], {})).rejects.toBe("usage limit");
+    expect(driver.send("hi", [], { permissionMode: undefined })).rejects.toBe("usage limit");
     expect(written.at(-1)).toMatchObject({ params: { approvalsReviewer: "auto_review", sandboxPolicy: undefined } });
     refused = false;
     void driver.send("hi", [], { permissionMode: "read-only" });

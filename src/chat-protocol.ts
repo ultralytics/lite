@@ -371,7 +371,7 @@ function codex({ cwd, emit, write }: Connection): ChatDriver {
         permissionMode:
           mode === "workspace-write" &&
           opened.modelProvider === "openai" &&
-          settings.config?.approvals_reviewer !== "user"
+          (config?.approvals_reviewer ?? settings.config?.approvals_reviewer) !== "user"
             ? "auto"
             : mode,
       };
@@ -437,23 +437,23 @@ function codex({ cwd, emit, write }: Connection): ChatDriver {
       }
     },
     async send(text, images, options) {
-      const next = { ...current, ...options };
-      const policy = CODEX_MODES.find((item) => item.id === next.permissionMode);
+      // A mode other than Auto that nobody picked is the configuration's, which already applies
+      const mode = options.permissionMode ?? (current.permissionMode === "auto" ? "auto" : undefined);
+      const policy = CODEX_MODES.find((item) => item.id === mode);
       const input: Json[] = images.map(({ src }) => ({ type: "image", url: src }));
       if (text) input.push({ type: "text", text });
       turn = request("turn/start", {
         threadId,
         input,
         summary: "auto",
-        model: next.model,
-        effort: next.reasoningEffort,
+        model: options.model,
+        effort: options.reasoningEffort,
         approvalPolicy: policy?.approval,
         approvalsReviewer: policy?.reviewer,
         // The same sandbox keeps the writable folders and network access of the user's configuration
         sandboxPolicy: policy && policy.sandbox !== sandbox ? { type: policy.sandbox } : undefined,
       });
       await turn;
-      current = next;
       sandbox = policy?.sandbox ?? sandbox;
     },
     // A turn is named by the response that starts it, so stopping one waits for its name.
