@@ -6,6 +6,8 @@ import { useState } from "react";
 import { UltralyticsLogomark } from "@/brand-icons";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { Dialog, DialogContent, DialogDescription, DialogTitle } from "@/components/ui/dialog";
+import { Switch } from "@/components/ui/switch";
 import { cn, including, without } from "@/lib/utils";
 import type { Theme } from "@/theme";
 import type { PermissionKind, Permissions } from "@/types";
@@ -27,8 +29,8 @@ const BACKDROPS: Record<PermissionKind, Record<Theme, string>> = {
 };
 const PANEL = "rounded-xl border border-border/80 bg-popover/95 text-popover-foreground shadow-lg";
 
-// The macOS privacy list. Lite's switch turns on when the preview around it is marked ready.
-const fullDiskScene = (
+// The macOS privacy list. Lite's switch turns on once access is allowed.
+const fullDiskScene = (ready: boolean) => (
   <div className={cn(PANEL, "relative mx-auto mt-11 w-[200px] p-3")}>
     <div className="absolute -top-[18px] -right-3.5 flex -space-x-1.5">
       <Folder className={cn(PANEL, "size-[30px] rounded-lg p-1.5 text-muted-foreground shadow-md")} />
@@ -38,13 +40,13 @@ const fullDiskScene = (
     <div className="mt-2.5 flex h-9 items-center gap-2 rounded-lg bg-muted px-2.5">
       <UltralyticsLogomark className="size-4" />
       <span className="flex-1 text-[10.5px] font-medium">Lite</span>
-      <span className="flex h-3.5 w-6 rounded-full bg-foreground/20 p-[1.5px] transition-colors duration-300 before:size-[11px] before:rounded-full before:bg-white before:shadow-sm before:transition-[translate] before:duration-300 group-data-[ready=true]:bg-success group-data-[ready=true]:before:translate-x-2.5 motion-reduce:transition-none motion-reduce:before:transition-none" />
+      <Switch size="sm" checked={ready} className="data-checked:bg-success" />
     </div>
   </div>
 );
 
-// The banner macOS drops in under the menu bar, with a green dot when the preview is marked ready.
-const notificationsScene = (
+// The banner macOS drops in under the menu bar, with a green dot once alerts are allowed.
+const notificationsScene = (ready: boolean) => (
   <>
     <div className="flex h-[18px] items-center justify-end gap-2 bg-background/45 px-2.5 text-[8.5px] font-medium">
       <Wifi className="size-2.5" />
@@ -52,8 +54,14 @@ const notificationsScene = (
       Thu 10:42
     </div>
     <div className={cn(PANEL, "mx-auto mt-10 flex w-[240px] items-center gap-2.5 p-2.5")}>
-      <span className="relative flex size-8 shrink-0 items-center justify-center rounded-lg border border-border/80 bg-background after:absolute after:-top-1 after:-right-1 after:size-2.5 after:rounded-full after:border-2 after:border-popover after:bg-success after:opacity-0 after:transition-opacity after:duration-300 group-data-[ready=true]:after:opacity-100 motion-reduce:after:transition-none">
+      <span className="relative flex size-8 shrink-0 items-center justify-center rounded-lg border border-border/80 bg-background">
         <UltralyticsLogomark className="size-[18px]" />
+        <span
+          className={cn(
+            "absolute -top-1 -right-1 size-2.5 rounded-full border-2 border-popover bg-success transition-opacity duration-300 motion-reduce:transition-none",
+            !ready && "opacity-0",
+          )}
+        />
       </span>
       <div className="min-w-0 flex-1 text-[10.5px] leading-[14px]">
         <p className="flex justify-between font-semibold">
@@ -92,7 +100,7 @@ export function PermissionOnboarding({ permissions, theme, onRequest, onFinish }
     setBusy((current) => including(current, kind));
     try {
       await onRequest(kind);
-      if (kind === "fullDiskAccess" || denied) setOpened(kind);
+      setOpened(kind);
     } catch (reason) {
       setError(String(reason));
     } finally {
@@ -101,65 +109,67 @@ export function PermissionOnboarding({ permissions, theme, onRequest, onFinish }
   }
 
   return (
-    <section
-      aria-label="Set up Lite"
-      className="fixed inset-0 z-40 flex flex-col overflow-y-auto bg-background px-6 pt-9 pb-8 text-foreground select-none"
-    >
-      <div data-tauri-drag-region="deep" className="fixed inset-x-0 top-0 z-10 h-9" />
-      <div className="my-auto flex w-full flex-col items-center">
-        <UltralyticsLogomark className="size-9 shrink-0" />
-        <h1 className="mt-3 text-xl font-semibold tracking-tight">Set up Lite</h1>
-        <p className="mt-1 text-center text-[13px] text-muted-foreground">
-          Allow macOS permissions so Lite and your coding agents run uninterrupted.
-        </p>
-        <div className="mt-6 grid w-full max-w-[600px] grid-cols-1 gap-4 sm:grid-cols-2">
-          {CARDS.map(([kind, title, description, scene]) => {
-            const ready = allowed[kind];
-            return (
-              <div key={kind} data-ready={ready} className="group flex flex-col rounded-2xl border bg-card/50 p-3.5">
-                <div
-                  aria-hidden="true"
-                  className="relative h-[156px] w-full overflow-hidden rounded-xl border border-border/80"
-                  style={{ background: BACKDROPS[kind][theme] }}
-                >
-                  {scene}
+    <Dialog open onOpenChange={onFinish}>
+      <DialogContent
+        showCloseButton={false}
+        className="inset-0 h-dvh max-h-none w-full translate-none overflow-y-auto rounded-none bg-background px-6 pt-9 pb-8 text-foreground ring-0 select-none sm:max-w-none"
+      >
+        <div data-tauri-drag-region="deep" className="fixed inset-x-0 top-0 z-10 h-9" />
+        <div className="my-auto flex w-full flex-col items-center">
+          <UltralyticsLogomark className="size-9 shrink-0" />
+          <DialogTitle className="mt-3 pr-0 text-xl font-semibold tracking-tight">Set up Lite</DialogTitle>
+          <DialogDescription className="mt-1 text-center text-[13px]">
+            Allow macOS permissions so Lite and your coding agents run uninterrupted.
+          </DialogDescription>
+          <div className="mt-6 grid w-full max-w-[600px] grid-cols-1 gap-4 sm:grid-cols-2">
+            {CARDS.map(([kind, title, description, scene]) => {
+              const ready = allowed[kind];
+              return (
+                <div key={kind} className="flex flex-col rounded-2xl border bg-card/50 p-3.5">
+                  <div
+                    inert
+                    className="relative h-[156px] w-full overflow-hidden rounded-xl border border-border/80"
+                    style={{ background: BACKDROPS[kind][theme] }}
+                  >
+                    {scene(ready)}
+                  </div>
+                  <div className="mt-3 flex items-center justify-between">
+                    <h2 className="text-sm font-semibold">{title}</h2>
+                    <Badge variant="outline" render={<output />} className={cn(!ready && "[&>svg]:size-2.5!")}>
+                      {ready ? <CircleCheck className="text-success" /> : <Circle className="text-muted-foreground" />}
+                      {ready ? "Allowed" : "Not allowed"}
+                    </Badge>
+                  </div>
+                  <p className="mt-1 mb-3 text-xs text-pretty text-muted-foreground">{description}</p>
+                  <Button
+                    size="sm"
+                    variant={ready ? "outline" : "default"}
+                    className="mt-auto w-full"
+                    disabled={ready || busy.has(kind)}
+                    onClick={() => void request(kind)}
+                  >
+                    {ready ? "Allowed" : actions[kind]}
+                  </Button>
                 </div>
-                <div className="mt-3 flex items-center justify-between">
-                  <h2 className="text-sm font-semibold">{title}</h2>
-                  <Badge variant="outline" render={<output />} className={cn(!ready && "[&>svg]:size-2.5!")}>
-                    {ready ? <CircleCheck className="text-success" /> : <Circle className="text-muted-foreground" />}
-                    {ready ? "Allowed" : "Not allowed"}
-                  </Badge>
-                </div>
-                <p className="mt-1 mb-3 text-xs text-pretty text-muted-foreground">{description}</p>
-                <Button
-                  size="sm"
-                  variant={ready ? "outline" : "default"}
-                  className="mt-auto w-full"
-                  disabled={ready || busy.has(kind)}
-                  onClick={() => void request(kind)}
-                >
-                  {ready ? "Allowed" : actions[kind]}
-                </Button>
-              </div>
-            );
-          })}
+              );
+            })}
+          </div>
+          <p
+            role={error ? "alert" : "status"}
+            className={cn("mt-3 min-h-4 text-center text-xs", error ? "text-destructive" : "text-muted-foreground")}
+          >
+            {error ||
+              (opened && !allowed[opened]
+                ? opened === "fullDiskAccess"
+                  ? "Open Full Disk Access in System Settings, turn on Lite (or add with +), then reopen if prompted."
+                  : "Allow notifications for Lite in System Settings."
+                : null)}
+          </p>
+          <Button variant={done ? "default" : "ghost"} size={done ? "lg" : "sm"} className="mt-3" onClick={onFinish}>
+            {done ? "Get Started" : later}
+          </Button>
         </div>
-        <p
-          role={error ? "alert" : "status"}
-          className={cn("mt-3 min-h-4 text-center text-xs", error ? "text-destructive" : "text-muted-foreground")}
-        >
-          {error ||
-            (opened && !allowed[opened]
-              ? opened === "fullDiskAccess"
-                ? "Open Full Disk Access in System Settings, turn on Lite (or add with +), then reopen if prompted."
-                : "Allow notifications for Lite in System Settings."
-              : null)}
-        </p>
-        <Button variant={done ? "default" : "ghost"} size={done ? "lg" : "sm"} className="mt-3" onClick={onFinish}>
-          {done ? "Get Started" : later}
-        </Button>
-      </div>
-    </section>
+      </DialogContent>
+    </Dialog>
   );
 }

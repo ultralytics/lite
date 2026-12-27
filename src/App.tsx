@@ -341,7 +341,6 @@ const RELEASE_NOTE = {
 } as const;
 
 const NOTIFICATIONS_KEY = "lite.notifications";
-const ONBOARDING_DONE_KEY = "lite.onboarding.v1";
 const KEEP_AWAKE_KEY = "lite.keep-awake";
 const TERMINAL_FONT_FAMILY_KEY = "lite.terminal.fontFamily";
 
@@ -1908,7 +1907,6 @@ function App() {
   const visibleRef = useRef<Session[]>([]);
   const selectedRef = useRef<Session>(undefined);
   const notificationsRef = useRef(notifications);
-  const permissionsRef = useRef(permissions);
   const permissionSeq = useRef(0);
   const closeRef = useRef<(session: Session) => void>(() => {});
   const signInRef = useRef<(target: SignInTarget) => void>(() => {});
@@ -2157,10 +2155,8 @@ function App() {
     return () => window.removeEventListener("focus", readSelected);
   }, [clearAttention]);
 
-  // The shortcuts a terminal app is expected to answer. The terminal keeps every key Lite does not claim, and
-  // onboarding covers everything they act on.
+  // The shortcuts a terminal app is expected to answer. The terminal keeps every key Lite does not claim.
   useEffect(() => {
-    if (onboarding) return;
     // Handle remaps before xterm or the editor consumes the keystroke, including in dialog fields.
     function onEditKeyDown(event: KeyboardEvent) {
       if (!event.ctrlKey && !event.metaKey && !event.altKey) return;
@@ -2238,7 +2234,7 @@ function App() {
       document.removeEventListener("keydown", onEditKeyDown, true);
       document.removeEventListener("keydown", onKeyDown);
     };
-  }, [onboarding, openNewSession, zoomSidebar, zoomInspector]);
+  }, [openNewSession, zoomSidebar, zoomInspector]);
 
   useEffect(() => {
     localStorage.setItem(
@@ -2583,84 +2579,44 @@ function App() {
     setNotifications(enabled);
   }, []);
 
-  const applyPermissions = useCallback(
-    (next: Permissions | null, requested?: PermissionKind) => {
-      const previous = permissionsRef.current;
-      if (requested === "notifications" && next && next.notifications !== "notDetermined")
-        saveNotifications(next.notifications === "authorized");
-      else if (previous && previous.notifications !== "authorized" && next?.notifications === "authorized")
-        saveNotifications(true);
-      if (previous?.fullDiskAccess !== next?.fullDiskAccess || previous?.notifications !== next?.notifications) {
-        permissionsRef.current = next;
-        setPermissions(next);
-      }
-      return next;
-    },
-    [saveNotifications],
-  );
-
-  const refreshPermissions = useCallback(() => {
+  // The latest read wins, whichever order macOS answers in.
+  const refreshPermissions = useCallback(async () => {
     const seq = ++permissionSeq.current;
-    return invoke<Permissions | null>("permissions").then((next) =>
-      seq === permissionSeq.current ? applyPermissions(next) : permissionsRef.current,
-    );
-  }, [applyPermissions]);
+    const next = await invoke<Permissions | null>("permissions");
+    if (seq === permissionSeq.current) setPermissions(next);
+    return next;
+  }, []);
   const requestPermission = useCallback(
     async (kind: PermissionKind) => {
-      const seq = permissionSeq.current;
-      const next = await invoke<Permissions | null>("request_permission", { kind });
-      if (seq === permissionSeq.current || (kind === "notifications" && next?.notifications === "authorized")) {
-        permissionSeq.current += 1;
-        applyPermissions(next, kind);
-      }
+      await invoke("request_permission", { kind });
+      // The setting is what the user wants. What macOS allows is read apart from it.
+      if (kind === "notifications") saveNotifications(true);
+      await refreshPermissions();
     },
-    [applyPermissions],
-  );
-  const changeNotifications = useCallback(
-    async (enabled: boolean) => {
-      if (enabled) await requestPermission("notifications");
-      else saveNotifications(false);
-    },
-    [requestPermission, saveNotifications],
+    [refreshPermissions, saveNotifications],
   );
   const finishOnboarding = useCallback(() => {
-    localStorage.setItem(ONBOARDING_DONE_KEY, "true");
-    if (localStorage.getItem(NOTIFICATIONS_KEY) === null)
-      saveNotifications(permissionsRef.current?.notifications === "authorized");
+    saveNotifications(notificationsRef.current);
     setOnboarding(false);
   }, [saveNotifications]);
-  // Onboarding opens once on new installs without saved sessions or existing overlays.
+  // Onboarding opens on installs that have never settled notifications and have no session to interrupt.
   useEffect(() => {
-    if (localStorage.getItem(ONBOARDING_DONE_KEY) === "true") return;
-    if (localStorage.getItem(NOTIFICATIONS_KEY) !== null) return finishOnboarding();
-    const hadSessions = sessionsRef.current.length > 0;
-    let cancelled = false;
+    if (localStorage.getItem(NOTIFICATIONS_KEY) !== null) return;
     void refreshPermissions()
       .then((next) => {
-        if (cancelled || !next || localStorage.getItem(ONBOARDING_DONE_KEY) === "true") return;
-        if (hadSessions || (next.fullDiskAccess && next.notifications === "authorized")) finishOnboarding();
-        else if (
-          !document.querySelector(
-            '[data-slot="dialog-content"], [data-slot="context-menu-content"], [data-slot="dropdown-menu-content"]',
-          )
-        )
-          setOnboarding(true);
+        if (!next) return;
+        if (sessionsRef.current.length || (next.fullDiskAccess && next.notifications === "authorized"))
+          finishOnboarding();
+        else setOnboarding(true);
       })
       .catch(() => {});
-    return () => {
-      cancelled = true;
-    };
   }, [refreshPermissions, finishOnboarding]);
   useEffect(() => {
-    if ((!onboarding && settingsOpen !== true) || !permissions) return;
-    const read = () => document.visibilityState === "visible" && void refreshPermissions().catch(() => {});
+    if (!onboarding && settingsOpen !== true) return;
+    const read = () => void refreshPermissions().catch(() => {});
     window.addEventListener("focus", read);
-    document.addEventListener("visibilitychange", read);
-    return () => {
-      window.removeEventListener("focus", read);
-      document.removeEventListener("visibilitychange", read);
-    };
-  }, [onboarding, settingsOpen, permissions, refreshPermissions]);
+    return () => window.removeEventListener("focus", read);
+  }, [onboarding, settingsOpen, refreshPermissions]);
 
   const changeKeepAwake = useCallback((enabled: boolean) => {
     localStorage.setItem(KEEP_AWAKE_KEY, String(enabled));
@@ -3487,16 +3443,6 @@ function App() {
 
   return (
     <TooltipProvider>
-      {onboarding && permissions ? (
-        <Suspense fallback={<div className="fixed inset-0 z-40 bg-background" />}>
-          <PermissionOnboarding
-            permissions={permissions}
-            theme={theme}
-            onRequest={requestPermission}
-            onFinish={finishOnboarding}
-          />
-        </Suspense>
-      ) : null}
       <AppContextMenu
         terminalMenu={terminalMenu}
         sessions={sessions}
@@ -3515,11 +3461,7 @@ function App() {
         onRestartAll={restartAllSessions}
         onCloseAll={() => setClosingAll(true)}
       >
-        <div
-          ref={layout}
-          inert={onboarding}
-          className="flex h-screen flex-col overflow-hidden bg-background text-foreground"
-        >
+        <div ref={layout} className="flex h-screen flex-col overflow-hidden bg-background text-foreground">
           {/* The window buttons sit inside this bar on macOS, so it doubles as the title bar and drags the window. */}
           <header
             data-tauri-drag-region="deep"
@@ -4519,6 +4461,16 @@ function App() {
               openRef.current(session);
             }}
           />
+          {onboarding && permissions ? (
+            <Suspense fallback={null}>
+              <PermissionOnboarding
+                permissions={permissions}
+                theme={theme}
+                onRequest={requestPermission}
+                onFinish={finishOnboarding}
+              />
+            </Suspense>
+          ) : null}
           <SettingsDialog
             open={settingsOpen === true}
             tab={settingsTab}
@@ -4528,7 +4480,9 @@ function App() {
             }}
             onSignIn={signIn}
             notifications={notifications}
-            onNotificationsChange={changeNotifications}
+            onNotificationsChange={async (enabled) =>
+              enabled ? requestPermission("notifications") : saveNotifications(false)
+            }
             permissions={permissions}
             onRequestPermission={requestPermission}
             onRefreshPermissions={refreshPermissions}

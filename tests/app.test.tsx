@@ -118,7 +118,7 @@ const refocus = async () => {
   window.dispatchEvent(new Event("focus"));
   await settle();
 };
-const onboarding = (root: ParentNode = document) => root.querySelector('section[aria-label="Set up Lite"]');
+const onboarding = () => (dialog()?.textContent?.includes("Set up Lite") ? dialog() : null);
 
 let shellId = "";
 let claude: Spawn;
@@ -860,7 +860,11 @@ describe("app", () => {
     await toggle("Notifications");
     await waitFor(() => localStorage.getItem("lite.notifications") === "true", "notifications to turn back on");
     await toggle("Notifications");
-    ipc.request_permission = () => permit(false, "denied");
+    // Lite regaining focus while macOS is still asking must not lose the answer
+    ipc.request_permission = async () => {
+      await refocus();
+      permit(false, "denied");
+    };
     await toggle("Notifications");
     await waitFor(() => settings().includes("Blocked in macOS System Settings."), "the refusal");
     from = calls.length;
@@ -868,7 +872,7 @@ describe("app", () => {
     expect(await recorded("request_permission", from)).toEqual({ kind: "notifications" });
     permit(false, "authorized");
     await refocus();
-    await waitFor(() => localStorage.getItem("lite.notifications") === "true", "the grant");
+    await waitFor(() => dialog()?.querySelector('[aria-label="Notifications"][aria-checked="true"]'), "the grant");
     ipc.request_permission = () => permit(false, "authorized");
     from = calls.length;
     await click(byText("Enable Full Disk Access"));
@@ -1048,7 +1052,7 @@ describe("app", () => {
     permit(false, "notDetermined");
     await press(",", "Comma", mod);
     await click(await waitFor(() => byText("Set up…"), "the setup button"));
-    await waitFor(() => !dialog() && onboarding(), "onboarding to mount");
+    await waitFor(onboarding, "onboarding to mount");
     expect(onboarding()?.textContent).toContain("Full Disk Access");
     expect(onboarding()?.textContent).toContain("Notifications");
     ipc.request_permission = () => permit(false, "notDetermined");
@@ -1070,26 +1074,32 @@ describe("app", () => {
     await click(byText("Allow"));
     await click(await waitFor(() => byText("Get Started"), "Get Started"));
     expect(onboarding()).toBeNull();
-    expect(localStorage.getItem("lite.onboarding.v1")).toBe("true");
+    expect(localStorage.getItem("lite.notifications")).toBe("true");
   });
 
-  test("existing install with zero sessions skips onboarding", async () => {
+  test("onboarding opens on a new install only, and Escape puts it off", async () => {
     const saved = { ...localStorage };
-    const savedPermissions = ipc.permissions;
-    localStorage.clear();
-    localStorage.setItem("lite.notifications", "true");
-    permit(false, "authorized");
     const host = document.createElement("div");
     document.body.appendChild(host);
-    const root = createRoot(host);
+    permit(false, "notDetermined");
     try {
-      root.render(<App />);
-      await waitFor(() => localStorage.getItem("lite.onboarding.v1") === "true", "onboarding skip");
-      expect(onboarding(host)).toBeNull();
+      for (const stored of ["true", null]) {
+        localStorage.clear();
+        if (stored) localStorage.setItem("lite.notifications", stored);
+        const from = calls.length;
+        const root = createRoot(host);
+        root.render(<App />);
+        await recorded("startup_ready", from);
+        await settle(50);
+        expect(!onboarding()).toBe(stored !== null);
+        if (!stored) await press("Escape", "Escape");
+        expect(onboarding()).toBeNull();
+        expect(localStorage.getItem("lite.notifications")).toBe("true");
+        root.unmount();
+      }
     } finally {
-      root.unmount();
       host.remove();
-      ipc.permissions = savedPermissions;
+      ipc.permissions = () => null;
       localStorage.clear();
       for (const [key, value] of Object.entries(saved)) localStorage.setItem(key, value);
     }
