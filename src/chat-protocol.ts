@@ -76,10 +76,10 @@ const CLAUDE_MODES = [
 ];
 
 const CODEX_MODES = [
-  { id: "read-only", label: "Read only", approval: "on-request", sandbox: "readOnly" },
-  { id: "workspace-write", label: "Workspace", approval: "on-request", sandbox: "workspaceWrite" },
-  { id: "full-auto", label: "Auto", approval: "never", sandbox: "workspaceWrite" },
-  { id: "danger-full-access", label: "Full access", approval: "never", sandbox: "dangerFullAccess" },
+  { id: "read-only", label: "Read only", approval: "on-request", reviewer: "user", sandbox: "readOnly" },
+  { id: "workspace-write", label: "Workspace", approval: "on-request", reviewer: "user", sandbox: "workspaceWrite" },
+  { id: "auto", label: "Auto", approval: "on-request", reviewer: "auto_review", sandbox: "workspaceWrite" },
+  { id: "danger-full-access", label: "Full access", approval: "never", reviewer: "user", sandbox: "dangerFullAccess" },
 ];
 
 // How much of a resumed Codex conversation is shown
@@ -157,6 +157,12 @@ function claude({ emit, write }: Connection): ChatDriver {
   let limits: Json;
   let replaying = true;
   let stopped = false;
+  const apply = (options: ChatOptions) =>
+    applyOptions(current, options, {
+      model: (model) => request("set_model", { model }),
+      reasoningEffort: (effortLevel) => request("apply_flag_settings", { settings: { effortLevel } }),
+      permissionMode: (mode) => request("set_permission_mode", { mode }),
+    });
   const respond = (requestId: string, response: Json) =>
     write({ type: "control_response", response: { request_id: requestId, ...response } });
   const user = (content: Json) => {
@@ -176,12 +182,15 @@ function claude({ emit, write }: Connection): ChatDriver {
   return {
     async start() {
       const { models, current_permission_mode: permissionMode } = await request("initialize");
-      const { applied } = await request("get_settings");
+      const { applied, effective } = await request("get_settings");
       current = {
         model: models.find((model: Json) => model.resolvedModel === applied.model)?.value ?? applied.model,
         reasoningEffort: applied.effort ?? undefined,
         permissionMode,
       };
+      // Auto replaces asking about everything unless that was configured, and some models and organizations refuse it
+      if (permissionMode === "default" && !effective?.permissions?.defaultMode)
+        await apply({ permissionMode: "auto" }).catch(() => {});
       replaying = false;
       emit({
         type: "ready",
@@ -274,11 +283,7 @@ function claude({ emit, write }: Connection): ChatDriver {
       }
     },
     async send(text, images, options) {
-      await applyOptions(current, options, {
-        model: (model) => request("set_model", { model }),
-        reasoningEffort: (effortLevel) => request("apply_flag_settings", { settings: { effortLevel } }),
-        permissionMode: (mode) => request("set_permission_mode", { mode }),
-      });
+      await apply(options);
       const content = images.map<Json>(({ mimeType, src }) => ({
         type: "image",
         source: { type: "base64", media_type: mimeType, data: base64(src) },
@@ -348,8 +353,9 @@ function codex({ cwd, emit, write }: Connection): ChatDriver {
         capabilities: { experimentalApi: true },
       });
       notify("initialized");
-      const [models, opened] = await Promise.all([
+      const [models, settings, opened] = await Promise.all([
         request("model/list", {}).catch(() => ({})),
+        request("config/read", { cwd }).catch(() => ({})),
         resumeId
           ? request("thread/resume", { threadId: resumeId, cwd, config, excludeTurns: true })
           : request("thread/start", { cwd, config }),
@@ -357,11 +363,17 @@ function codex({ cwd, emit, write }: Connection): ChatDriver {
       threadId = opened.thread.id;
       emit({ type: "session", id: threadId });
       sandbox = opened.sandbox.type;
+      const mode = CODEX_MODES.find((item) => item.sandbox === sandbox && item.approval === opened.approvalPolicy)?.id;
       current = {
         model: opened.model,
         reasoningEffort: opened.reasoningEffort ?? undefined,
-        permissionMode: CODEX_MODES.find((mode) => mode.sandbox === sandbox && mode.approval === opened.approvalPolicy)
-          ?.id,
+        // Codex can have OpenAI's own models review approvals, unless the user asked to see them
+        permissionMode:
+          mode === "workspace-write" &&
+          opened.modelProvider === "openai" &&
+          settings.config?.approvals_reviewer !== "user"
+            ? "auto"
+            : mode,
       };
       // One turn at a time, since each can carry images and arrives on a single line
       const turns: Json[] = [];
@@ -426,8 +438,7 @@ function codex({ cwd, emit, write }: Connection): ChatDriver {
     },
     async send(text, images, options) {
       const next = { ...current, ...options };
-      const mode = next.permissionMode === current.permissionMode ? undefined : next.permissionMode;
-      const policy = CODEX_MODES.find((item) => item.id === mode);
+      const policy = CODEX_MODES.find((item) => item.id === next.permissionMode);
       const input: Json[] = images.map(({ src }) => ({ type: "image", url: src }));
       if (text) input.push({ type: "text", text });
       turn = request("turn/start", {
@@ -437,6 +448,7 @@ function codex({ cwd, emit, write }: Connection): ChatDriver {
         model: next.model,
         effort: next.reasoningEffort,
         approvalPolicy: policy?.approval,
+        approvalsReviewer: policy?.reviewer,
         // The same sandbox keeps the writable folders and network access of the user's configuration
         sandboxPolicy: policy && policy.sandbox !== sandbox ? { type: policy.sandbox } : undefined,
       });
@@ -452,11 +464,12 @@ function codex({ cwd, emit, write }: Connection): ChatDriver {
   };
 }
 
-function acp({ cwd, emit, write }: Connection): ChatDriver {
+function acp({ cwd, emit, write }: Connection, agent: Agent): ChatDriver {
   const { request, settle, notify, reply, refuse } = jsonRpc(write);
   const approvals = new Set<Json>();
   let sessionId = "";
   let config: Json[] = [];
+  let ready = false;
   const current: ChatOptions = {};
   const option = (category: string) => config.find((item) => item.category === category);
   const choices = (category: string): ChatMode[] =>
@@ -468,6 +481,7 @@ function acp({ cwd, emit, write }: Connection): ChatDriver {
     current.model = option("model")?.currentValue;
     current.reasoningEffort = option("thought_level")?.currentValue;
     current.permissionMode = option("mode")?.currentValue;
+    if (!ready) return;
     const efforts = choices("thought_level").map(({ id }) => id);
     emit({
       type: "ready",
@@ -492,6 +506,10 @@ function acp({ cwd, emit, write }: Connection): ChatDriver {
       sessionId = opened.sessionId ?? resumeId;
       emit({ type: "session", id: sessionId });
       configure(opened.configOptions);
+      // Kimi's Auto also runs sensitive operations unasked, and Qwen refuses it in a folder it does not trust
+      if (agent !== "kimi" && current.permissionMode === "default") await choose("mode")("auto").catch(() => {});
+      ready = true;
+      configure();
     },
     receive(message) {
       const { id, method, params } = message;
@@ -555,7 +573,7 @@ function acp({ cwd, emit, write }: Connection): ChatDriver {
           break;
         }
         case "config_option_update":
-          if (sessionId) configure(update.configOptions);
+          configure(update.configOptions);
           break;
         case "usage_update": {
           const { used, size } = update;
@@ -596,5 +614,5 @@ function acp({ cwd, emit, write }: Connection): ChatDriver {
 }
 
 export function chatDriver(agent: Agent, connection: Connection): ChatDriver {
-  return (agent === "claude" ? claude : agent === "codex" ? codex : acp)(connection);
+  return (agent === "claude" ? claude : agent === "codex" ? codex : acp)(connection, agent);
 }

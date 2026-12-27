@@ -61,12 +61,14 @@ describe("chat protocols", () => {
     const { driver, events, written } = connect("codex", {
       initialize: () => ({ result: {} }),
       "model/list": () => ({ error: { message: "offline" } }),
+      "config/read": () => ({ result: { config: {} } }),
       "thread/resume": () => ({ error: { message: "offline" } }),
       "thread/start": () => ({
         result: {
           thread: { id: "th-1", turns: [] },
           model: "gpt-6",
-          approvalPolicy: "never",
+          modelProvider: "openai",
+          approvalPolicy: "on-request",
           sandbox: { type: "workspaceWrite" },
         },
       }),
@@ -78,14 +80,15 @@ describe("chat protocols", () => {
     driver.receive({ method: "lite/profile", params: { model: "gpt-6" } });
     await driver.start();
     expect(written.at(-1)).toMatchObject({ method: "thread/start", params: { config: { model: "gpt-6" } } });
-    expect(events.at(-1)).toMatchObject({ type: "ready", current: { model: "gpt-6", permissionMode: "full-auto" } });
+    expect(events.at(-1)).toMatchObject({ type: "ready", current: { model: "gpt-6", permissionMode: "auto" } });
     expect(driver.send("hi", [], {})).rejects.toBe("usage limit");
+    expect(written.at(-1)).toMatchObject({ params: { approvalsReviewer: "auto_review", sandboxPolicy: undefined } });
     refused = false;
     void driver.send("hi", [], { permissionMode: "read-only" });
     await driver.cancel();
     expect(written.at(-1)).toMatchObject({ method: "turn/interrupt", params: { threadId: "th-1", turnId: "tu-1" } });
     expect(written.at(-2)).toMatchObject({
-      params: { sandboxPolicy: { type: "readOnly" }, approvalPolicy: "on-request" },
+      params: { sandboxPolicy: { type: "readOnly" }, approvalPolicy: "on-request", approvalsReviewer: "user" },
     });
 
     // Codex waits for an answer to everything it asks, and a subagent's turn does not end this one
