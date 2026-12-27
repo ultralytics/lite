@@ -4465,7 +4465,6 @@ function App() {
             <Suspense fallback={null}>
               <PermissionOnboarding
                 permissions={permissions}
-                theme={theme}
                 onRequest={requestPermission}
                 onFinish={finishOnboarding}
               />

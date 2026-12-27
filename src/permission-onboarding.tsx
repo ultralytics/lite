@@ -9,23 +9,15 @@ import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from "@/components/ui/dialog";
 import { Switch } from "@/components/ui/switch";
 import { cn, including, without } from "@/lib/utils";
-import type { Theme } from "@/theme";
 import type { PermissionKind, Permissions } from "@/types";
 
-// A two-color wash under three soft glows reads as a blurred photo without the cost of a blur filter.
-const wash = (top: string, bottom: string, left: string, right: string, center: string) =>
-  `radial-gradient(circle 170px at 18% 85%, ${left}, transparent),
-  radial-gradient(circle 160px at 90% 12%, ${right}, transparent),
-  radial-gradient(circle 110px at 52% 45%, ${center}, transparent), linear-gradient(135deg, ${top}, ${bottom})`;
-const BACKDROPS: Record<PermissionKind, Record<Theme, string>> = {
-  fullDiskAccess: {
-    light: wash("#e2e7ed", "#d5dce5", "#b4c2d2", "#eef2f6", "#c6d1dd"),
-    dark: wash("#1a1f26", "#13171c", "#33414f", "#2a3541", "#222b35"),
-  },
-  notifications: {
-    light: wash("#f8f0dd", "#f1e0bf", "#fcf7ea", "#efc782", "#eed3a2"),
-    dark: wash("#2a2319", "#1c1710", "#40341f", "#614a27", "#4a3920"),
-  },
+// One theme color, tinted into the background under three soft glows, reads as a blurred photo without the cost of a
+// blur filter.
+const wash = (color: string) => {
+  const tint = (percent: number) => `color-mix(in oklab, ${color} ${percent}%, var(--background))`;
+  return `radial-gradient(circle 170px at 18% 85%, ${tint(30)}, transparent),
+  radial-gradient(circle 160px at 90% 12%, ${tint(40)}, transparent),
+  radial-gradient(circle 110px at 52% 45%, ${tint(24)}, transparent), linear-gradient(135deg, ${tint(12)}, ${tint(20)})`;
 };
 const PANEL = "rounded-xl border border-border/80 bg-popover/95 text-popover-foreground shadow-lg";
 
@@ -74,18 +66,29 @@ const notificationsScene = (ready: boolean) => (
 );
 
 const CARDS = [
-  ["fullDiskAccess", "Full Disk Access", "Read Desktop, Documents, and Downloads without prompts.", fullDiskScene],
-  ["notifications", "Notifications", "Alert you when a background session finishes.", notificationsScene],
+  [
+    "fullDiskAccess",
+    "Full Disk Access",
+    "Read Desktop, Documents, and Downloads without prompts.",
+    "var(--color-slate-500)",
+    fullDiskScene,
+  ],
+  [
+    "notifications",
+    "Notifications",
+    "Alert you when a background session finishes.",
+    "var(--color-amber-500)",
+    notificationsScene,
+  ],
 ] as const;
 
 type Props = {
   permissions: Permissions;
-  theme: Theme;
   onRequest: (kind: PermissionKind) => Promise<void>;
   onFinish: () => void;
 };
 
-export function PermissionOnboarding({ permissions, theme, onRequest, onFinish }: Props) {
+export function PermissionOnboarding({ permissions, onRequest, onFinish }: Props) {
   const [opened, setOpened] = useState<PermissionKind | null>(null);
   const [busy, setBusy] = useState(() => new Set<string>());
   const [error, setError] = useState("");
@@ -122,14 +125,14 @@ export function PermissionOnboarding({ permissions, theme, onRequest, onFinish }
             Allow macOS permissions so Lite and your coding agents run uninterrupted.
           </DialogDescription>
           <div className="mt-6 grid w-full max-w-[600px] grid-cols-1 gap-4 sm:grid-cols-2">
-            {CARDS.map(([kind, title, description, scene]) => {
+            {CARDS.map(([kind, title, description, color, scene]) => {
               const ready = allowed[kind];
               return (
                 <div key={kind} className="flex flex-col rounded-2xl border bg-card/50 p-3.5">
                   <div
                     inert
                     className="relative h-[156px] w-full overflow-hidden rounded-xl border border-border/80"
-                    style={{ background: BACKDROPS[kind][theme] }}
+                    style={{ background: wash(color) }}
                   >
                     {scene(ready)}
                   </div>
