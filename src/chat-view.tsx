@@ -479,7 +479,9 @@ function ChatComposer({
           <Picker
             label="Model"
             value={modelId}
-            options={models.map((item) => ({ value: item.id, label: item.label }))}
+            options={models
+              .filter((item) => !item.older || item.id === modelId)
+              .map((item) => ({ value: item.id, label: item.label }))}
             empty={ready ? "No models reported" : "Models load with the session"}
             onPick={(id) => {
               const next = models.find((item) => item.id === id);

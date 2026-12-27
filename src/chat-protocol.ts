@@ -13,6 +13,8 @@ export interface ChatModel {
   label: string;
   efforts: string[];
   defaultEffort?: string;
+  // Replaced by a newer generation, so only offered while it is the one in use
+  older?: boolean;
 }
 
 export interface ChatMode {
@@ -194,10 +196,11 @@ function claude({ emit, write }: Connection): ChatDriver {
       replaying = false;
       emit({
         type: "ready",
-        models: models.map(({ value, displayName, supportedEffortLevels }: Json) => ({
+        models: models.map(({ value, displayName, supportedEffortLevels, overflow }: Json) => ({
           id: value,
           label: displayName,
           efforts: supportedEffortLevels ?? [],
+          older: overflow,
         })),
         modes: CLAUDE_MODES,
         current,
@@ -394,6 +397,8 @@ function codex({ cwd, emit, write }: Connection): ChatDriver {
             label: model.displayName,
             efforts: model.supportedReasoningEfforts.map((effort: Json) => effort.reasoningEffort),
             defaultEffort: model.defaultReasoningEffort,
+            // The description is the only place Codex says so
+            older: /^(?:legacy|previous generation)\b/i.test(model.description),
           })),
         modes: CODEX_MODES,
         current,
