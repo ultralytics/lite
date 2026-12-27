@@ -194,7 +194,7 @@ const ChatRow = memo(function ChatRow({
     case "approval":
       return (
         <div className="flex flex-col gap-2 rounded-lg border border-warning/40 bg-warning/10 p-3 text-sm">
-          <p className="font-medium wrap-anywhere">{item.title}</p>
+          <p className="font-medium whitespace-pre-wrap wrap-anywhere">{item.title}</p>
           {item.detail ? <pre className={PRE}>{item.detail}</pre> : null}
           <div className="flex items-center justify-end gap-2">
             {item.decision ? (

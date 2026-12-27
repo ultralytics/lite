@@ -364,7 +364,6 @@ function codex({ cwd, emit, write }: Connection): ChatDriver {
           : request("thread/start", { cwd, config }),
       ]);
       threadId = opened.thread.id;
-      emit({ type: "session", id: threadId });
       sandbox = opened.sandbox.type;
       const mode = CODEX_MODES.find((item) => item.sandbox === sandbox && item.approval === opened.approvalPolicy)?.id;
       current = {
@@ -460,6 +459,8 @@ function codex({ cwd, emit, write }: Connection): ChatDriver {
       });
       await turn;
       sandbox = policy?.sandbox ?? sandbox;
+      // Codex saves a conversation with its first turn, and refuses to resume one it has not saved
+      emit({ type: "session", id: threadId });
     },
     // A turn is named by the response that starts it, so stopping one waits for its name.
     async cancel() {
