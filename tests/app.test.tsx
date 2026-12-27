@@ -86,15 +86,12 @@ const spawned = () => calls.findLast(([cmd]) => cmd === "spawn_session")?.[1] as
 // Bytes the PTY prints, delivered the way Rust sends them: in order through the session's output channel (the last
 // one spawned unless given). With the text the terminal should then show, it resolves once that text is drawn.
 const sent = new Map<number, number>();
-const deliver = (channelId: number, message: unknown) => {
+const print = async (bytes: string, shows?: string, spawn = spawned()) => {
   const internals = (window as unknown as { __TAURI_INTERNALS__: { runCallback: (id: number, data: unknown) => void } })
     .__TAURI_INTERNALS__;
-  const index = (sent.get(channelId) ?? -1) + 1;
-  sent.set(channelId, index);
-  internals.runCallback(channelId, { index, message });
-};
-const print = async (bytes: string, shows?: string, spawn = spawned()) => {
-  deliver(spawn?.output.id ?? 0, new TextEncoder().encode(bytes).buffer);
+  const channel = spawn?.output.id ?? 0;
+  sent.set(channel, (sent.get(channel) ?? -1) + 1);
+  internals.runCallback(channel, { index: sent.get(channel), message: new TextEncoder().encode(bytes).buffer });
   if (shows)
     await waitFor(
       () => [...document.querySelectorAll(".xterm-rows")].some((rows) => rows.textContent?.includes(shows)),
@@ -105,7 +102,7 @@ const written = (from: number) =>
   calls
     .slice(from)
     .filter(([cmd]) => cmd === "write_session")
-    .map(([, args]) => new TextDecoder().decode(new Uint8Array(args.data as number[])))
+    .map(([, args]) => args.data)
     .join("");
 // The terminal of the session in view; the others stay mounted, hidden
 const pane = () => document.querySelector('[aria-hidden="false"] > [data-context-zoom]') as HTMLElement;
@@ -1017,105 +1014,129 @@ describe("app", () => {
     expect(calls.slice(from).filter(([cmd]) => cmd === "delete_session_data").length).toBe(stopped);
   });
 
-  test("chat view streams thinking, tools, approvals, pastes images, switches mode and provider", async () => {
-    let launchCount = 0;
-    ipc.start_chat = () => (launchCount++ === 0 ? "cl-1" : "cx-1");
-    const chatPane = () => document.querySelector<HTMLElement>('[aria-hidden="false"] [data-chat-pane]');
-    const chatText = () => chatPane()?.textContent ?? "";
-    try {
-      await openSettings("General");
-      await toggle("Chat view");
-      expect(localStorage.getItem("lite.uiMode.v1")).toBe("chat");
-      await press("Escape", "Escape");
-      await waitFor(() => !dialog(), "settings to close");
-
-      let from = calls.length;
-      await click(button("New session"));
-      await click(byText("Local"));
-      await click(await enabled("Start Claude Code"));
-      const started = (await recorded("start_chat", from)) as { events: { id: number } };
-      expect(started).toMatchObject({ launch: { agent: "claude", resume: false } });
-      const emit = (message: Record<string, unknown>) => deliver(started.events.id, message);
-      const input = await waitFor(() => document.querySelector<HTMLTextAreaElement>("[data-chat-input]"), "chat input");
-      expect(input.placeholder).toBe("Message Claude Code");
-      emit({
-        type: "ready",
-        providerSessionId: "cl-1",
-        models: [{ id: "fable", label: "Fable 5.2", efforts: ["low", "high"], defaultEffort: "high" }],
-        currentModel: "fable",
-        modes: [
-          { id: "auto", label: "Auto" },
-          { id: "plan", label: "Plan" },
-        ],
-        currentMode: "auto",
-      });
-      const transfer = new DataTransfer();
-      transfer.items.add(new File([new Uint8Array([137, 80, 78, 71])], "", { type: "image/png" }));
-      input.dispatchEvent(new ClipboardEvent("paste", { bubbles: true, cancelable: true, clipboardData: transfer }));
-      await waitFor(() => chatText().includes("pasted-image.png"), "pasted thumbnail");
-
-      await click(button("Mode"));
-      await click(await waitFor(() => byText("Plan", '[role="menuitemradio"]'), "plan mode"));
-      await type(input, "Explain this shot");
-      from = calls.length;
-      await click(await enabled("Send message"));
-      expect(await recorded("chat_send", from)).toMatchObject({
-        text: "Explain this shot",
-        permissionMode: "plan",
-        images: [{ name: "pasted-image.png", mimeType: "image/png", dataBase64: "iVBORw==" }],
-      });
-
-      emit({ type: "delta", kind: "thinking", text: "Checking pixels" });
-      await waitFor(() => chatText().includes("Thinking..."), "thinking indicator");
-      emit({
-        type: "tool",
-        id: "t1",
-        title: "Bash: ls",
-        input: "ls",
-        output: "shot.png",
-        append: false,
-        status: "done",
-      });
-      emit({ type: "approval", requestId: "req-1", title: "Run ls", detail: null });
-      emit({ type: "delta", kind: "text", text: "Looks good" });
-      await waitFor(() => {
-        const body = chatText();
-        return body.includes("Looks good") && body.includes("Bash: ls");
-      }, "streamed response");
-      from = calls.length;
-      await click(
-        [...(chatPane()?.querySelectorAll("button") ?? [])].find((item) => item.textContent?.trim() === "Allow"),
-      );
-      expect(await recorded("chat_approve", from)).toMatchObject({ requestId: "req-1", allow: true });
-      await waitFor(() => chatText().includes("Allowed"), "approval status");
-      emit({ type: "turnDone", error: null });
-      await waitFor(
-        () => !button("Stop response") && button("Send message") && chatText().includes("Thought"),
-        "turn completion",
-      );
-
-      from = calls.length;
-      await click(button("Provider"));
+  test("chat view talks to the session's CLI, resumes its history, and outlives a provider that stops", async () => {
+    const pane = () => document.querySelector<HTMLElement>('[aria-hidden="false"] [data-chat-pane]');
+    const shows = (value: string) => waitFor(() => pane()?.textContent?.includes(value), `"${value}" in the chat`);
+    const say = (...messages: object[]) => print(messages.map((message) => `${JSON.stringify(message)}\n`).join(""));
+    const heard = (from: number, value: string) => waitFor(() => written(from).includes(value), `${value} on stdin`);
+    const answer = (id: string, response: object) =>
+      say({ type: "control_response", response: { subtype: "success", request_id: id, response } });
+    const pick = async (picker: string, option: string) => {
+      await click(await waitFor(() => button(picker), picker));
       await click(
         await waitFor(
           () =>
-            [...document.querySelectorAll<HTMLElement>('[role="menuitemradio"]')].find((item) =>
-              [...item.querySelectorAll("span")].some((span) => span.textContent?.trim() === "Codex"),
+            [...document.querySelectorAll('[role="menuitemradio"]')].find((item) =>
+              [...item.querySelectorAll("span")].some((span) => span.textContent === option),
             ),
-          "codex option",
+          option,
         ),
       );
-      expect(await recorded("start_chat", from)).toMatchObject({
-        launch: { agent: "codex", provider: "openai", resume: false },
+    };
+    const ready = async () => {
+      await heard(from, "initialize");
+      await answer("1", {
+        current_permission_mode: "auto",
+        models: [{ value: "fable", displayName: "Fable 5.2", resolvedModel: "claude-fable-5-2" }],
       });
-      await waitFor(() => chatText().includes("Switched to Codex"), "provider divider");
-    } finally {
-      delete ipc.start_chat;
-      if (localStorage.getItem("lite.uiMode.v1") === "chat") {
-        await openSettings("General");
-        await toggle("Chat view");
-        await press("Escape", "Escape");
-      }
-    }
+      await answer("2", { applied: { model: "claude-fable-5-2", effort: null } });
+      await waitFor(() => button("Model")?.textContent === "Fable 5.2", "the current model");
+    };
+    await openSettings("General");
+    await toggle("Chat view");
+    await press("Escape", "Escape");
+    await waitFor(() => !dialog(), "settings to close");
+
+    let from = calls.length;
+    await click(button("New session"));
+    await click(byText("Local"));
+    await click(await enabled("Start Claude Code"));
+    expect(await recorded("spawn_session", from)).toMatchObject({ launch: { agent: "claude", chat: true } });
+    await ready();
+    const input = pane()?.querySelector("textarea") as HTMLTextAreaElement;
+    expect(input.placeholder).toBe("Message Claude Code");
+
+    const transfer = new DataTransfer();
+    transfer.items.add(new File([new Uint8Array([137, 80, 78, 71])], "", { type: "image/png" }));
+    input.dispatchEvent(new ClipboardEvent("paste", { bubbles: true, cancelable: true, clipboardData: transfer }));
+    await shows("pasted-image.png");
+    await pick("Mode", "Plan");
+    await type(input, "Explain this shot");
+    await click(await enabled("Send message"));
+    await heard(from, '"set_permission_mode","mode":"plan"');
+    await answer("3", {});
+    await heard(from, '"data":"iVBORw=="}},{"type":"text","text":"Explain this shot"}');
+
+    const delta = (value: object) => ({ type: "stream_event", event: { type: "content_block_delta", delta: value } });
+    await say(delta({ type: "thinking_delta", thinking: "Checking pixels" }));
+    await shows("Thinking...");
+    await say(
+      {
+        type: "assistant",
+        message: { content: [{ type: "tool_use", id: "t1", name: "Bash", input: { command: "ls" } }] },
+      },
+      {
+        type: "control_request",
+        request_id: "ask",
+        request: { subtype: "can_use_tool", tool_name: "Bash", input: {} },
+      },
+    );
+    await shows("Bash: ls");
+    await click(await waitFor(() => byText("Allow"), "the approval"));
+    await heard(from, '"request_id":"ask","subtype":"success","response":{"behavior":"allow"');
+    await say(delta({ type: "text_delta", text: "Looks good" }), { type: "result", is_error: false });
+    await shows("Looks good");
+    await waitFor(() => button("Send message"), "the turn to end");
+
+    // A turn that ends without an answer takes its question with it
+    await say({
+      type: "control_request",
+      request_id: "late",
+      request: { subtype: "can_use_tool", tool_name: "Write", input: {} },
+    });
+    await waitFor(() => byText("Allow"), "the second approval");
+    await say({ type: "result", is_error: false });
+    await shows("Not answered");
+    expect(byText("Allow")).toBeFalsy();
+
+    // The CLI dies: its own words say why, and resuming draws the conversation from its transcript
+    const { emit } = await import("@tauri-apps/api/event");
+    const { sessionId, runId } = (spawned() as Spawn).launch;
+    await emit("pty-exit", { sessionId, runId, error: "Not signed in" });
+    await shows("Claude Code stopped\nNot signed in");
+    from = calls.length;
+    await click(byText("Resume session"));
+    expect(await recorded("spawn_session", from)).toMatchObject({ launch: { resume: true, chat: true } });
+    await say({ type: "user", isSidechain: false, message: { role: "user", content: "An earlier question" } });
+    await shows("An earlier question");
+    expect(button("Stop response")).toBeFalsy();
+    await ready();
+
+    // A provider that is not installed leaves the session alone
+    ipc.agent_availability = () => ({ available: false, installable: true, detail: "Install the Codex CLI" });
+    from = calls.length;
+    await pick("Provider", "Codex");
+    await waitFor(() => text().includes("Install the Codex CLI"), "the missing CLI");
+    expect(calls.slice(from).map(([cmd]) => cmd)).not.toContain("stop_session");
+    ipc.agent_availability = () => ({ available: true, installable: false, detail: "" });
+
+    // One that cannot start keeps the pickers that lead back
+    ipc.spawn_session = () => {
+      throw "Could not start codex";
+    };
+    from = calls.length;
+    await pick("Provider", "Codex");
+    expect(await recorded("delete_session_data", from)).toMatchObject({ sessionId, agent: "claude" });
+    expect(await recorded("spawn_session", from)).toMatchObject({ launch: { agent: "codex", resume: false } });
+    await waitFor(() => text().includes("Could not start codex"), "the failed start");
+    await shows("Switched to Codex");
+    delete ipc.spawn_session;
+    from = calls.length;
+    await pick("Provider", "Claude Code");
+    await ready();
+
+    await openSettings("General");
+    await toggle("Chat view");
+    await press("Escape", "Escape");
   });
 });

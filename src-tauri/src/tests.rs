@@ -20,6 +20,7 @@ fn antigravity_restores_the_recorded_conversation() {
         provider_session_id: None,
         fork: None,
         pick: false,
+        chat: false,
     };
     assert!(session_arguments(&launch).unwrap().is_empty());
     launch.resume = true;
@@ -29,15 +30,12 @@ fn antigravity_restores_the_recorded_conversation() {
         ["--conversation", "12345678-abcd-ef01-2345-6789abcdef01"]
     );
     let settings: serde_json::Value =
-        serde_json::from_str(&antigravity_settings(Some("title command"), true)).unwrap();
+        serde_json::from_str(&antigravity_settings("title command", true)).unwrap();
     assert_eq!(settings["modelProvider"], "gemini");
     assert_eq!(settings["title"]["command"], "title command");
     let account: serde_json::Value =
-        serde_json::from_str(&antigravity_settings(Some("title command"), false)).unwrap();
+        serde_json::from_str(&antigravity_settings("title command", false)).unwrap();
     assert!(account.get("modelProvider").is_none());
-    let acp: serde_json::Value = serde_json::from_str(&antigravity_settings(None, true)).unwrap();
-    assert_eq!(acp["modelProvider"], "gemini");
-    assert!(acp.get("title").is_none());
 }
 
 #[test]
@@ -366,41 +364,6 @@ case "${0##*/} $*" in
 "agy login --status") echo 'Signed in as agy@example.com (Google OAuth).' ;;
 "agy --gemini_dir "*" login --status") echo 'Signed in as work@example.com (Google Workspace).' ;;
 "agy usage --json"|"agy --gemini_dir "*" usage --json") echo '{"command":{"name":"usage","data":{"groups":[{"buckets":[{"id":"gemini-weekly","remaining_fraction":0.7,"reset_time":"2099-01-01T00:00:00Z"},{"id":"gemini-5h","remaining_fraction":0.9}]}]}}}' ;;
-"claude -p --verbose --input-format stream-json"*)
-    while IFS= read -r line; do
-        case "$line" in
-        *'"lite-init"'*) echo '{"type":"control_response","response":{"request_id":"lite-init","subtype":"success","response":{"current_permission_mode":"auto","models":[{"value":"default","resolvedModel":"claude-opus-5-6","displayName":"Default (recommended)","supportedEffortLevels":["low","high"]},{"value":"opus","resolvedModel":"claude-opus-5-6","displayName":"Opus 5.6","supportedEffortLevels":["low","high"]},{"value":"fable","resolvedModel":"claude-fable-5-2","displayName":"Fable 5.2","supportedEffortLevels":["low","high","max"]}]}}}' ;;
-        *'"type":"user"'*)
-            echo '{"type":"system","subtype":"init","session_id":"cl-1","model":"claude-opus-5-6","permissionMode":"auto"}'
-            echo '{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"hi"}}}'
-            echo '{"type":"control_request","request_id":"r1","request":{"subtype":"can_use_tool","tool_name":"Bash","input":{"command":"ls"}}}' ;;
-        *'"control_response"'*|*'"interrupt"'*) echo '{"type":"result","session_id":"cl-1","is_error":false}' ;;
-        esac
-    done ;;
-"codex app-server --listen stdio://"*)
-    while IFS= read -r line; do
-        case "$line" in
-        *'"method":"initialize"'*) echo '{"id":1,"result":{}}' ;;
-        *'"method":"model/list"'*) echo '{"id":2,"result":{"data":[{"id":"gpt-6","displayName":"GPT-6","hidden":false,"supportedReasoningEfforts":[{"reasoningEffort":"low"}],"defaultReasoningEffort":"low"},{"id":"secret","displayName":"Secret","hidden":true}]}}' ;;
-        *'"method":"thread/start"'*) echo '{"id":3,"result":{"thread":{"id":"th-1"},"model":"gpt-6","approvalPolicy":"on-request","sandbox":{"type":"workspaceWrite"}}}' ;;
-        *'"method":"turn/start"'*)
-            echo '{"method":"turn/started","params":{"turn":{"id":"tu-1"}}}'
-            echo '{"method":"item/agentMessage/delta","params":{"delta":"ok"}}'
-            echo '{"method":"turn/completed","params":{"turn":{"status":"completed"}}}' ;;
-        esac
-    done ;;
-"agy acp --stdio"*)
-    while IFS= read -r line; do
-        case "$line" in
-        *'"method":"initialize"'*) echo '{"id":1,"result":{"protocolVersion":1}}' ;;
-        *'"method":"session/new"'*) echo '{"id":2,"result":{"sessionId":"acp-1","models":{"currentModelId":"gemini-4-neon-high","availableModels":[{"modelId":"gemini-4-neon-high","name":"Gemini Neon (High)"}]},"modes":{"currentModeId":"default","availableModes":[{"id":"default","name":"Default"},{"id":"plan","name":"Plan"}]},"configOptions":[{"id":"model","currentValue":"gemini-4-neon","options":[{"value":"gemini-4-neon","name":"Gemini Neon"},{"value":"gemini-4-carbon","name":"Gemini Carbon"}]},{"id":"thought_level","currentValue":"high","options":[{"value":"low","name":"Low"},{"value":"high","name":"High"}]},{"id":"mode","currentValue":"default","options":[{"value":"default","name":"Default"},{"value":"plan","name":"Plan"}]}]}}' ;;
-        *'"method":"session/set_config_option"'*) printf '%s\n' "$line" >> "$HOME/acp-calls" ;;
-        *'"method":"session/prompt"'*)
-            echo '{"method":"session/update","params":{"update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"yo"}}}}'
-            id=$(printf '%s' "$line" | sed 's/.*"id":\([0-9]*\).*/\1/')
-            echo "{\"id\":$id,\"result\":{\"stopReason\":\"end_turn\"}}" ;;
-        esac
-    done ;;
 "codex app-server --listen unix://"*)
     ln -s "$HOME/.codex/app-server-control/app-server-control.sock" "${3#unix://}" && exec sleep 60 ;;
 "codex debug models --bundled") echo '{"models":[{"slug":"gpt-5.5","display_name":"GPT-5.5"}]}' ;;
@@ -408,7 +371,7 @@ case "${0##*/} $*" in
     echo '{"data":{"q0":{"issueOrPullRequest":{"__typename":"PullRequest","state":"MERGED","headRefName":"fix","isCrossRepository":false,"commits":{"nodes":[{"commit":{"statusCheckRollup":{"contexts":{"checkRunCountsByState":[{"state":"SUCCESS","count":5},{"state":"SKIPPED","count":1}],"statusContextCountsByState":[{"state":"FAILURE","count":2}]}}}}]}}}},"errors":[{"type":"NOT_FOUND","path":["q1"]}]}' ;;
 "gh api graphql "*) echo '{"data":{"viewer":{"repositories":{"nodes":[{"name":"lite","owner":{"login":"ultralytics"}}]}}}}' ;;
 "gh repo clone "*) git init -q "$4" && git -C "$4" remote add origin "https://github.com/$3" ;;
-*) echo "${0##*/} $*" >> "$HOME/calls"; printf '%s' "${0##*/}"; printf ' [%s]' "$@"; echo; env | grep -E '^[A-Z_]+_(HOME|DIR|KEY|STORAGE)='; echo ran; read -r _ || true ;;
+*) echo "${0##*/} $*" >> "$HOME/calls"; printf '%s' "${0##*/}"; printf ' [%s]' "$@"; echo; env | grep -E '^[A-Z_]+_(HOME|DIR|KEY|STORAGE)='; echo ran; read -r line || true; echo "$line" >&2 ;;
 esac
 "#;
 
@@ -551,7 +514,6 @@ impl Workspace {
             .manage(Roots::default())
             .manage(FileBrowserSettings::default())
             .manage(Sessions::default())
-            .manage(chat::ChatSessions::default())
             .manage(ActivitySampler::default())
             .manage(ProviderSessions::default())
             .manage(Installer::default())
@@ -743,6 +705,7 @@ impl Workspace {
             resume: false,
             fork: None,
             pick: false,
+            chat: false,
             cols: 80,
             rows: 24,
         }
@@ -760,8 +723,12 @@ impl Workspace {
     }
 
     fn type_text(&self, session_id: &str, text: &str) {
-        let data = text.as_bytes().to_vec();
-        block_on(write_session(self.sessions(), session_id.into(), data)).unwrap();
+        block_on(write_session(
+            self.sessions(),
+            session_id.into(),
+            text.into(),
+        ))
+        .unwrap();
     }
 
     fn events(&self, name: &str) -> std::sync::mpsc::Receiver<serde_json::Value> {
@@ -776,7 +743,6 @@ impl Workspace {
 #[cfg(not(windows))]
 impl Drop for Workspace {
     fn drop(&mut self) {
-        chat::stop_all(self.app.handle());
         let _ = fs::remove_dir_all(&self.base);
     }
 }
@@ -1116,7 +1082,7 @@ fn terminal_sessions_run_reattach_watch_agents_and_exit() {
     let conversation = uuid::Uuid::new_v4().to_string();
     for run in ["run-1", "run-2"] {
         let provider_sessions = workspace.app.state::<ProviderSessions>();
-        record_antigravity_session(
+        record_provider_session(
             workspace.handle(),
             sessions(),
             provider_sessions,
@@ -1154,9 +1120,9 @@ fn terminal_sessions_run_reattach_watch_agents_and_exit() {
     workspace.type_text(&id, "exit 3\r");
     assert_eq!(
         next(&exits),
-        serde_json::json!({ "sessionId": id, "runId": "run-2" })
+        serde_json::json!({ "sessionId": id, "runId": "run-2", "error": null })
     );
-    assert!(block_on(write_session(sessions(), id.clone(), b"x".to_vec())).is_err());
+    assert!(block_on(write_session(sessions(), id.clone(), "x".into())).is_err());
 
     // The rebuild mode reports completion through the private OSC 6973 marker. The folder is no Git
     // checkout, so its pull fails at once. A stopped session reports its exit like one that ended.
@@ -1165,12 +1131,7 @@ fn terminal_sessions_run_reattach_watch_agents_and_exit() {
     launch.mode = Some("rebuild".into());
     workspace.spawn(&rebuild, launch).unwrap();
     rebuild.wait_for("\x1b]6973;lite-rebuild-finished\x07");
-    stop_session(
-        sessions(),
-        workspace.app.state::<chat::ChatSessions>(),
-        id.clone(),
-    )
-    .unwrap();
+    stop_session(sessions(), id.clone()).unwrap();
     assert_eq!(next(&exits)["runId"], "rebuild");
 
     // Launches the app cannot honor are refused before anything starts
@@ -1187,6 +1148,59 @@ fn terminal_sessions_run_reattach_watch_agents_and_exit() {
         launch.flags = Some("'unterminated".into());
     }));
     assert!(sessions().0.lock().unwrap().is_empty());
+}
+
+// A chat goes through the launch, input, usage and exit of a terminal session, over pipes. Each CLI rejects
+// its own flags after the subcommand that speaks its protocol.
+#[cfg(not(windows))]
+#[test]
+fn chat_sessions_launch_over_pipes_and_report_why_they_ended() {
+    let workspace = Workspace::new("chat");
+    let exits = workspace.events("pty-exit");
+    let message = r#"{"isSidechain":false,"type":"user","message":{"content":"Earlier question"}}"#;
+    let profile = r#"{"method":"lite/profile","params":{"model":"gpt-work"}}"#;
+    write_home(".codex/work.config.toml", "model = \"gpt-work\"\n");
+    for (agent, flags, first, expected) in [
+        (
+            "claude",
+            "--add-dir /tmp",
+            message,
+            "[--add-dir] [/tmp] [--print]",
+        ),
+        (
+            "codex",
+            "-p work --search",
+            profile,
+            "[--search] [app-server] [--listen] [stdio://]",
+        ),
+        ("gemini", "--sandbox", "", "[--sandbox] [acp] [--stdio]"),
+        ("kimi", "", "", " [acp]"),
+        ("qwen", "", "", " [--acp]"),
+    ] {
+        let id = uuid::Uuid::new_v4().to_string();
+        let output = Received::default();
+        let mut launch = workspace.launch(&id, agent, agent);
+        launch.chat = true;
+        launch.flags = Some(flags.into());
+        if agent == "claude" {
+            write_home(
+                &format!(".claude/projects/chat/{id}.jsonl"),
+                &format!("{{\"type\":\"ai-title\"}}\n{message}\n"),
+            );
+            launch.resume = true;
+        }
+        workspace.spawn(&output, launch).unwrap();
+        output.wait_for("\nran\n");
+        let text = output.text();
+        assert!(text.contains(expected), "{text}");
+        assert!(text.starts_with(first), "{text}");
+        assert!(!text.contains("[work]"), "{text}");
+        workspace.type_text(&id, "not signed in\n");
+        assert_eq!(
+            next(&exits),
+            serde_json::json!({ "sessionId": id, "runId": agent, "error": "not signed in" })
+        );
+    }
 }
 
 #[test]
@@ -1738,6 +1752,7 @@ fn every_agent_starts_resumes_and_forks_its_own_conversation() {
         provider_session_id,
         fork,
         pick: false,
+        chat: false,
     };
     let cases: [(SessionCommand, &[&str]); 10] = [
         (
@@ -2189,285 +2204,4 @@ LISTEN 0 128 0.0.0.0:8080 0.0.0.0:* users:((\"claude\",pid=1234,fd=8))
     .map(std::ffi::OsString::from)
     .collect();
     assert_eq!(format_command(&args).as_deref(), Some("node --port=3000"));
-}
-
-#[test]
-fn chat_parsers_and_base64_handle_all_protocols() {
-    use chat::{
-        AdapterState, ChatEvent, Protocol, ReadLine, decode_base64, parse_line, read_bounded_line,
-        tail_utf8,
-    };
-    use serde_json::json;
-
-    assert_eq!(
-        decode_base64("aGVs bG8A\nd29ybGT/").unwrap(),
-        b"hello\x00world\xff"
-    );
-    assert!(
-        decode_base64("abc").is_err()
-            && decode_base64("ab=c").is_err()
-            && decode_base64("AA==AAAA").is_err()
-    );
-    assert_eq!(tail_utf8("ééé", 3), "é");
-
-    let huge = format!("{}\nnext\n", "x".repeat(chat::MAX_CHAT_LINE_BYTES + 32));
-    let (mut reader, mut buf) = (std::io::BufReader::new(huge.as_bytes()), Vec::new());
-    assert_eq!(
-        read_bounded_line(&mut reader, &mut buf).unwrap(),
-        ReadLine::TooLong
-    );
-    assert_eq!(
-        read_bounded_line(&mut reader, &mut buf).unwrap(),
-        ReadLine::Line
-    );
-    assert_eq!(buf, b"next\n");
-
-    let mut claude = AdapterState::default();
-    let (ev, _, _) = parse_line(
-        Protocol::Claude,
-        &mut claude,
-        &json!({"type":"control_response","response":{"request_id":"lite-init","subtype":"success","response":{"current_permission_mode":"auto","models":[{"value":"opus","resolvedModel":"claude-opus-5-6","displayName":"Opus 5.6","supportedEffortLevels":["low","high"]},{"value":"fable","displayName":"Fable 5.2","supportedEffortLevels":["low","high","max"]},{"value":"claude-haiku-4-5","displayName":"Haiku 4.5"}]}}}),
-    );
-    assert!(
-        matches!(ev.as_slice(), [ChatEvent::Ready { models, current_model, modes, current_mode, .. }] if current_model.is_none() && models[1].label == "Fable 5.2" && models[1].efforts == ["low", "high", "max"] && models[2].efforts.is_empty() && modes.len() == 5 && current_mode.as_deref() == Some("auto"))
-    );
-    assert!(
-        matches!(parse_line(Protocol::Claude, &mut claude, &json!({"type":"system","subtype":"init","model":"claude-opus-5-6","permissionMode":"plan"})).0.as_slice(), [ChatEvent::Ready { current_model, current_mode, .. }] if current_model.as_deref() == Some("opus") && current_mode.as_deref() == Some("auto"))
-    );
-    assert!(
-        matches!(parse_line(Protocol::Claude, &mut claude, &json!({"type":"assistant","message":{"content":[{"type":"tool_use","id":"t1","name":"Bash","input":{"command":"ls"}}]}})).0.as_slice(), [ChatEvent::Tool { id, status: "running", .. }] if id == "t1")
-    );
-    assert!(
-        matches!(parse_line(Protocol::Claude, &mut claude, &json!({"type":"assistant","message":{"content":[{"type":"tool_use","id":"t2","name":"Grep","input":{"pattern":"foo"}}]}})).0.as_slice(), [ChatEvent::Tool { title, .. }] if title == "Grep: foo")
-    );
-    assert!(
-        matches!(parse_line(Protocol::Claude, &mut claude, &json!({"type":"control_request","request_id":"r1","request":{"subtype":"can_use_tool","tool_name":"Bash","input":{"command":"rm x"}}})).0.as_slice(), [ChatEvent::Approval { request_id, .. }] if request_id == "r1")
-    );
-    let (ev, _, sid) = parse_line(
-        Protocol::Claude,
-        &mut claude,
-        &json!({"type":"result","session_id":"s-1","is_error":false}),
-    );
-    assert_eq!(sid.as_deref(), Some("s-1"));
-    assert!(matches!(
-        ev.as_slice(),
-        [ChatEvent::TurnDone { error: None }]
-    ));
-
-    let mut codex = AdapterState::default();
-    codex.cwd = PathBuf::from("/tmp/repo");
-    codex.launch_mode = Some("read-only".into());
-    let replies = parse_line(Protocol::Codex, &mut codex, &json!({"id":1})).1;
-    assert_eq!(replies.len(), 3);
-    assert_eq!(replies[2]["params"]["sandbox"], "read-only");
-    assert!(parse_line(Protocol::Codex, &mut codex, &json!({"id":2,"result":{"data":[{"id":"gpt-6","displayName":"GPT-6","supportedReasoningEfforts":[{"reasoningEffort":"high"}],"defaultReasoningEffort":"high"}]}})).0.is_empty());
-    let (ev, _, tid) = parse_line(
-        Protocol::Codex,
-        &mut codex,
-        &json!({"id":3,"result":{"thread":{"id":"th-1"},"model":"gpt-6","approvalPolicy":"never","sandbox":{"type":"workspaceWrite"}}}),
-    );
-    assert_eq!(tid.as_deref(), Some("th-1"));
-    assert!(
-        matches!(ev.as_slice(), [ChatEvent::Ready { models, modes, current_mode, .. }] if models[0].id == "gpt-6" && modes.len() == 4 && current_mode.as_deref() == Some("full-auto"))
-    );
-    assert!(
-        matches!(parse_line(Protocol::Codex, &mut codex, &json!({"method":"item/agentMessage/delta","params":{"delta":"hi"}})).0.as_slice(), [ChatEvent::Delta { kind: "text", text }] if text == "hi")
-    );
-    assert!(
-        matches!(parse_line(Protocol::Codex, &mut codex, &json!({"method":"item/reasoning/summaryTextDelta","params":{"delta":"a"}})).0.as_slice(), [ChatEvent::Delta { kind: "thinking", text }] if text == "a")
-    );
-    assert!(
-        matches!(parse_line(Protocol::Codex, &mut codex, &json!({"method":"item/reasoning/summaryPartAdded","params":{"summaryIndex":1}})).0.as_slice(), [ChatEvent::Delta { kind: "thinking", text }] if text == "\n\n")
-    );
-    assert!(
-        parse_line(
-            Protocol::Codex,
-            &mut codex,
-            &json!({"method":"item/started","params":{"item":{"type":"reasoning","id":"r1"}}})
-        )
-        .0
-        .is_empty()
-    );
-    assert!(
-        matches!(parse_line(Protocol::Codex, &mut codex, &json!({"method":"item/completed","params":{"item":{"type":"reasoning","id":"r1","summary":["step 1","step 2"]}}})).0.as_slice(), [ChatEvent::Delta { kind: "thinking", text }] if text == "step 1\n\nstep 2")
-    );
-    assert!(
-        matches!(parse_line(Protocol::Codex, &mut codex, &json!({"method":"item/started","params":{"item":{"type":"commandExecution","id":"c1","command":"/bin/zsh -lc 'ls -la'"}}})).0.as_slice(), [ChatEvent::Tool { title, status: "running", .. }] if title == "Shell: ls -la")
-    );
-    assert!(
-        matches!(parse_line(Protocol::Codex, &mut codex, &json!({"method":"item/started","params":{"item":{"type":"commandExecution","id":"c2","command":"/usr/bin/grep -c foo src/main.rs"}}})).0.as_slice(), [ChatEvent::Tool { title, .. }] if title == "/usr/bin/grep -c foo src/main.rs")
-    );
-    assert!(
-        matches!(parse_line(Protocol::Codex, &mut codex, &json!({"method":"item/completed","params":{"item":{"type":"webSearch","id":"w1","query":"rust serde","status":"completed"}}})).0.as_slice(), [ChatEvent::Tool { title, status: "done", .. }] if title == "Web search: rust serde")
-    );
-    assert!(
-        matches!(parse_line(Protocol::Codex, &mut AdapterState::default(), &json!({"id":4,"error":{"message":"auth failed"}})).0.as_slice(), [ChatEvent::TurnDone { error: Some(msg) }] if msg == "auth failed")
-    );
-
-    let mut acp = AdapterState::default();
-    acp.cwd = PathBuf::from("/tmp/repo");
-    assert_eq!(
-        parse_line(Protocol::Acp, &mut acp, &json!({"id":1})).1[0]["method"],
-        "session/new"
-    );
-    let (ev, _, sid) = parse_line(
-        Protocol::Acp,
-        &mut acp,
-        &json!({"id":2,"result":{"sessionId":"acp-1","models":{"currentModelId":"m1","availableModels":[{"modelId":"m1","name":"Model 1"}]},"modes":{"currentModeId":"auto","availableModes":[{"id":"default","name":"Default"},{"id":"auto","name":"Auto"}]},"configOptions":[{"id":"thought_level","currentValue":"medium","options":[{"value":"low"},{"value":"medium"}]}]}}),
-    );
-    assert_eq!(sid.as_deref(), Some("acp-1"));
-    assert!(
-        matches!(ev.as_slice(), [ChatEvent::Ready { models, modes, current_mode, .. }] if models[0].efforts == ["low", "medium"] && modes.len() == 2 && current_mode.as_deref() == Some("auto"))
-    );
-    assert!(!acp.model_uses_config && !acp.mode_uses_config);
-    assert!(
-        matches!(parse_line(Protocol::Acp, &mut acp, &json!({"id":7,"method":"session/request_permission","params":{"toolCall":{"title":"Run ls"},"options":[{"optionId":"y","kind":"allow_once"},{"optionId":"n","kind":"reject_once"}]}})).0.as_slice(), [ChatEvent::Approval { request_id, .. }] if request_id == "7")
-    );
-    assert!(
-        matches!(parse_line(Protocol::Acp, &mut acp, &json!({"method":"session/update","params":{"update":{"sessionUpdate":"tool_call_content_chunk","toolCallId":"tc1","content":{"type":"diff","patch":{"text":"+line"}}}}})).0.as_slice(), [ChatEvent::Tool { id, output, append: true, .. }] if id == "tc1" && output.as_deref() == Some("+line"))
-    );
-    assert!(
-        matches!(parse_line(Protocol::Acp, &mut acp, &json!({"method":"session/update","params":{"update":{"sessionUpdate":"tool_call_content_chunk","toolCallId":"tc1","content":{"type":"image","data":"AAAA","mimeType":"image/png"}}}})).0.as_slice(), [ChatEvent::Image { .. }])
-    );
-    assert!(
-        matches!(parse_line(Protocol::Acp, &mut AdapterState::default(), &json!({"id":4,"error":{"message":"quota exceeded"}})).0.as_slice(), [ChatEvent::TurnDone { error: Some(msg) }] if msg == "quota exceeded")
-    );
-}
-
-#[cfg(not(windows))]
-#[test]
-fn chat_sessions_start_send_approve_cancel_and_stop() {
-    use chat::{ChatImageInput, ChatLaunch, ChatSessions};
-    use std::sync::mpsc;
-
-    let workspace = Workspace::new("chat");
-    let handle = workspace.handle();
-    let start = |agent: &str| {
-        let sid = uuid::Uuid::new_v4().to_string();
-        let (tx, rx) = mpsc::channel::<serde_json::Value>();
-        let channel = tauri::ipc::Channel::new(move |body| {
-            if let tauri::ipc::InvokeResponseBody::Json(text) = body
-                && let Ok(event) = serde_json::from_str::<serde_json::Value>(&text)
-            {
-                let _ = tx.send(event);
-            }
-            Ok(())
-        });
-        let launch = ChatLaunch {
-            session_id: sid.clone(),
-            root_id: "root".into(),
-            cwd: path_text(&workspace.root),
-            provider_session_id: None,
-            agent: agent.into(),
-            provider: None,
-            account: None,
-            model: None,
-            reasoning_effort: None,
-            permission_mode: None,
-            flags: None,
-            resume: false,
-        };
-        block_on(chat::start_chat(handle.clone(), channel, launch)).unwrap();
-        (sid, rx)
-    };
-    let wait = |rx: &mpsc::Receiver<serde_json::Value>, kind: &str| loop {
-        let ev = rx.recv_timeout(Duration::from_secs(5)).unwrap();
-        if ev["type"] == kind {
-            return ev;
-        }
-    };
-
-    // Claude: live default model + Fable 5.2, pids, approval, cancel, and stop
-    let (cid, rx) = start("claude");
-    let ready = wait(&rx, "ready");
-    assert_eq!(ready["currentModel"], "default");
-    assert_eq!(ready["currentMode"], "auto");
-    assert!(
-        ready["models"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|m| m["label"] == "Fable 5.2")
-    );
-    assert!(chat::session_pids(&handle).iter().any(|(id, _)| id == &cid));
-    block_on(chat::chat_send(
-        handle.clone(),
-        cid.clone(),
-        "hello".into(),
-        vec![],
-        None,
-        None,
-        None,
-    ))
-    .unwrap();
-    assert_eq!(wait(&rx, "delta")["text"], "hi");
-    let approval = wait(&rx, "approval");
-    block_on(chat::chat_approve(
-        handle.clone(),
-        cid.clone(),
-        approval["requestId"].as_str().unwrap().into(),
-        true,
-    ))
-    .unwrap();
-    assert!(wait(&rx, "turnDone")["error"].is_null());
-    block_on(chat::chat_cancel(handle.clone(), cid.clone())).unwrap();
-    assert!(wait(&rx, "turnDone")["error"].is_null());
-    chat::stop_session(&handle.state::<ChatSessions>(), &cid).unwrap();
-    wait(&rx, "exit");
-
-    // Codex: hidden model filtered, base64 image written to chat-images and removed on stop
-    let (xid, rx) = start("codex");
-    let ready = wait(&rx, "ready");
-    assert_eq!(ready["models"].as_array().unwrap().len(), 1);
-    assert_eq!(ready["models"][0]["id"], "gpt-6");
-    let img = ChatImageInput {
-        name: "shot.png".into(),
-        mime_type: "image/png".into(),
-        data_base64: "iVBORw0KGgo=".into(),
-    };
-    block_on(chat::chat_send(
-        handle.clone(),
-        xid.clone(),
-        "look".into(),
-        vec![img],
-        None,
-        None,
-        None,
-    ))
-    .unwrap();
-    assert_eq!(wait(&rx, "delta")["text"], "ok");
-    assert!(wait(&rx, "turnDone")["error"].is_null());
-    let images_dir = workspace.data().join("chat-images");
-    assert!(fs::read_dir(&images_dir).unwrap().next().is_some());
-    chat::stop_session(&handle.state::<ChatSessions>(), &xid).unwrap();
-    assert!(fs::read_dir(&images_dir).unwrap().next().is_none());
-
-    // Agy ACP: configOptions models preferred, model/effort/mode switch via set_config_option
-    let (aid, rx) = start("gemini");
-    let ready = wait(&rx, "ready");
-    assert_eq!(ready["currentModel"], "gemini-4-neon");
-    assert_eq!(ready["models"].as_array().unwrap().len(), 2);
-    assert_eq!(
-        ready["models"][0]["efforts"],
-        serde_json::json!(["low", "high"])
-    );
-    block_on(chat::chat_send(
-        handle.clone(),
-        aid.clone(),
-        "hi".into(),
-        vec![],
-        Some("gemini-4-carbon".into()),
-        Some("low".into()),
-        Some("plan".into()),
-    ))
-    .unwrap();
-    assert_eq!(wait(&rx, "delta")["text"], "yo");
-    assert!(wait(&rx, "turnDone")["error"].is_null());
-    let calls = fs::read_to_string(home().path.join("acp-calls")).unwrap();
-    assert!(
-        calls.contains(r#""configId":"model""#)
-            && calls.contains(r#""configId":"thought_level""#)
-            && calls.contains(r#""configId":"mode""#)
-    );
-    chat::stop_session(&handle.state::<ChatSessions>(), &aid).unwrap();
 }

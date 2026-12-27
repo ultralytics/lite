@@ -2,7 +2,7 @@
 
 import { invoke } from "@tauri-apps/api/core";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
-import { ArrowUp, Check, ChevronDown, ChevronRight, ImagePlus, Square, Terminal, Wrench, X } from "lucide-react";
+import { ArrowUp, Check, ChevronDown, ChevronRight, ImagePlus, Play, Square, Terminal, Wrench, X } from "lucide-react";
 import {
   lazy,
   memo,
@@ -17,15 +17,8 @@ import {
 } from "react";
 
 import { ProviderIcon } from "@/brand-icons";
-import {
-  type Attachment,
-  type ChatItem,
-  type ChatOptions,
-  decideApproval,
-  readChat,
-  sendChatMessage,
-  subscribeChat,
-} from "@/chat-store";
+import type { Attachment, ChatOptions } from "@/chat-protocol";
+import { type ChatItem, cancelChat, decideApproval, readChat, sendChatMessage, subscribeChat } from "@/chat-store";
 import { ActionIconButton, Button } from "@/components/ui/button";
 import {
   DropdownMenu,
@@ -40,26 +33,25 @@ import { ScrollArea } from "@/components/ui/scroll-area";
 import { Spinner } from "@/components/ui/spinner";
 import { toast } from "@/components/ui/toast";
 import { AUTH_PROVIDERS } from "@/provider-auth";
-import { type Agent, DIRECT_IMAGE, folderName, type ModelProvider, type Session, sessionLabel } from "@/types";
-
-export { clearChat, launchChatSession, resetChat, switchChatSession } from "@/chat-store";
+import { type Agent, folderName, type ModelProvider, type Session, sessionLabel } from "@/types";
 
 const MarkdownPreview = lazy(() => import("@/code-preview").then((m) => ({ default: m.MarkdownPreview })));
 const PreviewImage = lazy(() => import("@/code-preview").then((m) => ({ default: m.PreviewImage })));
 
-const MAX_IMAGE_BYTES = 10_000_000;
+// What one message's images may add up to, as data URLs a third larger than their files
+const MAX_IMAGE_CHARS = 13_400_000;
 const PROVIDERS = Object.values(AUTH_PROVIDERS);
 const PROVIDER_OPTIONS = PROVIDERS.map(({ id, agent, provider }) => ({
   value: id,
   label: sessionLabel({ agent, provider }),
   icon: <ProviderIcon agent={agent} provider={provider} />,
 }));
-const NOOP_SUBSCRIBE = () => () => {};
-const toBytes = (bytes: ArrayBuffer | number[]) => (bytes instanceof ArrayBuffer ? bytes : Uint8Array.from(bytes));
 const PRE = "max-h-64 overflow-auto rounded-md bg-muted/60 p-2.5 font-mono text-xs whitespace-pre-wrap wrap-anywhere";
 const SHELL_TOOL = /^(?:\S*[\\/])?(?:(?:ba|z|fi)?sh|pwsh|powershell|shell|exec|run|command|terminal)\b/i;
 
 interface ChatHandlers {
+  starting: boolean;
+  onResume: () => void;
   onSwitchProvider: (agent: Agent, provider?: ModelProvider) => void;
   onOptionsChange: (patch: ChatOptions) => void;
   onPrompt: (text: string) => void;
@@ -104,6 +96,13 @@ const ChatRow = memo(function ChatRow({
   cwd: string;
   onOpenFile: (file: { path: string; line?: number }) => void;
 }) {
+  const openPath = useCallback(
+    (target: string) => {
+      const [, path, line] = /^(.+?)(?::(\d+)(?::\d+)?)?$/.exec(target) ?? [];
+      if (path) onOpenFile({ path, line: line ? Number(line) : undefined });
+    },
+    [onOpenFile],
+  );
   switch (item.kind) {
     case "user":
       return (
@@ -127,10 +126,7 @@ const ChatRow = memo(function ChatRow({
             rootId={rootId}
             // Links resolve against a file's folder, and the trailing slash makes that the session's own
             path={`${cwd}/`}
-            onOpenPath={(target) => {
-              const [, path, line] = /^(.+?)(?::(\d+)(?::\d+)?)?$/.exec(target) ?? [];
-              if (path) onOpenFile({ path, line: line ? Number(line) : undefined });
-            }}
+            onOpenPath={openPath}
           />
         </Suspense>
       );
@@ -183,50 +179,43 @@ const ChatRow = memo(function ChatRow({
         </Disclosure>
       );
     }
-    case "image": {
-      const alt = item.alt || "Generated image";
-      const className = "max-h-96 max-w-full self-start rounded-lg";
-      if (DIRECT_IMAGE.test(item.src))
-        return <img src={item.src} alt={alt} title={alt} decoding="async" className={className} />;
+    case "image":
       return (
         <Suspense fallback={null}>
-          <PreviewImage src={item.src} alt={alt} rootId={rootId} className={className} />
+          <PreviewImage
+            src={item.src}
+            alt="From the agent"
+            path={`${cwd}/`}
+            rootId={rootId}
+            className="max-h-96 max-w-full self-start rounded-lg"
+          />
         </Suspense>
       );
-    }
-    case "approval": {
-      const answer = (decision: "allow" | "deny") => {
-        decideApproval(sessionId, item.key, decision);
-        void invoke("chat_approve", { sessionId, requestId: item.requestId, allow: decision === "allow" }).catch(
-          (reason) => {
-            decideApproval(sessionId, item.key);
-            toast.add({ title: "Could not answer the request", description: String(reason), type: "error" });
-          },
-        );
-      };
+    case "approval":
       return (
         <div className="flex flex-col gap-2 rounded-lg border border-warning/40 bg-warning/10 p-3 text-sm">
           <p className="font-medium wrap-anywhere">{item.title}</p>
           {item.detail ? <pre className={PRE}>{item.detail}</pre> : null}
           <div className="flex items-center justify-end gap-2">
-            {item.decision || !live ? (
+            {item.decision ? (
               <span role="status" className="text-xs text-muted-foreground">
                 {item.decision === "allow" ? "Allowed" : item.decision === "deny" ? "Denied" : "Not answered"}
               </span>
             ) : (
               <>
-                <Button variant="outline" size="sm" onClick={() => answer("deny")}>
+                <Button variant="outline" size="sm" onClick={() => decideApproval(sessionId, item, "deny")}>
                   Deny
                 </Button>
-                <Button size="sm" onClick={() => answer("allow")}>
-                  Allow
-                </Button>
+                {item.allow ? (
+                  <Button size="sm" onClick={() => decideApproval(sessionId, item, "allow")}>
+                    Allow
+                  </Button>
+                ) : null}
               </>
             )}
           </div>
         </div>
       );
-    }
     case "error":
       return (
         <p
@@ -292,6 +281,8 @@ function ChatComposer({
   session,
   active,
   chat,
+  starting,
+  onResume,
   onSend,
   onSwitchProvider,
   onOptionsChange,
@@ -303,16 +294,17 @@ function ChatComposer({
   onSend: () => void;
 }) {
   const { id: sessionId, rootId } = session;
-  const { ready, working, models, currentModel, modes, currentMode } = chat;
+  const { ready, working, models, modes, current } = chat;
   const [draft, setDraft] = useState("");
   const [images, setImages] = useState<Attachment[]>([]);
+  // Files finish reading in any order, each adding to what the ones before it attached
+  const attached = useRef(images);
+  attached.current = images;
   const input = useRef<HTMLTextAreaElement>(null);
   const picker = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
-    const focused = document.activeElement;
-    if (active && (!focused || focused === document.body || focused.closest("[data-chat-pane]")))
-      input.current?.focus();
+    if (active) input.current?.focus();
   }, [active]);
 
   // biome-ignore lint/correctness/useExhaustiveDependencies: the draft is what changes the height being measured
@@ -326,12 +318,14 @@ function ChatComposer({
     for (const file of files) {
       if (!file.type.startsWith("image/")) continue;
       const name = file.name || `pasted-image.${(file.type.slice(6).split("+")[0] || "png").replace(/^jpeg$/, "jpg")}`;
-      if (file.size > MAX_IMAGE_BYTES) {
-        toast.add({ title: `${name} is larger than 10 MB`, type: "error" });
-        continue;
-      }
       const reader = new FileReader();
-      reader.onload = () => setImages((cur) => [...cur, { name, mimeType: file.type, src: String(reader.result) }]);
+      reader.onload = () => {
+        const next = [...attached.current, { name, mimeType: file.type, src: String(reader.result) }];
+        if (next.reduce((size, { src }) => size + src.length, 0) > MAX_IMAGE_CHARS)
+          return toast.add({ title: "A message can carry 10 MB of images", type: "error" });
+        attached.current = next;
+        setImages(next);
+      };
       reader.readAsDataURL(file);
     }
   }, []);
@@ -347,7 +341,7 @@ function ChatComposer({
         void invoke<ArrayBuffer | number[]>("read_image_file", { rootId, path })
           .then((bytes) =>
             attach([
-              new File([toBytes(bytes)], folderName(path), {
+              new File([new Uint8Array(bytes)], folderName(path), {
                 type: `image/${ext === "jpg" ? "jpeg" : ext}`,
               }),
             ]),
@@ -368,7 +362,7 @@ function ChatComposer({
     const pasteImage = () => {
       void invoke<ArrayBuffer | number[]>("read_clipboard_image")
         .then((bytes) => {
-          const raw = toBytes(bytes);
+          const raw = new Uint8Array(bytes);
           if (raw.byteLength) attach([new File([raw], "", { type: "image/png" })]);
         })
         .catch((reason) => toast.add({ title: "Could not paste image", description: String(reason), type: "error" }));
@@ -377,14 +371,14 @@ function ChatComposer({
     return () => el.removeEventListener("lite-paste-image", pasteImage);
   }, [attach]);
 
-  const modelId = session.model || currentModel || "";
+  const modelId = session.model || current.model || "";
   const model = models.find((item) => item.id === modelId);
   const chosenEffort =
     session.reasoningEffort && (model ? model.efforts.includes(session.reasoningEffort) : !models.length)
       ? session.reasoningEffort
       : undefined;
-  const effort = chosenEffort ?? model?.defaultEffort ?? "";
-  const modeId = session.permissionMode || currentMode || "";
+  const effort = chosenEffort ?? (modelId === current.model ? current.reasoningEffort : model?.defaultEffort) ?? "";
+  const modeId = session.permissionMode || current.permissionMode || "";
   const mode = modes.find((item) => item.id === modeId);
   const billing = session.agent === "codex" ? (session.provider ?? "openai") : undefined;
   const text = draft.trim();
@@ -393,12 +387,10 @@ function ChatComposer({
 
   const send = () => {
     if (working || !ready || !sendable) return;
-    const sentDraft = draft;
-    const sentImages = images;
     onSend();
     setDraft("");
     setImages([]);
-    void sendChatMessage(sessionId, text, sentImages, {
+    void sendChatMessage(session, text, images, {
       model: session.model,
       reasoningEffort: chosenEffort,
       permissionMode: session.permissionMode,
@@ -407,8 +399,8 @@ function ChatComposer({
         if (text) onPrompt(text);
       })
       .catch(() => {
-        setDraft((cur) => cur || sentDraft);
-        setImages((cur) => (cur.length ? cur : sentImages));
+        setDraft((cur) => cur || draft);
+        setImages((cur) => (cur.length ? cur : images));
       });
   };
 
@@ -545,12 +537,17 @@ function ChatComposer({
               size="icon-sm"
               aria-label="Stop response"
               onClick={() =>
-                void invoke("chat_cancel", { sessionId }).catch((reason) =>
+                void cancelChat(sessionId).catch((reason) =>
                   toast.add({ title: "Could not stop the response", description: String(reason), type: "error" }),
                 )
               }
             >
               <Square className="size-3 fill-current" />
+            </Button>
+          ) : !session.running && !starting ? (
+            <Button size="sm" variant="outline" onClick={onResume}>
+              <Play />
+              Resume session
             </Button>
           ) : (
             <Button size="icon-sm" aria-label="Send message" disabled={!ready || !sendable} onClick={send}>
@@ -567,9 +564,7 @@ export const ChatView = memo(function ChatView({
   session,
   active,
   onOpenFile,
-  onSwitchProvider,
-  onOptionsChange,
-  onPrompt,
+  ...handlers
 }: ChatHandlers & {
   session: Session;
   active: boolean;
@@ -577,7 +572,7 @@ export const ChatView = memo(function ChatView({
 }) {
   const { id: sessionId, rootId, cwd } = session;
   const subscribe = useCallback(
-    (listener: () => void) => (active ? subscribeChat(sessionId, listener) : NOOP_SUBSCRIBE()),
+    (listener: () => void) => (active ? subscribeChat(sessionId, listener) : () => {}),
     [active, sessionId],
   );
   const chat = useSyncExternalStore(subscribe, () => readChat(sessionId));
@@ -631,9 +626,7 @@ export const ChatView = memo(function ChatView({
               item={item}
               live={
                 working &&
-                ((item.kind === "thinking" && item === last) ||
-                  (item.kind === "tool" && item.status === "running") ||
-                  (item.kind === "approval" && !item.decision))
+                ((item.kind === "thinking" && item === last) || (item.kind === "tool" && item.status === "running"))
               }
               sessionId={sessionId}
               rootId={rootId}
@@ -641,23 +634,15 @@ export const ChatView = memo(function ChatView({
               onOpenFile={onOpenFile}
             />
           ))}
-          {working && last?.kind === "user" ? (
+          {handlers.starting || (working && last?.kind === "user") ? (
             <p className="flex items-center gap-2 text-sm text-muted-foreground">
               <Spinner aria-hidden="true" className="size-3.5" />
-              Working...
+              {working ? "Working..." : "Starting..."}
             </p>
           ) : null}
         </div>
       </ScrollArea>
-      <ChatComposer
-        session={session}
-        active={active}
-        chat={chat}
-        onSend={pinToBottom}
-        onSwitchProvider={onSwitchProvider}
-        onOptionsChange={onOptionsChange}
-        onPrompt={onPrompt}
-      />
+      <ChatComposer session={session} active={active} chat={chat} onSend={pinToBottom} {...handlers} />
     </section>
   );
 });

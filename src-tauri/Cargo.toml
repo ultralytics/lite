@@ -28,7 +28,7 @@ tauri = { version = "2", features = [] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 chrono = { version = "0.4", default-features = false }
-toml_edit = "0.25"
+toml_edit = { version = "0.25", features = ["serde"] }
 atomicwrites = "0.4.4"
 portable-pty = "0.9.0"
 shell-words = "1.1.1"

@@ -23,11 +23,11 @@ import typescript from "highlight.js/lib/languages/typescript";
 import xml from "highlight.js/lib/languages/xml";
 import yaml from "highlight.js/lib/languages/yaml";
 import { type ImgHTMLAttributes, useEffect, useMemo, useRef, useState } from "react";
-import ReactMarkdown from "react-markdown";
+import ReactMarkdown, { type Components } from "react-markdown";
 import rehypeRaw from "rehype-raw";
 import rehypeSanitize from "rehype-sanitize";
 import remarkGfm from "remark-gfm";
-import { DIRECT_IMAGE, linkedFilePath } from "@/types";
+import { linkedFilePath } from "@/types";
 
 const languages = {
   bash,
@@ -96,25 +96,19 @@ export function PreviewImage({
   path,
   rootId,
   ...props
-}: ImgHTMLAttributes<HTMLImageElement> & { path?: string; rootId?: string }) {
-  const local = Boolean(
-    src && rootId && (path ? !/^(?:[a-z][a-z\d+.-]*:|\/\/|#)/i.test(src) : !DIRECT_IMAGE.test(src)),
-  );
+}: ImgHTMLAttributes<HTMLImageElement> & { path: string; rootId?: string }) {
+  const local = Boolean(src && rootId && path && !/^(?:(?!file:)[a-z][a-z\d+.-]*:|\/\/|#)/i.test(src));
   const image = useRef<HTMLImageElement>(null);
   const [resolved, setResolved] = useState<string>();
-  const [failed, setFailed] = useState(false);
   useEffect(() => {
     setResolved(undefined);
-    setFailed(false);
     if (!local || !src || !rootId) return;
     let active = true;
     let objectUrl: string | undefined;
     const observer = new IntersectionObserver((entries) => {
       if (!entries[0]?.isIntersecting) return;
       observer.disconnect();
-      const target = path ? linkedFilePath(path, src) : src;
-      if (!target) return;
-      void invoke<ArrayBuffer | number[]>("read_image_file", { rootId, path: target })
+      void invoke<ArrayBuffer | number[]>("read_image_file", { rootId, path: linkedFilePath(path, src) })
         .then((bytes) => {
           if (!active) return;
           objectUrl = URL.createObjectURL(
@@ -124,7 +118,7 @@ export function PreviewImage({
           );
           setResolved(objectUrl);
         })
-        .catch(() => active && !path && setFailed(true));
+        .catch(() => {});
     });
     if (image.current) observer.observe(image.current);
     return () => {
@@ -133,7 +127,6 @@ export function PreviewImage({
       if (objectUrl) URL.revokeObjectURL(objectUrl);
     };
   }, [local, path, rootId, src]);
-  if (failed && !path) return <span className="text-xs text-muted-foreground">Could not load {alt}</span>;
   return <img ref={image} src={local ? resolved : src} alt={alt} loading="lazy" decoding="async" {...props} />;
 }
 
@@ -166,53 +159,50 @@ export function MarkdownPreview({
   onOpenPath?: (path: string) => void;
   rootId?: string;
 }) {
+  // Each entry is a component type, so a new one would mount every code block and image again
+  const components = useMemo<Components>(
+    () => ({
+      a({ href, children }) {
+        if (!href) return <span>{children}</span>;
+        const external = /^(?:https?:)?\/\//i.test(href);
+        const local = !/^(?:[a-z][a-z\d+.-]*:|[?#])/i.test(href) && !external;
+        if (local && !onOpenPath) return <span className="text-[var(--syntax-constant)] underline">{children}</span>;
+        return (
+          <a
+            href={href}
+            onClick={(event) => {
+              if (href.startsWith("?")) event.preventDefault();
+              if (!external && !local) return;
+              event.preventDefault();
+              if (external) {
+                const url = href.startsWith("//")
+                  ? `https:${href}`
+                  : href.replace(/^https?:/i, (scheme) => scheme.toLowerCase());
+                void invoke("open_url", { url });
+              } else {
+                const target = linkedFilePath(path, href);
+                if (target) onOpenPath?.(target);
+              }
+            }}
+          >
+            {children}
+          </a>
+        );
+      },
+      code({ className, children, ...props }) {
+        const language = /language-([\w-]+)/.exec(className ?? "")?.[1];
+        const source = String(children ?? "").replace(/\n$/, "");
+        return language ? <HighlightedCode source={source} language={language} /> : <code {...props}>{children}</code>;
+      },
+      img({ node: _node, alt = "", ...props }) {
+        return <PreviewImage alt={alt} rootId={rootId} path={path} {...props} />;
+      },
+    }),
+    [onOpenPath, path, rootId],
+  );
   return (
     <article className={`markdown-viewer max-w-none ${className}`}>
-      <ReactMarkdown
-        remarkPlugins={[remarkGfm]}
-        rehypePlugins={[rehypeRaw, rehypeSanitize]}
-        components={{
-          a({ href, children }) {
-            if (!href) return <span>{children}</span>;
-            const external = /^(?:https?:)?\/\//i.test(href);
-            const local = !/^(?:[a-z][a-z\d+.-]*:|[?#])/i.test(href) && !external;
-            if (local && !onOpenPath)
-              return <span className="text-[var(--syntax-constant)] underline">{children}</span>;
-            return (
-              <a
-                href={href}
-                onClick={(event) => {
-                  if (href.startsWith("?")) event.preventDefault();
-                  if (!external && !local) return;
-                  event.preventDefault();
-                  if (external) {
-                    const url = href.startsWith("//")
-                      ? `https:${href}`
-                      : href.replace(/^https?:/i, (scheme) => scheme.toLowerCase());
-                    void invoke("open_url", { url });
-                  } else {
-                    const target = linkedFilePath(path, href);
-                    if (target) onOpenPath?.(target);
-                  }
-                }}
-              >
-                {children}
-              </a>
-            );
-          },
-          code({ className, children, ...props }) {
-            const language = /language-([\w-]+)/.exec(className ?? "")?.[1];
-            return language ? (
-              <HighlightedCode source={String(children ?? "").replace(/\n$/, "")} language={language} />
-            ) : (
-              <code {...props}>{children}</code>
-            );
-          },
-          img({ node: _node, alt = "", ...props }) {
-            return <PreviewImage alt={alt} rootId={rootId} path={path} {...props} />;
-          },
-        }}
-      >
+      <ReactMarkdown remarkPlugins={[remarkGfm]} rehypePlugins={[rehypeRaw, rehypeSanitize]} components={components}>
         {source}
       </ReactMarkdown>
     </article>
