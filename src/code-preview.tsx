@@ -100,15 +100,15 @@ function openExternal(event: MouseEvent, href: string) {
   void invoke("open_url", { url });
 }
 
-// Loading a web image sends its address out, so linkImages leaves that to a click.
+// Loading a web image sends its address out, so fromChat leaves that to a click.
 export function PreviewImage({
   src,
   alt = "",
   path,
   rootId,
-  linkImages,
+  fromChat,
   ...props
-}: ImgHTMLAttributes<HTMLImageElement> & { path: string; rootId?: string; linkImages?: boolean }) {
+}: ImgHTMLAttributes<HTMLImageElement> & { path: string; rootId?: string; fromChat?: boolean }) {
   const local = Boolean(src && rootId && path && !/^(?:(?!file:)[a-z][a-z\d+.-]*:|\/\/|#)/i.test(src));
   const image = useRef<HTMLImageElement>(null);
   const [resolved, setResolved] = useState<string>();
@@ -120,7 +120,7 @@ export function PreviewImage({
     const observer = new IntersectionObserver((entries) => {
       if (!entries[0]?.isIntersecting) return;
       observer.disconnect();
-      void invoke<ArrayBuffer | number[]>("read_image_file", { rootId, path: linkedFilePath(path, src) })
+      void invoke<ArrayBuffer | number[]>("read_image_file", { rootId, path: linkedFilePath(path, src), fromChat })
         .then((bytes) => {
           if (!active) return;
           objectUrl = URL.createObjectURL(
@@ -138,8 +138,8 @@ export function PreviewImage({
       observer.disconnect();
       if (objectUrl) URL.revokeObjectURL(objectUrl);
     };
-  }, [local, path, rootId, src]);
-  if (linkImages && src && !local && !/^data:/i.test(src))
+  }, [fromChat, local, path, rootId, src]);
+  if (fromChat && src && !local && !/^data:/i.test(src))
     return (
       <a href={src} onClick={(event) => openExternal(event, src)}>
         {alt || src}
@@ -170,14 +170,14 @@ export function MarkdownPreview({
   path = "",
   onOpenPath,
   rootId,
-  linkImages,
+  fromChat,
 }: {
   source: string;
   className?: string;
   path?: string;
   onOpenPath?: (path: string) => void;
   rootId?: string;
-  linkImages?: boolean;
+  fromChat?: boolean;
 }) {
   // Each entry is a component type, so a new one would mount every code block and image again
   const components = useMemo<Components>(
@@ -209,12 +209,12 @@ export function MarkdownPreview({
         return language ? <HighlightedCode source={source} language={language} /> : <code {...props}>{children}</code>;
       },
       img({ node: _node, alt = "", ...props }) {
-        return <PreviewImage alt={alt} rootId={rootId} path={path} linkImages={linkImages} {...props} />;
+        return <PreviewImage alt={alt} rootId={rootId} path={path} fromChat={fromChat} {...props} />;
       },
       // The other way a <picture> names a web image
-      ...(linkImages && { source: () => null }),
+      ...(fromChat && { source: () => null }),
     }),
-    [linkImages, onOpenPath, path, rootId],
+    [fromChat, onOpenPath, path, rootId],
   );
   return (
     <article className={`markdown-viewer max-w-none ${className}`}>

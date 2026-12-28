@@ -103,15 +103,18 @@ const ChatRow = memo(function ChatRow({
     },
     [onOpenFile],
   );
+  const image = (src: string, alt: string, className: string, key?: number) => (
+    <Suspense key={key} fallback={null}>
+      <PreviewImage src={src} alt={alt} title={alt} path={`${cwd}/`} rootId={rootId} fromChat className={className} />
+    </Suspense>
+  );
   switch (item.kind) {
     case "user":
       return (
         <div className="ml-auto flex max-w-[85%] flex-col gap-2 rounded-xl bg-muted/60 px-3 py-2 text-sm">
           {item.images.length ? (
             <div className="flex flex-wrap gap-2">
-              {item.images.map(({ src, name }, i) => (
-                <img key={i} src={src} alt={name} title={name} decoding="async" className="max-h-40 rounded-md" />
-              ))}
+              {item.images.map(({ src, name }, i) => image(src, name, "max-h-40 rounded-md", i))}
             </div>
           ) : null}
           {item.text ? <p className="leading-6 whitespace-pre-wrap wrap-anywhere">{item.text}</p> : null}
@@ -127,7 +130,7 @@ const ChatRow = memo(function ChatRow({
             // Links resolve against a file's folder, and the trailing slash makes that the session's own
             path={`${cwd}/`}
             onOpenPath={openPath}
-            linkImages
+            fromChat
           />
         </Suspense>
       );
@@ -181,18 +184,7 @@ const ChatRow = memo(function ChatRow({
       );
     }
     case "image":
-      return (
-        <Suspense fallback={null}>
-          <PreviewImage
-            src={item.src}
-            alt="From the agent"
-            path={`${cwd}/`}
-            rootId={rootId}
-            linkImages
-            className="max-h-96 max-w-full self-start rounded-lg"
-          />
-        </Suspense>
-      );
+      return image(item.src, "From the agent", "max-h-96 max-w-full self-start rounded-lg");
     case "approval":
       return (
         <div className="flex flex-col gap-2 rounded-lg border border-warning/40 bg-warning/10 p-3 text-sm">

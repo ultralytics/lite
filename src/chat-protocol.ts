@@ -1,12 +1,8 @@
 // Ultralytics 🚀 AGPL-3.0 License - https://ultralytics.com/license
 
-import type { Agent } from "@/types";
+import type { Agent, Session } from "@/types";
 
-export interface ChatOptions {
-  model?: string;
-  reasoningEffort?: string;
-  permissionMode?: string;
-}
+export type ChatOptions = Pick<Session, "model" | "reasoningEffort" | "permissionMode">;
 
 export interface ChatModel {
   id: string;
@@ -57,6 +53,7 @@ type Json = any;
 
 interface Connection {
   cwd: string;
+  historyLimit: number;
   emit: (event: ChatEvent) => void;
   write: (message: Json) => void;
 }
@@ -64,7 +61,7 @@ interface Connection {
 // Everything received before `start` settles is the conversation being resumed, not a running turn.
 interface ChatDriver {
   start: (resumeId?: string) => Promise<void>;
-  receive: (message: Json) => void;
+  receive: (message: Json, chars: number) => void;
   send: (text: string, images: Attachment[], options: ChatOptions) => Promise<void>;
   cancel: () => Promise<unknown>;
 }
@@ -184,15 +181,12 @@ function claude({ emit, write }: Connection): ChatDriver {
   return {
     async start() {
       const { models, current_permission_mode: permissionMode } = await request("initialize");
-      const { applied, effective } = await request("get_settings");
+      const { applied } = await request("get_settings");
       current = {
         model: models.find((model: Json) => model.resolvedModel === applied.model)?.value ?? applied.model,
         reasoningEffort: applied.effort ?? undefined,
         permissionMode,
       };
-      // Auto replaces asking about everything unless that was configured, and some models and organizations refuse it
-      if (permissionMode === "default" && !effective?.permissions?.defaultMode)
-        await apply({ permissionMode: "auto" }).catch(() => {});
       replaying = false;
       emit({
         type: "ready",
@@ -301,10 +295,10 @@ function claude({ emit, write }: Connection): ChatDriver {
   };
 }
 
-function codex({ cwd, emit, write }: Connection): ChatDriver {
+function codex({ cwd, emit, write, historyLimit }: Connection): ChatDriver {
   const { request, settle, notify, reply, refuse } = jsonRpc(write);
   let threadId = "";
-  let current: ChatOptions = {};
+  let received = 0;
   let sandbox = "";
   let config: Json;
   let turn: Promise<Json> | undefined;
@@ -356,31 +350,24 @@ function codex({ cwd, emit, write }: Connection): ChatDriver {
         capabilities: { experimentalApi: true },
       });
       notify("initialized");
-      const [models, settings, opened] = await Promise.all([
+      const [models, opened] = await Promise.all([
         request("model/list", {}).catch(() => ({})),
-        request("config/read", { cwd }).catch(() => ({})),
         resumeId
           ? request("thread/resume", { threadId: resumeId, cwd, config, excludeTurns: true })
           : request("thread/start", { cwd, config }),
       ]);
       threadId = opened.thread.id;
       sandbox = opened.sandbox.type;
-      const mode = CODEX_MODES.find((item) => item.sandbox === sandbox && item.approval === opened.approvalPolicy)?.id;
-      current = {
-        model: opened.model,
-        reasoningEffort: opened.reasoningEffort ?? undefined,
-        // Codex can have OpenAI's own models review approvals, unless the user asked to see them
-        permissionMode:
-          mode === "workspace-write" &&
-          opened.modelProvider === "openai" &&
-          (config?.approvals_reviewer ?? settings.config?.approvals_reviewer) !== "user"
-            ? "auto"
-            : mode,
-      };
+      const mode = CODEX_MODES.find(
+        (item) =>
+          item.sandbox === sandbox &&
+          item.approval === opened.approvalPolicy &&
+          item.reviewer === opened.approvalsReviewer,
+      );
       // One turn at a time, since each can carry images and arrives on a single line
       const turns: Json[] = [];
       let cursor: Json = resumeId ? null : undefined;
-      while (cursor !== undefined && turns.length < MAX_TURNS) {
+      while (cursor !== undefined && turns.length < MAX_TURNS && received < historyLimit) {
         const page = { threadId, cursor, limit: 1, sortDirection: "desc", itemsView: "full" };
         const { data, nextCursor } = await request("thread/turns/list", page);
         turns.unshift(...data);
@@ -400,10 +387,15 @@ function codex({ cwd, emit, write }: Connection): ChatDriver {
             older: /^(?:legacy|previous generation)\b/i.test(model.description),
           })),
         modes: CODEX_MODES,
-        current,
+        current: {
+          model: opened.model,
+          reasoningEffort: opened.reasoningEffort ?? undefined,
+          permissionMode: mode?.id,
+        },
       });
     },
-    receive(message) {
+    receive(message, chars) {
+      received += chars;
       const { id, method, params = {} } = message;
       if (!method) return settle(message);
       // Lite writes this one, ahead of anything Codex says
@@ -441,9 +433,7 @@ function codex({ cwd, emit, write }: Connection): ChatDriver {
       }
     },
     async send(text, images, options) {
-      // A mode other than Auto that nobody picked is the configuration's, which already applies
-      const mode = options.permissionMode ?? (current.permissionMode === "auto" ? "auto" : undefined);
-      const policy = CODEX_MODES.find((item) => item.id === mode);
+      const policy = CODEX_MODES.find((item) => item.id === options.permissionMode);
       const input: Json[] = images.map(({ src }) => ({ type: "image", url: src }));
       if (text) input.push({ type: "text", text });
       turn = request("turn/start", {
@@ -470,7 +460,7 @@ function codex({ cwd, emit, write }: Connection): ChatDriver {
   };
 }
 
-function acp({ cwd, emit, write }: Connection, agent: Agent): ChatDriver {
+function acp({ cwd, emit, write }: Connection): ChatDriver {
   const { request, settle, notify, reply, refuse } = jsonRpc(write);
   const approvals = new Set<Json>();
   let sessionId = "";
@@ -511,31 +501,28 @@ function acp({ cwd, emit, write }: Connection, agent: Agent): ChatDriver {
         : request("session/new", folder));
       sessionId = opened.sessionId ?? resumeId;
       emit({ type: "session", id: sessionId });
-      configure(opened.configOptions);
-      // Kimi's Auto also runs sensitive operations unasked, and Qwen refuses it in a folder it does not trust
-      if (agent !== "kimi" && current.permissionMode === "default") await choose("mode")("auto").catch(() => {});
       ready = true;
-      configure();
+      configure(opened.configOptions);
     },
     receive(message) {
       const { id, method, params } = message;
       if (!method) return settle(message);
       if (method === "session/request_permission") {
         const { options, toolCall } = params;
-        const pick = (kind: string) => options.find((item: Json) => item.kind.startsWith(kind))?.optionId;
+        const pick = (kind: string) => options.find((item: Json) => item.kind === kind)?.optionId;
         const answer = (optionId?: string) => {
           approvals.delete(id);
           reply(id, { outcome: optionId ? { outcome: "selected", optionId } : { outcome: "cancelled" } });
         };
-        // Some agents list a standing permission ahead of this one
-        const allow = pick("allow_once") ?? pick("allow");
+        // A single click cannot grant standing permission.
+        const allow = pick("allow_once");
         approvals.add(id);
         return emit({
           type: "approval",
           title: toolCall.title ?? toolCall.name ?? "Approve tool",
           detail: pretty(toolCall.rawInput),
           allow: allow && (() => answer(allow)),
-          deny: () => answer(pick("reject")),
+          deny: () => answer(pick("reject_once")),
         });
       }
       if (id !== undefined) return refuse(message);
@@ -620,5 +607,5 @@ function acp({ cwd, emit, write }: Connection, agent: Agent): ChatDriver {
 }
 
 export function chatDriver(agent: Agent, connection: Connection): ChatDriver {
-  return (agent === "claude" ? claude : agent === "codex" ? codex : acp)(connection, agent);
+  return (agent === "claude" ? claude : agent === "codex" ? codex : acp)(connection);
 }

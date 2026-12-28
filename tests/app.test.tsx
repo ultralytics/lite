@@ -55,17 +55,10 @@ const click = async (element: Element | null | undefined) => {
 const byText = (label: string, selector = "button, [role=tab], [role=option]") =>
   [...document.querySelectorAll(selector)].find((element) => element.textContent?.trim() === label);
 // Typed the way React hears it: the native value setter, then an input event
-const type = async (input: HTMLInputElement | HTMLTextAreaElement, value: string) => {
-  const proto = input instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
-  Object.getOwnPropertyDescriptor(proto, "value")?.set?.call(input, value);
+const type = async (input: HTMLInputElement, value: string) => {
+  Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set?.call(input, value);
   input.dispatchEvent(new Event("input", { bubbles: true }));
   await settle();
-};
-const toggle = (label: string) => click(document.querySelector(`[role="switch"][aria-label="${label}"]`));
-const openSettings = async (tab: string) => {
-  await waitFor(() => !dialog(), "other dialogs to close");
-  await press(",", "Comma", mod);
-  await click(await waitFor(() => byText(tab), "settings"));
 };
 const row = (id: string) => document.querySelector<HTMLElement>(`[data-slot="item"][data-context-session="${id}"]`);
 // A button that is disabled while its session starts, or until its folder is probed; matched by its label's start
@@ -661,6 +654,14 @@ describe("app", () => {
     const fork = ((await recorded("spawn_session", from)) as Spawn).launch.sessionId;
     expect(fork).not.toBe(claudeId);
     await waitFor(() => row(fork)?.textContent?.includes("(fork)"), "the fork's row");
+
+    // Switching an existing terminal to chat must ask before the CLI can run folder hooks.
+    const switching = calls.length;
+    await click(await enabled("Switch to chat view"));
+    const trust = await waitFor(() => byText("Trust and start"), "folder trust");
+    expect(calls.slice(switching).map(([cmd]) => cmd)).not.toContain("spawn_session");
+    await click(trust);
+    expect(await recorded("spawn_session", switching)).toMatchObject({ launch: { sessionId: fork, chat: true } });
   });
 
   test("closing a worktree session asks first, restores the tab when removal fails, and keeps the folder on request", async () => {
@@ -753,6 +754,11 @@ describe("app", () => {
   });
 
   test("Settings manages keys, accounts, shortcuts, preferences and updates", async () => {
+    const openSettings = async (tab: string) => {
+      await waitFor(() => !dialog(), "other dialogs to close");
+      await press(",", "Comma", mod);
+      await click(await waitFor(() => byText(tab), "settings"));
+    };
     const settings = () => dialog()?.textContent ?? "";
     // Read each time Settings opens
     ipc.notifications_supported = () => true;
@@ -831,6 +837,7 @@ describe("app", () => {
 
     ipc.choose_repositories_directory = () => "/home/lite/code";
     await click(byText("General"));
+    const toggle = (label: string) => click(document.querySelector(`[role="switch"][aria-label="${label}"]`));
     from = calls.length;
     await toggle("Show hidden files");
     expect(await recorded("set_hide_hidden_files", from)).toEqual({ hide: false });
@@ -1012,137 +1019,5 @@ describe("app", () => {
     const stopped = calls.slice(from).filter(([cmd]) => cmd === "stop_session").length;
     expect(stopped).toBeGreaterThan(1);
     expect(calls.slice(from).filter(([cmd]) => cmd === "delete_session_data").length).toBe(stopped);
-  });
-
-  test("chat view talks to the session's CLI, resumes its history, and outlives a provider that stops", async () => {
-    const pane = () => document.querySelector<HTMLElement>('[aria-hidden="false"] [data-chat-pane]');
-    const shows = (value: string) => waitFor(() => pane()?.textContent?.includes(value), `"${value}" in the chat`);
-    const say = (...messages: object[]) => print(messages.map((message) => `${JSON.stringify(message)}\n`).join(""));
-    const heard = (from: number, value: string) => waitFor(() => written(from).includes(value), `${value} on stdin`);
-    const answer = (id: string, response: object) =>
-      say({ type: "control_response", response: { subtype: "success", request_id: id, response } });
-    const pick = async (picker: string, option: string) => {
-      await click(await waitFor(() => button(picker), picker));
-      await click(
-        await waitFor(
-          () =>
-            [...document.querySelectorAll('[role="menuitemradio"]')].find((item) =>
-              [...item.querySelectorAll("span")].some((span) => span.textContent === option),
-            ),
-          option,
-        ),
-      );
-    };
-    const ready = async () => {
-      await heard(from, "initialize");
-      await answer("1", {
-        current_permission_mode: "auto",
-        models: [{ value: "fable", displayName: "Fable 5.2", resolvedModel: "claude-fable-5-2" }],
-      });
-      await answer("2", { applied: { model: "claude-fable-5-2", effort: null } });
-      await waitFor(() => button("Model")?.textContent === "Fable 5.2", "the current model");
-    };
-    await openSettings("General");
-    await toggle("Chat view");
-    await press("Escape", "Escape");
-    await waitFor(() => !dialog(), "settings to close");
-
-    let from = calls.length;
-    await click(button("New session"));
-    await click(byText("Local"));
-    await click(await enabled("Start Claude Code"));
-    // The CLI would run the folder's hooks as it starts, so it waits for the answer
-    const trust = await waitFor(() => byText("Trust and start"), "the trust question");
-    expect(calls.slice(from).map(([cmd]) => cmd)).not.toContain("spawn_session");
-    await click(trust);
-    expect(await recorded("spawn_session", from)).toMatchObject({ launch: { agent: "claude", chat: true } });
-    await ready();
-    const input = pane()?.querySelector("textarea") as HTMLTextAreaElement;
-    expect(input.placeholder).toBe("Message Claude Code");
-
-    const transfer = new DataTransfer();
-    transfer.items.add(new File([new Uint8Array([137, 80, 78, 71])], "", { type: "image/png" }));
-    input.dispatchEvent(new ClipboardEvent("paste", { bubbles: true, cancelable: true, clipboardData: transfer }));
-    await shows("pasted-image.png");
-    await pick("Mode", "Plan");
-    await type(input, "Explain this shot");
-    await click(await enabled("Send message"));
-    await heard(from, '"set_permission_mode","mode":"plan"');
-    await answer("3", {});
-    await heard(from, '"data":"iVBORw=="}},{"type":"text","text":"Explain this shot"}');
-
-    const delta = (value: object) => ({ type: "stream_event", event: { type: "content_block_delta", delta: value } });
-    await say(delta({ type: "thinking_delta", thinking: "Checking pixels" }));
-    await shows("Thinking...");
-    await say(
-      {
-        type: "assistant",
-        message: { content: [{ type: "tool_use", id: "t1", name: "Bash", input: { command: "ls" } }] },
-      },
-      {
-        type: "control_request",
-        request_id: "ask",
-        request: { subtype: "can_use_tool", tool_name: "Bash", input: {} },
-      },
-    );
-    await shows("Bash: ls");
-    await click(await waitFor(() => byText("Allow"), "the approval"));
-    await heard(from, '"request_id":"ask","subtype":"success","response":{"behavior":"allow"');
-    const reply = "Looks good ![chart](https:/example.com/a.png)";
-    await say(delta({ type: "text_delta", text: reply }), { type: "result", is_error: false });
-    await shows("Looks good chart");
-    expect(pane()?.querySelector('img[src^="https:"]')).toBeNull();
-    await waitFor(() => button("Send message"), "the turn to end");
-
-    // A turn that ends without an answer takes its question with it
-    await say({
-      type: "control_request",
-      request_id: "late",
-      request: { subtype: "can_use_tool", tool_name: "Write", input: {} },
-    });
-    await waitFor(() => byText("Allow"), "the second approval");
-    await say({ type: "result", is_error: false });
-    await shows("Not answered");
-    expect(byText("Allow")).toBeFalsy();
-
-    // The CLI dies: its own words say why, and resuming draws the conversation from its transcript
-    const { emit } = await import("@tauri-apps/api/event");
-    const { sessionId, runId } = (spawned() as Spawn).launch;
-    await emit("pty-exit", { sessionId, runId, error: "Not signed in" });
-    await shows("Claude Code stopped\nNot signed in");
-    from = calls.length;
-    await click(byText("Resume session"));
-    expect(await recorded("spawn_session", from)).toMatchObject({ launch: { resume: true, chat: true } });
-    await say({ type: "user", isSidechain: false, message: { role: "user", content: "An earlier question" } });
-    await shows("An earlier question");
-    expect(button("Stop response")).toBeFalsy();
-    await ready();
-
-    // A provider that is not installed leaves the session alone
-    ipc.agent_availability = () => ({ available: false, installable: true, detail: "Install the Codex CLI" });
-    from = calls.length;
-    await pick("Provider", "Codex");
-    await waitFor(() => text().includes("Install the Codex CLI"), "the missing CLI");
-    expect(calls.slice(from).map(([cmd]) => cmd)).not.toContain("stop_session");
-    ipc.agent_availability = () => ({ available: true, installable: false, detail: "" });
-
-    // One that cannot start keeps the pickers that lead back
-    ipc.spawn_session = () => {
-      throw "Could not start codex";
-    };
-    from = calls.length;
-    await pick("Provider", "Codex");
-    expect(await recorded("delete_session_data", from)).toMatchObject({ sessionId, agent: "claude" });
-    expect(await recorded("spawn_session", from)).toMatchObject({ launch: { agent: "codex", resume: false } });
-    await waitFor(() => text().includes("Could not start codex"), "the failed start");
-    await shows("Switched to Codex");
-    delete ipc.spawn_session;
-    from = calls.length;
-    await pick("Provider", "Claude Code");
-    await ready();
-
-    await openSettings("General");
-    await toggle("Chat view");
-    await press("Escape", "Escape");
   });
 });

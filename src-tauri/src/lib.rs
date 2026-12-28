@@ -4,7 +4,7 @@ use atomicwrites::{AllowOverwrite, AtomicFile};
 use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     fs,
     io::{BufRead, BufReader, Read, Seek, SeekFrom, Write},
     path::{Component, Path, PathBuf},
@@ -1308,6 +1308,14 @@ fn scoped_ssh_script(root: &SshRoot, path: &str, command: &str) -> Result<String
     Ok(ssh_file_script(&path, &format!("{scope}{command}")))
 }
 
+fn scoped_path(root: &Path, path: &Path) -> Result<PathBuf, String> {
+    let path = fs::canonicalize(path).map_err(|error| error.to_string())?;
+    if !path.starts_with(root) {
+        return Err("Path is outside the selected folder".into());
+    }
+    Ok(path)
+}
+
 // Deletion scopes the selected entry through its canonical parent rather than canonicalizing the
 // entry itself: following a symlink here would delete its target instead of the link the user chose.
 fn scoped_entry(root: &Path, path: &str) -> Result<PathBuf, String> {
@@ -1316,11 +1324,7 @@ fn scoped_entry(root: &Path, path: &str) -> Result<PathBuf, String> {
         return Err("Path is outside the selected folder".into());
     };
     let parent = path.parent().ok_or("Path is outside the selected folder")?;
-    let parent = fs::canonicalize(parent).map_err(|error| error.to_string())?;
-    if !parent.starts_with(root) {
-        return Err("Path is outside the selected folder".into());
-    }
-    Ok(parent.join(name))
+    Ok(scoped_path(root, parent)?.join(name))
 }
 
 fn remove_entry(path: &Path) -> Result<(), String> {
@@ -2326,28 +2330,6 @@ fn claude_transcript(home: &Path, id: &str) -> Option<PathBuf> {
         .flatten()
         .map(|project| project.path().join(format!("{id}.jsonl")))
         .find(|path| path.is_file())
-}
-
-// Claude alone does not replay a conversation it resumes over pipes, so its latest messages come from
-// the transcript, in the shape it streams them.
-fn claude_history(path: &Path) -> Vec<u8> {
-    const MAX_MESSAGES: usize = 400;
-    let mut messages = VecDeque::new();
-    for line in fs::File::open(path)
-        .map(|file| BufReader::new(file).lines().map_while(Result::ok))
-        .into_iter()
-        .flatten()
-        .filter(|line| {
-            line.contains(r#""isSidechain":false"#)
-                && (line.contains(r#""type":"user""#) || line.contains(r#""type":"assistant""#))
-        })
-    {
-        if messages.len() == MAX_MESSAGES {
-            messages.pop_front();
-        }
-        messages.push_back(line + "\n");
-    }
-    messages.into_iter().collect::<String>().into_bytes()
 }
 
 fn claude_transcript_has_messages(path: &Path) -> bool {
@@ -3786,13 +3768,16 @@ fn codex_requests(
 }
 
 fn file_tail(path: &Path) -> Option<String> {
-    const TAIL_BYTES: u64 = 256 * 1024;
+    read_file_tail(path, 256 * 1024)
+}
+
+fn read_file_tail(path: &Path, limit: u64) -> Option<String> {
     let mut file = fs::File::open(path).ok()?;
     let length = file.metadata().ok()?.len();
-    file.seek(SeekFrom::Start(length.saturating_sub(TAIL_BYTES)))
+    file.seek(SeekFrom::Start(length.saturating_sub(limit)))
         .ok()?;
     let mut tail = Vec::new();
-    file.take(TAIL_BYTES).read_to_end(&mut tail).ok()?;
+    file.take(limit).read_to_end(&mut tail).ok()?;
     Some(String::from_utf8_lossy(&tail).into_owned())
 }
 
@@ -7227,7 +7212,23 @@ async fn spawn_session<R: Runtime>(
             && let Some(path) =
                 claude_transcript(&provider_home(&app, "claude", account.as_deref())?, id)
         {
-            preface = claude_history(&path);
+            // Bound replay before sending it over the bridge, including messages with inline images.
+            let history = read_file_tail(&path, 20_000_000).unwrap_or_default();
+            let messages = history
+                .lines()
+                .rev()
+                .filter(|line| {
+                    line.starts_with('{')
+                        && line.contains(r#""isSidechain":false"#)
+                        && (line.contains(r#""type":"user""#)
+                            || line.contains(r#""type":"assistant""#))
+                })
+                .take(400)
+                .collect::<Vec<_>>();
+            for line in messages.into_iter().rev() {
+                preface.extend_from_slice(line.as_bytes());
+                preface.push(b'\n');
+            }
         }
         command.args(chat_arguments(&agent));
     }
@@ -7737,10 +7738,7 @@ async fn list_directory(
     let root = root_path(&roots, &root_id)?;
     let hide_hidden = settings.hide_hidden.load(Ordering::Relaxed);
     tauri::async_runtime::spawn_blocking(move || {
-        let path = fs::canonicalize(path).map_err(|error| error.to_string())?;
-        if !path.starts_with(&root) {
-            return Err("Path is outside the selected folder".into());
-        }
+        let path = scoped_path(&root, Path::new(&path))?;
         let after =
             after.map(|cursor| directory_key(&cursor.name, &cursor.path, cursor.is_directory));
         let mut page = BTreeMap::new();
@@ -7912,6 +7910,7 @@ async fn read_image_file(
     roots: State<'_, Roots>,
     root_id: String,
     path: String,
+    from_chat: Option<bool>,
 ) -> Result<tauri::ipc::Response, String> {
     let bytes = if let Some(root) = ssh_root(&roots, &root_id)? {
         tauri::async_runtime::spawn_blocking(move || {
@@ -7929,7 +7928,16 @@ async fn read_image_file(
         .await
         .map_err(|error| error.to_string())??
     } else {
+        // Only a chat can supply an image path without the user opening or dropping a file.
+        let root = from_chat
+            .unwrap_or(false)
+            .then(|| root_path(&roots, &root_id))
+            .transpose()?;
         tauri::async_runtime::spawn_blocking(move || {
+            let path = match root {
+                Some(root) => scoped_path(&root, Path::new(&path))?,
+                None => PathBuf::from(path),
+            };
             let mut bytes = Vec::new();
             fs::File::open(path)
                 .and_then(|file| file.take(MAX_IMAGE_BYTES + 1).read_to_end(&mut bytes))

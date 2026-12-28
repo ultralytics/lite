@@ -178,6 +178,17 @@ export function readTerminalStream(sessionId: string) {
   return buffer.chunks.map((chunk) => decoder.decode(chunk, { stream: true })).join("") + decoder.decode();
 }
 
+// Acknowledge consumed bytes in batches below the native reader's backlog limit.
+export function outputAcknowledgment(sessionId: string) {
+  let bytes = 0;
+  return (data: Uint8Array) => {
+    bytes += data.byteLength;
+    if (bytes < 64 * 1024) return;
+    void invoke("acknowledge_output", { sessionId, bytes }).catch(() => {});
+    bytes = 0;
+  };
+}
+
 // The terminal owns what its control stream means. Consumers that need what a person can actually
 // read ask that owner instead of guessing at cursor movement, erased lines, and soft wrapping.
 export function connectTerminalOutput(sessionId: string, read: () => string) {

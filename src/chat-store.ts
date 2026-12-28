@@ -2,20 +2,13 @@
 
 import { invoke } from "@tauri-apps/api/core";
 
-import {
-  type Attachment,
-  type ChatEvent,
-  type ChatMode,
-  type ChatModel,
-  type ChatOptions,
-  type ChatTool,
-  chatDriver,
-} from "@/chat-protocol";
+import type { Attachment, ChatEvent, ChatMode, ChatModel, ChatOptions, ChatTool, chatDriver } from "@/chat-protocol";
 import {
   connectTerminalOutput,
   MAX_OUTPUT_BYTES,
   notifySession,
   notifyTerminalOutput,
+  outputAcknowledgment,
   recordTerminalInput,
   writeSession,
 } from "@/output-store";
@@ -27,7 +20,6 @@ const MAX_CHARS = 20_000_000;
 const MAX_TEXT = 200_000;
 // A provider echoes an image back on one line, so a line can hold every image a message may carry
 const MAX_LINE = 16_000_000;
-const ACKNOWLEDGE_BYTES = 128 * 1024;
 
 type ChatContent =
   | { kind: "user"; text: string; images: Attachment[] }
@@ -75,6 +67,7 @@ function itemText(item: ChatItem) {
 }
 
 function itemSize(item: ChatItem) {
+  if (item.kind === "approval") return item.title.length + (item.detail?.length ?? 0);
   if (item.kind === "tool") return item.title.length + (item.input?.length ?? 0) + (item.output?.length ?? 0);
   const images = item.kind === "image" ? [item] : item.kind === "user" ? item.images : [];
   return images.reduce((size, { src }) => size + src.length, "text" in item ? item.text.length : 0);
@@ -92,7 +85,8 @@ function bounded(items: ChatItem[]) {
 }
 
 function updateChat(sessionId: string, change: Partial<Chat>) {
-  const next = { ...readChat(sessionId), ...change };
+  const previous = readChat(sessionId);
+  const next = { ...previous, ...change };
   // An approval belongs to the turn that asked for it
   const items = next.working
     ? next.items
@@ -100,13 +94,21 @@ function updateChat(sessionId: string, change: Partial<Chat>) {
         item.kind === "approval" && !item.decision ? { ...item, decision: "expired" as const } : item,
       );
   chats.set(sessionId, { ...next, items: bounded(items) });
-  // Each redraw parses the whole message again, which takes longer than a frame once it is long. A hidden window
-  // gets no frame, so it draws once when it is back.
+  const notify = () => {
+    for (const listener of listeners.get(sessionId) ?? []) listener();
+  };
+  // Only repeated output needs throttling. Send, stop, and approval buttons must update immediately.
+  if (
+    next.ready !== previous.ready ||
+    next.working !== previous.working ||
+    items[items.length - 1]?.kind === "approval"
+  )
+    return notify();
   if (drawing.has(sessionId)) return;
   drawing.add(sessionId);
   const draw = () => {
     drawing.delete(sessionId);
-    for (const listener of listeners.get(sessionId) ?? []) listener();
+    notify();
   };
   setTimeout(() => requestAnimationFrame(draw), 100);
 }
@@ -150,7 +152,7 @@ export interface ChatHooks {
 }
 
 // Speaks the session's protocol over the bytes and the ordered write queue every session has.
-export function connectChat(session: Session, resume: boolean, hooks: ChatHooks) {
+export async function connectChat(session: Session, resume: boolean, hooks: ChatHooks) {
   const { id, agent, account, cwd } = session;
   // A resumed conversation arrives again from its provider
   updateChat(id, { ...EMPTY, items: resume ? [] : readChat(id).items });
@@ -184,15 +186,17 @@ export function connectChat(session: Session, resume: boolean, hooks: ChatHooks)
     }
     if (readChat(id).working && (event.type === "delta" || event.type === "tool")) hooks.onWorking();
   };
+  const { chatDriver } = await import("@/chat-protocol");
   const driver = chatDriver(agent, {
     cwd,
+    historyLimit: MAX_CHARS,
     emit,
     write: (message) => writeSession(id, `${JSON.stringify(message)}\n`),
   });
   connections.set(id, { driver, hooks });
   const decoder = new TextDecoder();
   let line = "";
-  let read = 0;
+  const acknowledge = outputAcknowledgment(id);
   return {
     receive(data: Uint8Array) {
       const [rest, ...more] = decoder.decode(data, { stream: true }).split("\n");
@@ -201,7 +205,7 @@ export function connectChat(session: Session, resume: boolean, hooks: ChatHooks)
       // One message Lite misreads must not take the rest of this output, or its acknowledgment, with it
       for (const text of lines)
         try {
-          if (text.startsWith("{")) driver.receive(JSON.parse(text));
+          if (text.startsWith("{")) driver.receive(JSON.parse(text), text.length);
         } catch (error) {
           push(id, { kind: "error", text: String(error) });
         }
@@ -209,10 +213,7 @@ export function connectChat(session: Session, resume: boolean, hooks: ChatHooks)
         line = "";
         emit({ type: "turnDone", error: "The agent sent more than Lite can show at once" });
       }
-      read += data.byteLength;
-      if (read < ACKNOWLEDGE_BYTES) return;
-      void invoke("acknowledge_output", { sessionId: id, bytes: read }).catch(() => {});
-      read = 0;
+      acknowledge(data);
     },
     async start(resumeId?: string, prompt?: string) {
       try {
@@ -232,11 +233,11 @@ export async function sendChatMessage(
   { model, reasoningEffort, permissionMode }: ChatOptions,
 ) {
   const connection = connections.get(sessionId);
+  if (!connection) throw new Error("Session is not running");
   push(sessionId, { kind: "user", text, images }, { working: true });
   const [sent] = readChat(sessionId).items.slice(-1);
   if (text) recordTerminalInput(sessionId, text);
   try {
-    if (!connection) return;
     connection.hooks.onWorking();
     connection.sending = connection.driver.send(text, images, { model, reasoningEffort, permissionMode });
     await connection.sending;
@@ -244,7 +245,7 @@ export async function sendChatMessage(
     // The composer takes an unsent message back
     updateChat(sessionId, { items: readChat(sessionId).items.filter((item) => item !== sent), working: false });
     push(sessionId, { kind: "error", text: String(error) });
-    connection?.hooks.onIdle();
+    connection.hooks.onIdle();
     throw error;
   }
 }
@@ -262,6 +263,7 @@ export function decideApproval(sessionId: string, item: ChatItem, decision: "all
 }
 
 export function endChat({ id, agent, provider }: Session, error: string | null): void {
+  connections.delete(id);
   updateChat(id, { ready: false, working: false });
   push(id, { kind: "error", text: [`${sessionLabel({ agent, provider })} stopped`, error].filter(Boolean).join("\n") });
 }

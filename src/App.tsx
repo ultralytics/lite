@@ -1044,9 +1044,7 @@ function loadRecentFolders(sessions: Session[]): string[] {
   return stored ? JSON.parse(stored) : sessions.reduceRight(rememberFolder, []);
 }
 
-// Over pipes a CLI skips its own trust question and runs the folder's hooks, so a chat waits for Lite's. A
-// worktree Lite made counts as its repository.
-const trustFolder = (session: Session) => (session.worktree && session.repo) || session.cwd;
+// Over pipes a CLI skips its own trust question and runs hooks in the folder it starts in.
 const chatFolders = (): string[] => JSON.parse(localStorage.getItem(CHAT_FOLDERS_KEY) ?? "[]");
 
 function loadWorking(): Set<string> {
@@ -2641,7 +2639,7 @@ function App() {
       recoveryFailures.current.delete(session.id);
       const runId = crypto.randomUUID();
       const chat = isChatSession(session);
-      if (chat && !chatFolders().includes(trustFolder(session))) {
+      if (chat && !chatFolders().includes(session.cwd)) {
         setStartingIds((current) => without(current, session.id));
         return false;
       }
@@ -2662,7 +2660,7 @@ function App() {
           }
         }
         const connection = chat
-          ? connectChat(session, resume === true, {
+          ? await connectChat(session, resume === true, {
               onSession: (id) => {
                 void invoke("record_provider_session", { sessionId: session.id, runId, providerSessionId: id }).catch(
                   (reason) => setError(String(reason)),
@@ -3959,11 +3957,11 @@ function App() {
                                     session={session}
                                     active={active}
                                     starting={startingIds.has(session.id)}
-                                    trusted={chatFolders().includes(trustFolder(session))}
+                                    trusted={chatFolders().includes(session.cwd)}
                                     onTrust={() => {
                                       localStorage.setItem(
                                         CHAT_FOLDERS_KEY,
-                                        JSON.stringify([...chatFolders(), trustFolder(session)]),
+                                        JSON.stringify([...chatFolders(), session.cwd]),
                                       );
                                       void resumeSession(session);
                                     }}

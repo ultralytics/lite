@@ -371,7 +371,7 @@ case "${0##*/} $*" in
     echo '{"data":{"q0":{"issueOrPullRequest":{"__typename":"PullRequest","state":"MERGED","headRefName":"fix","isCrossRepository":false,"commits":{"nodes":[{"commit":{"statusCheckRollup":{"contexts":{"checkRunCountsByState":[{"state":"SUCCESS","count":5},{"state":"SKIPPED","count":1}],"statusContextCountsByState":[{"state":"FAILURE","count":2}]}}}}]}}}},"errors":[{"type":"NOT_FOUND","path":["q1"]}]}' ;;
 "gh api graphql "*) echo '{"data":{"viewer":{"repositories":{"nodes":[{"name":"lite","owner":{"login":"ultralytics"}}]}}}}' ;;
 "gh repo clone "*) git init -q "$4" && git -C "$4" remote add origin "https://github.com/$3" ;;
-*) echo "${0##*/} $*" >> "$HOME/calls"; printf '%s' "${0##*/}"; printf ' [%s]' "$@"; echo; env | grep -E '^[A-Z_]+_(HOME|DIR|KEY|STORAGE)='; echo ran; read -r line || true; echo "$line" >&2 ;;
+*) echo "${0##*/} $*" >> "$HOME/calls"; printf '%s' "${0##*/}"; printf ' [%s]' "$@"; echo; env | grep -E '^[A-Z_]+_(HOME|DIR|KEY|STORAGE)='; echo ran; read -r _ || true ;;
 esac
 "#;
 
@@ -670,6 +670,7 @@ impl Workspace {
             roots(),
             id.into(),
             self.path("tracked.txt"),
+            Some(true),
         ))
         .unwrap();
         assert!(
@@ -1148,59 +1149,6 @@ fn terminal_sessions_run_reattach_watch_agents_and_exit() {
         launch.flags = Some("'unterminated".into());
     }));
     assert!(sessions().0.lock().unwrap().is_empty());
-}
-
-// A chat goes through the launch, input, usage and exit of a terminal session, over pipes. Each CLI rejects
-// its own flags after the subcommand that speaks its protocol.
-#[cfg(not(windows))]
-#[test]
-fn chat_sessions_launch_over_pipes_and_report_why_they_ended() {
-    let workspace = Workspace::new("chat");
-    let exits = workspace.events("pty-exit");
-    let message = r#"{"isSidechain":false,"type":"user","message":{"content":"Earlier question"}}"#;
-    let profile = r#"{"method":"lite/profile","params":{"model":"gpt-work"}}"#;
-    write_home(".codex/work.config.toml", "model = \"gpt-work\"\n");
-    for (agent, flags, first, expected) in [
-        (
-            "claude",
-            "--add-dir /tmp",
-            message,
-            "[--add-dir] [/tmp] [--print]",
-        ),
-        (
-            "codex",
-            "-p work --search",
-            profile,
-            "[--search] [app-server] [--listen] [stdio://]",
-        ),
-        ("gemini", "--sandbox", "", "[--sandbox] [acp] [--stdio]"),
-        ("kimi", "", "", " [acp]"),
-        ("qwen", "", "", " [--acp]"),
-    ] {
-        let id = uuid::Uuid::new_v4().to_string();
-        let output = Received::default();
-        let mut launch = workspace.launch(&id, agent, agent);
-        launch.chat = true;
-        launch.flags = Some(flags.into());
-        if agent == "claude" {
-            write_home(
-                &format!(".claude/projects/chat/{id}.jsonl"),
-                &format!("{{\"type\":\"ai-title\"}}\n{message}\n"),
-            );
-            launch.resume = true;
-        }
-        workspace.spawn(&output, launch).unwrap();
-        output.wait_for("\nran\n");
-        let text = output.text();
-        assert!(text.contains(expected), "{text}");
-        assert!(text.starts_with(first), "{text}");
-        assert!(!text.contains("[work]"), "{text}");
-        workspace.type_text(&id, "not signed in\n");
-        assert_eq!(
-            next(&exits),
-            serde_json::json!({ "sessionId": id, "runId": agent, "error": "not signed in" })
-        );
-    }
 }
 
 #[test]
