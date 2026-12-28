@@ -292,8 +292,10 @@ function ChatComposer({
   const { id: sessionId, rootId } = session;
   const { ready, working, models, modes, current } = chat;
   const [draft, setDraft] = useState("");
-  const [images, setImages] = useState<(Attachment & { size: number })[]>([]);
-  const imageBytes = useRef(0);
+  const [files, setFiles] = useState<(File | string | (Attachment & { size: number }))[]>([]);
+  const images = files.filter((file) => typeof file !== "string" && "src" in file);
+  const pending = files[images.length];
+  const bytes = images.reduce((total, image) => total + image.size, 0);
   const input = useRef<HTMLTextAreaElement>(null);
   const picker = useRef<HTMLInputElement>(null);
 
@@ -308,50 +310,51 @@ function ChatComposer({
     input.current.style.height = `${input.current.scrollHeight}px`;
   }, [draft]);
 
-  const attach = useCallback((files: File[]) => {
-    for (const file of files) {
-      if (!file.type.startsWith("image/")) continue;
-      if (imageBytes.current + file.size > MAX_IMAGE_BYTES) {
-        toast.add({ title: "A message can carry 10 MB of images", type: "error" });
-        return false;
+  // Keep the loaded images first. Read one pending file at a time, checking its size before encoding.
+  useEffect(() => {
+    if (!pending || (typeof pending !== "string" && "src" in pending)) return;
+    const name = typeof pending === "string" ? folderName(pending) : pending.name || "pasted-image.png";
+    const reader = new FileReader();
+    const load = async () => {
+      let file = pending;
+      if (typeof file === "string") {
+        const data = await invoke<ArrayBuffer | number[]>("read_image_file", { rootId, path: file });
+        const ext = name.split(".").pop()?.toLowerCase().replace(/^jpg$/, "jpeg");
+        file = new File([new Uint8Array(data)], name, { type: `image/${ext}` });
       }
-      imageBytes.current += file.size;
-      const name = file.name || `pasted-image.${(file.type.slice(6).split("+")[0] || "png").replace(/^jpeg$/, "jpg")}`;
-      const reader = new FileReader();
+      if (bytes + file.size > MAX_IMAGE_BYTES) {
+        setFiles((current) => current.slice(0, current.indexOf(pending)));
+        toast.add({ title: "A message can carry 10 MB of images", type: "error" });
+        return;
+      }
+      const image = { name, mimeType: file.type, size: file.size };
       reader.onload = () => {
-        const image = { name, mimeType: file.type, size: file.size, src: String(reader.result) };
-        setImages((current) => [...current, image]);
-      };
-      reader.onerror = () => {
-        imageBytes.current -= file.size;
-        toast.add({ title: `Could not attach ${name}`, type: "error" });
+        const loaded = { ...image, src: String(reader.result) };
+        setFiles((current) => {
+          const index = current.indexOf(pending);
+          return current.map((item, i) => (i === index ? loaded : item));
+        });
       };
       reader.readAsDataURL(file);
-    }
-    return true;
-  }, []);
+    };
+    const failed = () => {
+      setFiles((current) => current.filter((file) => file !== pending));
+      toast.add({ title: `Could not attach ${name}`, type: "error" });
+    };
+    reader.onerror = failed;
+    void load().catch(failed);
+    return () => reader.abort();
+  }, [pending, bytes, rootId]);
 
   // Tauri takes file drops before the page sees them, and reports paths instead of files
   useEffect(() => {
     if (!active) return;
-    const dropped = getCurrentWebview().onDragDropEvent(async ({ payload }) => {
-      if (payload.type !== "drop") return;
-      for (const path of payload.paths) {
-        const ext = /\.(png|jpe?g|gif|webp)$/i.exec(path)?.[1].toLowerCase();
-        if (!ext) continue;
-        try {
-          const bytes = await invoke<ArrayBuffer | number[]>("read_image_file", { rootId, path });
-          const file = new File([new Uint8Array(bytes)], folderName(path), {
-            type: `image/${ext === "jpg" ? "jpeg" : ext}`,
-          });
-          if (!attach([file])) break;
-        } catch (reason) {
-          toast.add({ title: `Could not attach ${folderName(path)}`, description: String(reason), type: "error" });
-        }
-      }
+    const dropped = getCurrentWebview().onDragDropEvent(({ payload }) => {
+      if (payload.type === "drop")
+        setFiles((current) => [...current, ...payload.paths.filter((path) => /\.(png|jpe?g|gif|webp)$/i.test(path))]);
     });
     return () => void dropped.then((unlisten) => unlisten());
-  }, [active, attach, rootId]);
+  }, [active]);
 
   // Linux WebKitGTK strips image data from DOM paste events (WebKit bug 325114), so App's paste
   // shortcut fires this event when GTK reports an image on the clipboard.
@@ -362,13 +365,13 @@ function ChatComposer({
       void invoke<ArrayBuffer | number[]>("read_clipboard_image")
         .then((bytes) => {
           const raw = new Uint8Array(bytes);
-          if (raw.byteLength) attach([new File([raw], "", { type: "image/png" })]);
+          if (raw.byteLength) setFiles((current) => [...current, new File([raw], "", { type: "image/png" })]);
         })
         .catch((reason) => toast.add({ title: "Could not paste image", description: String(reason), type: "error" }));
     };
     el.addEventListener("lite-paste-image", pasteImage);
     return () => el.removeEventListener("lite-paste-image", pasteImage);
-  }, [attach]);
+  }, []);
 
   const modelId = session.model || current.model || "";
   const model = models.find((item) => item.id === modelId);
@@ -381,15 +384,14 @@ function ChatComposer({
   const mode = modes.find((item) => item.id === modeId);
   const billing = session.agent === "codex" ? (session.provider ?? "openai") : undefined;
   const text = draft.trim();
-  const sendable = Boolean(text || images.length);
+  const sendable = !pending && Boolean(text || images.length);
   const providerLabel = sessionLabel({ agent: session.agent, provider: session.provider });
 
   const send = () => {
     if (working || !ready || !sendable) return;
     onSend();
     setDraft("");
-    imageBytes.current -= images.reduce((size, image) => size + image.size, 0);
-    setImages([]);
+    setFiles([]);
     void sendChatMessage(session, text, images, {
       model: session.model,
       reasoningEffort: chosenEffort,
@@ -400,10 +402,7 @@ function ChatComposer({
       })
       .catch(() => {
         setDraft((cur) => cur || draft);
-        if (!imageBytes.current) {
-          imageBytes.current = images.reduce((size, image) => size + image.size, 0);
-          setImages(images);
-        }
+        setFiles((current) => (current.length ? current : images));
       });
   };
 
@@ -426,10 +425,7 @@ function ChatComposer({
                   variant="ghost"
                   size="icon-xs"
                   aria-label={`Remove ${image.name}`}
-                  onClick={() => {
-                    imageBytes.current -= image.size;
-                    setImages((cur) => cur.filter((item) => item !== image));
-                  }}
+                  onClick={() => setFiles((current) => current.filter((file) => file !== image))}
                 >
                   <X />
                 </Button>
@@ -466,7 +462,7 @@ function ChatComposer({
             }
             if (!files.length || event.clipboardData.getData("text/plain")) return;
             event.preventDefault();
-            attach(files);
+            setFiles((current) => [...current, ...files]);
           }}
         />
         <div className="flex items-center gap-1 pt-1">
@@ -528,7 +524,8 @@ function ChatComposer({
             multiple
             hidden
             onChange={(event) => {
-              attach(Array.from(event.target.files ?? []));
+              const files = Array.from(event.target.files ?? []).filter((file) => file.type.startsWith("image/"));
+              setFiles((current) => [...current, ...files]);
               event.target.value = "";
             }}
           />
