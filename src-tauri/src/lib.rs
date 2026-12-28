@@ -1309,6 +1309,10 @@ fn scoped_ssh_script(root: &SshRoot, path: &str, command: &str) -> Result<String
 }
 
 fn scoped_path(root: &Path, path: &Path) -> Result<PathBuf, String> {
+    // Resolving a Windows path on another share would already contact that machine.
+    if path.components().next() != Path::new(&path_text(root)).components().next() {
+        return Err("Path is outside the selected folder".into());
+    }
     let path = fs::canonicalize(path).map_err(|error| error.to_string())?;
     if !path.starts_with(root) {
         return Err("Path is outside the selected folder".into());
@@ -5697,6 +5701,10 @@ struct SessionCommand<'a> {
     chat: bool,
 }
 
+// Antigravity ignores the settings that select a key ahead of the subcommand that serves a chat.
+const GEMINI_KEY_IN_CHAT: &str =
+    "Chat view cannot use the Gemini key saved in Lite. Use Antigravity in a terminal session.";
+
 fn antigravity_settings(title: &str, api_key: bool) -> String {
     let mut settings = serde_json::json!({
         "title": { "type": "command", "command": title, "enabled": true }
@@ -5882,6 +5890,9 @@ fn agent_command<R: Runtime>(
         .filter(|_| launch.account.is_none())
         .and_then(|(_, variable)| saved_api_key(app, agent, provider).map(|key| (variable, key)));
     if agent == "gemini" {
+        if launch.chat && key.is_some() {
+            return Err(GEMINI_KEY_IN_CHAT.into());
+        }
         let executable = std::env::current_exe().map_err(|error| error.to_string())?;
         let title = format!(
             "{} --antigravity-title",
@@ -5943,6 +5954,7 @@ async fn agent_availability<R: Runtime>(
     app: AppHandle<R>,
     agent: String,
     provider: Option<String>,
+    chat: Option<bool>,
 ) -> Result<Availability, String> {
     let status = |available, installable, detail: String| {
         Ok(Availability {
@@ -5962,6 +5974,9 @@ async fn agent_availability<R: Runtime>(
     };
     if !agent_executable(&agent).is_some_and(executable_exists) {
         return status(false, true, missing.into());
+    }
+    if chat == Some(true) && agent == "gemini" && saved_api_key(&app, &agent, None).is_some() {
+        return status(false, false, GEMINI_KEY_IN_CHAT.into());
     }
     if agent == "codex"
         && let Some(codex_provider) = codex_provider(provider.as_deref())

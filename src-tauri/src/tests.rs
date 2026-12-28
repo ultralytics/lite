@@ -103,6 +103,25 @@ fn codex_flags_preserve_lites_server_and_workspace() {
     assert!(check_session_flags("gemini".into(), "--mode auto --effort high".into()).is_ok());
 }
 
+#[cfg(windows)]
+#[test]
+fn a_path_on_another_share_is_refused_before_it_is_resolved() {
+    let root = fs::canonicalize(std::env::temp_dir()).unwrap();
+    assert_eq!(
+        scoped_path(&root, Path::new(&path_text(&root))),
+        Ok(root.clone())
+    );
+    for path in [
+        r"\\127.0.0.1\lite-missing\x.png",
+        r"/\127.0.0.1\lite-missing\x.png",
+    ] {
+        assert_eq!(
+            scoped_path(&root, Path::new(path)),
+            Err("Path is outside the selected folder".into())
+        );
+    }
+}
+
 #[test]
 fn github_names_stay_one_folder_deep() {
     assert_eq!(github_name("ultralytics"), Ok("ultralytics"));
@@ -1816,7 +1835,7 @@ fn agents_sign_in_launch_and_report_through_their_own_cli() {
     // A CLI is found on the user's PATH and updated by whoever installed it: npm, or Antigravity itself
     for agent in ["codex", "gemini"] {
         assert!(
-            block_on(agent_availability(app(), agent.into(), None))
+            block_on(agent_availability(app(), agent.into(), None, None))
                 .unwrap()
                 .available
         );

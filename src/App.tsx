@@ -3119,6 +3119,7 @@ function App() {
       const { available, detail } = await invoke<{ available: boolean; detail: string }>("agent_availability", {
         agent,
         provider,
+        chat: true,
       });
       if (!available) {
         toast.add({ title: `${sessionLabel({ agent, provider })} is not ready`, description: detail, type: "error" });

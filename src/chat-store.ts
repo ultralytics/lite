@@ -178,11 +178,6 @@ export async function connectChat(session: Session, resume: boolean, hooks: Chat
     else if (event.type === "delta") showDelta(id, event.kind, event.text);
     else if (event.type === "tool") showTool(id, event);
     else if (event.type === "approval") {
-      if (event.fileChangeId) {
-        const tool = readChat(id).items.find((item) => item.kind === "tool" && item.id === event.fileChangeId);
-        if (tool?.kind === "tool" && tool.input) event.detail = [event.detail, tool.input].filter(Boolean).join("\n\n");
-        else event.choices = event.choices.filter(({ allow }) => !allow);
-      }
       push(id, { ...event, kind: "approval" }, { working: true });
       hooks.onWorking();
       hooks.onAttention();

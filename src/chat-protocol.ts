@@ -48,7 +48,7 @@ export type ChatEvent =
   | { type: "delta"; kind: "text" | "thinking"; text: string }
   | ({ type: "tool" } & ChatTool)
   | { type: "image"; src: string }
-  | { type: "approval"; title: string; detail?: string; fileChangeId?: string; choices: ApprovalChoice[] }
+  | { type: "approval"; title: string; detail?: string; choices: ApprovalChoice[] }
   // The fields of Claude's status line, which the Usage tab already reads
   | { type: "usage"; status: Record<string, unknown> }
   | { type: "turnDone"; error?: string };
@@ -316,6 +316,14 @@ function codex({ cwd, emit, write, historyLimit }: Connection): ChatDriver {
   let config: Json;
   let turn: Promise<Json> | undefined;
   let reasoned = false;
+  // What each file change under way would write, a subagent's included, for the approval that names it
+  const patches = new Map<string, string>();
+  const patch = (item: Json) =>
+    paragraphs(
+      item.changes.map(
+        ({ kind, path, diff }: Json) => `${kind.type} ${path}${kind.move_path ? ` → ${kind.move_path}` : ""}\n${diff}`,
+      ),
+    );
   const showItem = (item: Json, done: boolean) => {
     const { id, type } = item;
     const failed = item.status === "failed" || item.status === "declined" || Boolean(item.exitCode);
@@ -330,16 +338,7 @@ function codex({ cwd, emit, write, historyLimit }: Connection): ChatDriver {
         output: item.aggregatedOutput ?? undefined,
       });
     } else if (type === "webSearch") tool({ title: item.query ? `Web search: ${item.query}` : "Web search" });
-    else if (type === "fileChange")
-      tool({
-        title: "File changes",
-        input: paragraphs(
-          item.changes.map(
-            ({ kind, path, diff }: Json) =>
-              `${kind.type} ${path}${kind.move_path ? ` → ${kind.move_path}` : ""}\n${diff}`,
-          ),
-        ),
-      });
+    else if (type === "fileChange") tool({ title: "File changes", input: patch(item) });
     else if (type === "mcpToolCall" || type === "dynamicToolCall")
       tool({ title: item.tool, input: pretty(item.arguments), output: pretty(item.result ?? item.error) });
     else if (type === "imageView" && done)
@@ -427,19 +426,23 @@ function codex({ cwd, emit, write, historyLimit }: Connection): ChatDriver {
         const decisions = params.availableDecisions ?? ["accept", "decline"];
         const deny = decisions.includes("decline") ? "decline" : "cancel";
         if (!decisions.includes(deny)) return refuse(message);
+        const changes = patches.get(params.itemId);
         const choices = [{ label: "Deny", allow: false, pick: () => reply(id, { decision: deny }) }];
-        if (decisions.includes("accept"))
+        if (decisions.includes("accept") && (command || changes))
           choices.push({ label: "Allow", allow: true, pick: () => reply(id, { decision: "accept" }) });
         const { kind, cwd, reason, networkApprovalContext, additionalPermissions, grantRoot } = params;
         return emit({
           type: "approval",
           title: (command && params.command) || (command ? "Approve command" : "Approve file changes"),
-          fileChangeId: command ? undefined : params.itemId,
           detail: command
             ? paragraphs([kind, cwd, reason, pretty(networkApprovalContext), pretty(additionalPermissions)])
-            : paragraphs([reason, grantRoot && `Write access for the session: ${grantRoot}`]),
+            : paragraphs([reason, grantRoot && `Write access for the session: ${grantRoot}`, changes]),
           choices,
         });
+      }
+      if (params.item?.type === "fileChange") {
+        if (method === "item/started") patches.set(params.item.id, patch(params.item));
+        else patches.delete(params.item.id);
       }
       // A subagent's thread reports on the same connection, and its turns are not this conversation's.
       if (params.threadId !== threadId) return;
