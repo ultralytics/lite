@@ -34,6 +34,12 @@ export interface ChatTool {
   status: "running" | "done" | "error";
 }
 
+export interface ApprovalChoice {
+  label: string;
+  allow: boolean;
+  pick: () => void;
+}
+
 export type ChatEvent =
   | { type: "ready"; models: ChatModel[]; modes: ChatMode[]; current: ChatOptions }
   | { type: "session"; id: string }
@@ -42,8 +48,7 @@ export type ChatEvent =
   | { type: "delta"; kind: "text" | "thinking"; text: string }
   | ({ type: "tool" } & ChatTool)
   | { type: "image"; src: string }
-  // Allow is absent when the agent offers no way to approve
-  | { type: "approval"; title: string; detail?: string; fileChangeId?: string; allow?: () => void; deny: () => void }
+  | { type: "approval"; title: string; detail?: string; fileChangeId?: string; choices: ApprovalChoice[] }
   // The fields of Claude's status line, which the Usage tab already reads
   | { type: "usage"; status: Record<string, unknown> }
   | { type: "turnDone"; error?: string };
@@ -88,7 +93,7 @@ const base64 = (src: string) => src.slice(src.indexOf(",") + 1);
 const dataUrl = (data: string, mimeType = "image/png") => `data:${mimeType};base64,${data}`;
 const pretty = (value: Json): string | undefined =>
   value == null || value === "" ? undefined : typeof value === "string" ? value : JSON.stringify(value, null, 2);
-const paragraphs = (parts: string[] = []) => parts.filter(Boolean).join("\n\n");
+const paragraphs = (parts: (string | undefined)[] = []) => parts.filter(Boolean).join("\n\n");
 
 // Every request settles with the response that carries its id, so an error always reaches whoever asked.
 function requests(send: (id: number, ...request: Json[]) => void) {
@@ -142,7 +147,13 @@ function emitBlocks(emit: Connection["emit"], content: Json): string | undefined
     const src = data ? dataUrl(data, block.mimeType ?? block.source?.media_type) : (block.uri ?? block.source?.url);
     if (block.type === "image" && src) emit({ type: "image", src });
     else if (block.type === "content") text.push(emitBlocks(emit, block.content) ?? "");
-    else text.push(block.text ?? block.patch?.text ?? block.newText ?? "");
+    else if (block.type === "diff" && block.newText != null)
+      text.push(
+        block.path,
+        block.oldText?.replace(/[^\n]*\n|[^\n]+/g, "- $&"),
+        block.newText.replace(/[^\n]*\n|[^\n]+/g, "+ $&"),
+      );
+    else text.push(block.text ?? block.patch?.text ?? "");
   }
   return text.filter(Boolean).join("\n") || undefined;
 }
@@ -215,8 +226,10 @@ function claude({ emit, write }: Connection): ChatDriver {
           type: "approval",
           title: asked.tool_name,
           detail: pretty(asked.input),
-          allow: () => answer({ behavior: "allow", updatedInput: asked.input }),
-          deny: () => answer({ behavior: "deny", message: "Denied by user" }),
+          choices: [
+            { label: "Deny", allow: false, pick: () => answer({ behavior: "deny", message: "Denied by user" }) },
+            { label: "Allow", allow: true, pick: () => answer({ behavior: "allow", updatedInput: asked.input }) },
+          ],
         });
       } else if (type === "system" && message.permissionMode) {
         // An approved plan ends plan mode, so the next message applies the chosen mode again
@@ -411,9 +424,12 @@ function codex({ cwd, emit, write, historyLimit }: Connection): ChatDriver {
       if (id !== undefined) {
         const command = method === "item/commandExecution/requestApproval";
         if (!command && method !== "item/fileChange/requestApproval") return refuse(message);
-        const choices = params.availableDecisions ?? ["accept", "decline"];
-        const deny = choices.includes("decline") ? "decline" : "cancel";
-        if (!choices.includes(deny)) return refuse(message);
+        const decisions = params.availableDecisions ?? ["accept", "decline"];
+        const deny = decisions.includes("decline") ? "decline" : "cancel";
+        if (!decisions.includes(deny)) return refuse(message);
+        const choices = [{ label: "Deny", allow: false, pick: () => reply(id, { decision: deny }) }];
+        if (decisions.includes("accept"))
+          choices.push({ label: "Allow", allow: true, pick: () => reply(id, { decision: "accept" }) });
         const { kind, cwd, reason, networkApprovalContext, additionalPermissions, grantRoot } = params;
         return emit({
           type: "approval",
@@ -422,8 +438,7 @@ function codex({ cwd, emit, write, historyLimit }: Connection): ChatDriver {
           detail: command
             ? paragraphs([kind, cwd, reason, pretty(networkApprovalContext), pretty(additionalPermissions)])
             : paragraphs([reason, grantRoot && `Write access for the session: ${grantRoot}`]),
-          allow: choices.includes("accept") ? () => reply(id, { decision: "accept" }) : undefined,
-          deny: () => reply(id, { decision: deny }),
+          choices,
         });
       }
       // A subagent's thread reports on the same connection, and its turns are not this conversation's.
@@ -524,20 +539,27 @@ function acp({ cwd, emit, write }: Connection): ChatDriver {
       if (!method) return settle(message);
       if (method === "session/request_permission") {
         const { options, toolCall } = params;
-        const pick = (kind: string) => options.find((item: Json) => item.kind === kind)?.optionId;
         const answer = (optionId?: string) => {
           approvals.delete(id);
           reply(id, { outcome: optionId ? { outcome: "selected", optionId } : { outcome: "cancelled" } });
         };
-        // A single click cannot grant standing permission.
-        const allow = pick("allow_once");
+        // A plan or a question offers several answers of one kind. A single click cannot grant standing permission.
+        const choices: ApprovalChoice[] = ["reject_once", "allow_once"].flatMap((kind) =>
+          options
+            .filter((item: Json) => item.kind === kind)
+            .map(({ name, optionId }: Json) => ({
+              label: name,
+              allow: kind === "allow_once",
+              pick: () => answer(optionId),
+            })),
+        );
+        if (choices.every(({ allow }) => allow)) choices.unshift({ label: "Deny", allow: false, pick: () => answer() });
         approvals.add(id);
         return emit({
           type: "approval",
           title: toolCall.title ?? toolCall.name ?? "Approve tool",
-          detail: pretty(toolCall.rawInput),
-          allow: allow && (() => answer(allow)),
-          deny: () => answer(pick("reject_once")),
+          detail: paragraphs([pretty(toolCall.rawInput), emitBlocks(emit, toolCall.content)]),
+          choices,
         });
       }
       if (id !== undefined) return refuse(message);

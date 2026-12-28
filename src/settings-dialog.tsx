@@ -470,7 +470,7 @@ export function SettingsDialog({
                 </Setting>
                 <Setting
                   title="Chat view"
-                  description="Open new local agent sessions in chat view instead of the terminal."
+                  description="Open new local agent sessions in chat view. Codex, Antigravity and Kimi sessions with CLI flags stay in the terminal."
                 >
                   <Switch aria-label="Chat view" checked={defaultChatUi} onCheckedChange={onDefaultChatUiChange} />
                 </Setting>

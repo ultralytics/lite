@@ -189,22 +189,23 @@ const ChatRow = memo(function ChatRow({
         <div className="flex flex-col gap-2 rounded-lg border border-warning/40 bg-warning/10 p-3 text-sm">
           <p className="font-medium whitespace-pre-wrap wrap-anywhere">{item.title}</p>
           {item.detail ? <pre className={PRE}>{item.detail}</pre> : null}
-          <div className="flex items-center justify-end gap-2">
+          <div className="flex flex-wrap items-center justify-end gap-2">
             {item.decision ? (
               <span role="status" className="text-xs text-muted-foreground">
-                {item.decision === "allow" ? "Allowed" : item.decision === "deny" ? "Denied" : "Not answered"}
+                {item.decision}
               </span>
             ) : (
-              <>
-                <Button variant="outline" size="sm" onClick={() => decideApproval(sessionId, item, "deny")}>
-                  Deny
+              item.choices.map((choice, i) => (
+                <Button
+                  key={i}
+                  variant={choice.allow ? "default" : "outline"}
+                  size="sm"
+                  className="h-auto min-h-7 max-w-full whitespace-normal"
+                  onClick={() => decideApproval(sessionId, item, choice)}
+                >
+                  {choice.label}
                 </Button>
-                {item.allow ? (
-                  <Button size="sm" onClick={() => decideApproval(sessionId, item, "allow")}>
-                    Allow
-                  </Button>
-                ) : null}
-              </>
+              ))
             )}
           </div>
         </div>
@@ -510,6 +511,7 @@ function ChatComposer({
           {modes.length ? (
             <Picker
               label="Mode"
+              disabled={working}
               value={modeId}
               options={modes.map((item) => ({ value: item.id, label: item.label }))}
               onPick={(permissionMode) => onOptionsChange({ permissionMode })}

@@ -5384,20 +5384,11 @@ fn take_codex_profile<R: Runtime>(
     account: Option<&str>,
 ) -> Result<Option<String>, String> {
     let argv = command.get_argv_mut();
-    // `--profile name`, `--profile=name`, `-p name` or `-pname`
-    let Some((at, attached)) = argv.iter().enumerate().find_map(|(at, item)| {
-        let item = item.to_str()?;
-        let name = item.strip_prefix("--profile").or(item.strip_prefix("-p"))?;
-        Some((at, name.trim_start_matches('=').to_owned()))
-    }) else {
+    let Some(at) = argv.iter().position(|item| item == "--profile") else {
         return Ok(None);
     };
     argv.remove(at);
-    let name = if attached.is_empty() && at < argv.len() {
-        argv.remove(at).to_string_lossy().into_owned()
-    } else {
-        attached
-    };
+    let name = argv.remove(at).to_string_lossy().into_owned();
     let path = provider_home(app, "codex", account)?.join(format!("{name}.config.toml"));
     let settings = match fs::read_to_string(&path) {
         // An account shares a default configuration that does not have to exist.

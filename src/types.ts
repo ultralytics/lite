@@ -87,11 +87,12 @@ export function sessionLabel({
   return label ? `${agentLabels[agent]} · ${label}` : agentLabels[agent];
 }
 
-export function canUseChat(session: Pick<Session, "agent" | "mode" | "host">): boolean {
-  return session.agent !== "shell" && !session.mode && !session.host;
+export function canUseChat({ agent, mode, host, flags }: Pick<Session, "agent" | "mode" | "host" | "flags">): boolean {
+  // The others accept typed flags before the subcommand that serves a chat, and ignore them there
+  return agent !== "shell" && !mode && !host && (!flags || agent === "claude" || agent === "qwen");
 }
 
-export function isChatSession(session: Pick<Session, "agent" | "mode" | "host" | "uiMode">): boolean {
+export function isChatSession(session: Pick<Session, "agent" | "mode" | "host" | "flags" | "uiMode">): boolean {
   return canUseChat(session) && session.uiMode === "chat";
 }
 

@@ -2,7 +2,16 @@
 
 import { invoke } from "@tauri-apps/api/core";
 
-import type { Attachment, ChatEvent, ChatMode, ChatModel, ChatOptions, ChatTool, chatDriver } from "@/chat-protocol";
+import type {
+  ApprovalChoice,
+  Attachment,
+  ChatEvent,
+  ChatMode,
+  ChatModel,
+  ChatOptions,
+  ChatTool,
+  chatDriver,
+} from "@/chat-protocol";
 import {
   connectTerminalOutput,
   MAX_OUTPUT_BYTES,
@@ -26,10 +35,7 @@ type ChatContent =
   | { kind: "text" | "thinking"; text: string }
   | ({ kind: "tool"; title: string } & ChatTool)
   | { kind: "image"; src: string }
-  | (Omit<Extract<ChatEvent, { type: "approval" }>, "type"> & {
-      kind: "approval";
-      decision?: "allow" | "deny" | "expired";
-    })
+  | (Omit<Extract<ChatEvent, { type: "approval" }>, "type"> & { kind: "approval"; decision?: string })
   | { kind: "error" | "divider"; text: string };
 export type ChatItem = ChatContent & { key: number };
 
@@ -91,7 +97,7 @@ function updateChat(sessionId: string, change: Partial<Chat>) {
   const items = next.working
     ? next.items
     : next.items.map((item) =>
-        item.kind === "approval" && !item.decision ? { ...item, decision: "expired" as const } : item,
+        item.kind === "approval" && !item.decision ? { ...item, decision: "Not answered", choices: [] } : item,
       );
   chats.set(sessionId, { ...next, items: bounded(items) });
   const notify = () => {
@@ -175,7 +181,7 @@ export async function connectChat(session: Session, resume: boolean, hooks: Chat
       if (event.fileChangeId) {
         const tool = readChat(id).items.find((item) => item.kind === "tool" && item.id === event.fileChangeId);
         if (tool?.kind === "tool" && tool.input) event.detail = [event.detail, tool.input].filter(Boolean).join("\n\n");
-        else event.allow = undefined;
+        else event.choices = event.choices.filter(({ allow }) => !allow);
       }
       push(id, { ...event, kind: "approval" }, { working: true });
       hooks.onWorking();
@@ -263,9 +269,9 @@ export async function cancelChat(sessionId: string) {
   await connection?.driver.cancel();
 }
 
-export function decideApproval(sessionId: string, item: ChatItem, decision: "allow" | "deny") {
-  if (item.kind === "approval") item[decision]?.();
-  replaceItem(sessionId, item, { decision });
+export function decideApproval(sessionId: string, item: ChatItem, { label, pick }: ApprovalChoice) {
+  pick();
+  replaceItem(sessionId, item, { decision: label, choices: [] });
 }
 
 export function endChat({ id, agent, provider }: Session, error: string | null): void {
