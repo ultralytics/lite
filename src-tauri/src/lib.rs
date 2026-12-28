@@ -6933,11 +6933,16 @@ async fn spawn_session<R: Runtime>(
         if ssh.as_ref().map(|root| &root.host) != host.as_ref() {
             return Err("The remote workspace permission is no longer available".into());
         }
-        let cwd = match &ssh {
+        let folder = match &ssh {
             Some(root) => PathBuf::from(&root.path),
             None => root_path(&roots, &root_id)?,
         };
-        (ssh, cwd)
+        if chat && path_text(&folder) != cwd {
+            return Err(
+                "Chat requires trust for this folder. Open it again to review the path.".into(),
+            );
+        }
+        (ssh, folder)
     };
     if !signing_in
         && matches!(agent.as_str(), "codex" | "gemini" | "kimi" | "qwen")

@@ -38,8 +38,7 @@ import { type Agent, folderName, type ModelProvider, type Session, sessionLabel 
 const MarkdownPreview = lazy(() => import("@/code-preview").then((m) => ({ default: m.MarkdownPreview })));
 const PreviewImage = lazy(() => import("@/code-preview").then((m) => ({ default: m.PreviewImage })));
 
-// What one message's images may add up to, as data URLs a third larger than their files
-const MAX_IMAGE_CHARS = 13_400_000;
+const MAX_IMAGE_BYTES = 10_000_000;
 const PROVIDERS = Object.values(AUTH_PROVIDERS);
 const PROVIDER_OPTIONS = PROVIDERS.map(({ id, agent, provider }) => ({
   value: id,
@@ -233,6 +232,7 @@ function Picker({
   value,
   options,
   empty,
+  disabled,
   onPick,
   children,
 }: {
@@ -240,12 +240,14 @@ function Picker({
   value: string;
   options: { value: string; label: string; icon?: ReactNode }[];
   empty?: string;
+  disabled?: boolean;
   onPick: (value: string) => void;
   children: ReactNode;
 }) {
   return (
     <DropdownMenu>
       <DropdownMenuTrigger
+        disabled={disabled}
         render={
           <Button variant="ghost" size="sm" aria-label={label} className="min-w-0 shrink px-2 text-muted-foreground">
             {children}
@@ -290,10 +292,8 @@ function ChatComposer({
   const { id: sessionId, rootId } = session;
   const { ready, working, models, modes, current } = chat;
   const [draft, setDraft] = useState("");
-  const [images, setImages] = useState<Attachment[]>([]);
-  // Files finish reading in any order, each adding to what the ones before it attached
-  const attached = useRef(images);
-  attached.current = images;
+  const [images, setImages] = useState<(Attachment & { size: number })[]>([]);
+  const imageBytes = useRef(0);
   const input = useRef<HTMLTextAreaElement>(null);
   const picker = useRef<HTMLInputElement>(null);
 
@@ -311,38 +311,43 @@ function ChatComposer({
   const attach = useCallback((files: File[]) => {
     for (const file of files) {
       if (!file.type.startsWith("image/")) continue;
+      if (imageBytes.current + file.size > MAX_IMAGE_BYTES) {
+        toast.add({ title: "A message can carry 10 MB of images", type: "error" });
+        return false;
+      }
+      imageBytes.current += file.size;
       const name = file.name || `pasted-image.${(file.type.slice(6).split("+")[0] || "png").replace(/^jpeg$/, "jpg")}`;
       const reader = new FileReader();
       reader.onload = () => {
-        const next = [...attached.current, { name, mimeType: file.type, src: String(reader.result) }];
-        if (next.reduce((size, { src }) => size + src.length, 0) > MAX_IMAGE_CHARS)
-          return toast.add({ title: "A message can carry 10 MB of images", type: "error" });
-        attached.current = next;
-        setImages(next);
+        const image = { name, mimeType: file.type, size: file.size, src: String(reader.result) };
+        setImages((current) => [...current, image]);
+      };
+      reader.onerror = () => {
+        imageBytes.current -= file.size;
+        toast.add({ title: `Could not attach ${name}`, type: "error" });
       };
       reader.readAsDataURL(file);
     }
+    return true;
   }, []);
 
   // Tauri takes file drops before the page sees them, and reports paths instead of files
   useEffect(() => {
     if (!active) return;
-    const dropped = getCurrentWebview().onDragDropEvent(({ payload }) => {
+    const dropped = getCurrentWebview().onDragDropEvent(async ({ payload }) => {
       if (payload.type !== "drop") return;
       for (const path of payload.paths) {
         const ext = /\.(png|jpe?g|gif|webp)$/i.exec(path)?.[1].toLowerCase();
         if (!ext) continue;
-        void invoke<ArrayBuffer | number[]>("read_image_file", { rootId, path })
-          .then((bytes) =>
-            attach([
-              new File([new Uint8Array(bytes)], folderName(path), {
-                type: `image/${ext === "jpg" ? "jpeg" : ext}`,
-              }),
-            ]),
-          )
-          .catch((reason) =>
-            toast.add({ title: `Could not attach ${folderName(path)}`, description: String(reason), type: "error" }),
-          );
+        try {
+          const bytes = await invoke<ArrayBuffer | number[]>("read_image_file", { rootId, path });
+          const file = new File([new Uint8Array(bytes)], folderName(path), {
+            type: `image/${ext === "jpg" ? "jpeg" : ext}`,
+          });
+          if (!attach([file])) break;
+        } catch (reason) {
+          toast.add({ title: `Could not attach ${folderName(path)}`, description: String(reason), type: "error" });
+        }
       }
     });
     return () => void dropped.then((unlisten) => unlisten());
@@ -383,6 +388,7 @@ function ChatComposer({
     if (working || !ready || !sendable) return;
     onSend();
     setDraft("");
+    imageBytes.current -= images.reduce((size, image) => size + image.size, 0);
     setImages([]);
     void sendChatMessage(session, text, images, {
       model: session.model,
@@ -394,7 +400,10 @@ function ChatComposer({
       })
       .catch(() => {
         setDraft((cur) => cur || draft);
-        setImages((cur) => (cur.length ? cur : images));
+        if (!imageBytes.current) {
+          imageBytes.current = images.reduce((size, image) => size + image.size, 0);
+          setImages(images);
+        }
       });
   };
 
@@ -417,7 +426,10 @@ function ChatComposer({
                   variant="ghost"
                   size="icon-xs"
                   aria-label={`Remove ${image.name}`}
-                  onClick={() => setImages((cur) => cur.filter((item) => item !== image))}
+                  onClick={() => {
+                    imageBytes.current -= image.size;
+                    setImages((cur) => cur.filter((item) => item !== image));
+                  }}
                 >
                   <X />
                 </Button>
@@ -460,6 +472,7 @@ function ChatComposer({
         <div className="flex items-center gap-1 pt-1">
           <Picker
             label="Provider"
+            disabled={starting || working}
             value={PROVIDERS.find((entry) => entry.agent === session.agent && entry.provider === billing)?.id ?? ""}
             options={PROVIDER_OPTIONS}
             onPick={(id) => {

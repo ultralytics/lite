@@ -63,7 +63,7 @@ import { flushSync } from "react-dom";
 
 import { ActivityDialog, loadScore, SessionMetric, SidebarActivityCard, useActivity, useFrozenOrder } from "@/activity";
 import { ProviderIcon, UltralyticsLogomark } from "@/brand-icons";
-import { clearChat, connectChat, endChat, switchChat } from "@/chat-store";
+import { clearChat, connectChat, endChat, readChat, switchChat } from "@/chat-store";
 import { Badge } from "@/components/ui/badge";
 import { ActionIconButton, Button } from "@/components/ui/button";
 import {
@@ -3126,7 +3126,7 @@ function App() {
       }
       // The tab can have been closed or renamed while the provider answered
       const current = sessionsRef.current.find((item) => item.id === session.id && !item.archivedAt);
-      if (!current) return;
+      if (!current || !isChatSession(current) || readChat(session.id).working) return;
       const prepare = async (stopped: Session) => {
         await deleteSessionData(stopped);
         return switchChat(stopped, agent, provider);
@@ -4044,7 +4044,7 @@ function App() {
                                       : terminalMenu.current?.terminal.textarea
                             }
                             variant="ghost"
-                            disabled={selectedStarting}
+                            disabled={selectedStarting || (isChatSession(selected) && working.has(selected.id))}
                             onOpenChange={(open) => {
                               if (open) void readProviderAuth().then(setAccountAuth, () => {});
                             }}
@@ -4066,7 +4066,7 @@ function App() {
                             size="icon-sm"
                             tooltip={isChatSession(selected) ? "Switch to terminal" : "Switch to chat view"}
                             aria-label={isChatSession(selected) ? "Switch to terminal" : "Switch to chat view"}
-                            disabled={selectedStarting}
+                            disabled={selectedStarting || working.has(selected.id)}
                             onClick={() => toggleUiMode(selected)}
                           >
                             {isChatSession(selected) ? <SquareTerminal /> : <MessageSquare />}

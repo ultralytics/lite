@@ -43,7 +43,7 @@ export type ChatEvent =
   | ({ type: "tool" } & ChatTool)
   | { type: "image"; src: string }
   // Allow is absent when the agent offers no way to approve
-  | { type: "approval"; title: string; detail?: string; allow?: () => void; deny: () => void }
+  | { type: "approval"; title: string; detail?: string; fileChangeId?: string; allow?: () => void; deny: () => void }
   // The fields of Claude's status line, which the Usage tab already reads
   | { type: "usage"; status: Record<string, unknown> }
   | { type: "turnDone"; error?: string };
@@ -318,7 +318,15 @@ function codex({ cwd, emit, write, historyLimit }: Connection): ChatDriver {
       });
     } else if (type === "webSearch") tool({ title: item.query ? `Web search: ${item.query}` : "Web search" });
     else if (type === "fileChange")
-      tool({ title: "File changes", input: item.changes.map((change: Json) => change.path).join("\n") });
+      tool({
+        title: "File changes",
+        input: paragraphs(
+          item.changes.map(
+            ({ kind, path, diff }: Json) =>
+              `${kind.type} ${path}${kind.move_path ? ` → ${kind.move_path}` : ""}\n${diff}`,
+          ),
+        ),
+      });
     else if (type === "mcpToolCall" || type === "dynamicToolCall")
       tool({ title: item.tool, input: pretty(item.arguments), output: pretty(item.result ?? item.error) });
     else if (type === "imageView" && done)
@@ -403,12 +411,19 @@ function codex({ cwd, emit, write, historyLimit }: Connection): ChatDriver {
       if (id !== undefined) {
         const command = method === "item/commandExecution/requestApproval";
         if (!command && method !== "item/fileChange/requestApproval") return refuse(message);
+        const choices = params.availableDecisions ?? ["accept", "decline"];
+        const deny = choices.includes("decline") ? "decline" : "cancel";
+        if (!choices.includes(deny)) return refuse(message);
+        const { kind, cwd, reason, networkApprovalContext, additionalPermissions, grantRoot } = params;
         return emit({
           type: "approval",
           title: (command && params.command) || (command ? "Approve command" : "Approve file changes"),
-          detail: params.reason ?? undefined,
-          allow: () => reply(id, { decision: "accept" }),
-          deny: () => reply(id, { decision: "decline" }),
+          fileChangeId: command ? undefined : params.itemId,
+          detail: command
+            ? paragraphs([kind, cwd, reason, pretty(networkApprovalContext), pretty(additionalPermissions)])
+            : paragraphs([reason, grantRoot && `Write access for the session: ${grantRoot}`]),
+          allow: choices.includes("accept") ? () => reply(id, { decision: "accept" }) : undefined,
+          deny: () => reply(id, { decision: deny }),
         });
       }
       // A subagent's thread reports on the same connection, and its turns are not this conversation's.
