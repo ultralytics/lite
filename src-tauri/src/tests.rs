@@ -1267,6 +1267,32 @@ fn usage_reports_reach_the_page_and_are_deleted_with_the_session() {
         Some("off")
     );
 
+    // Ultracode is only in the transcript, which each status reads on from where the last one stopped
+    let transcript = workspace.base.join("transcript.jsonl");
+    let ultracode = |added: &str| {
+        let mut file = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&transcript)
+            .unwrap();
+        file.write_all(added.as_bytes()).unwrap();
+        let input = serde_json::json!({ "session_id": "one", "transcript_path": transcript });
+        snapshot(input, workspace.base.join("ultracode.json"), true).ultracode
+    };
+    let record = |kind: &str| format!("{{\"attachment\":{{\"type\":\"ultra_effort_{kind}\"}}}}\n");
+    let reply = format!("{{\"text\":\"{}\"}}\n", "x".repeat(300_000));
+    assert!(!ultracode(""));
+    assert!(ultracode(&(record("enter") + &reply)));
+    assert!(ultracode(&reply));
+    let exit = record("exit");
+    assert!(ultracode(&exit[..20]));
+    assert!(!ultracode(&exit[20..]));
+    let toggled = "<local-command-stdout>Ultracode on (this session only)";
+    assert!(ultracode(&format!(
+        "{}\n",
+        serde_json::json!({ "message": { "content": toggled } })
+    )));
+
     // Antigravity's quota is named by model family and stays out of Claude's merge, and its
     // current context comes from `total_input_tokens` without double-counting cumulative output.
     let quota = snapshot(

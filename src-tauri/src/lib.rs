@@ -1019,6 +1019,10 @@ pub struct UsageSnapshot {
     windows: Vec<UsageWindow>,
     // The Claude conversation the snapshot came from, kept for `claude_launch_id`.
     conversation: Option<String>,
+    #[serde(default)]
+    ultracode: bool,
+    // How much of that conversation's transcript `ultracode` was read from.
+    transcript_read: Option<u64>,
 }
 
 impl UsageSnapshot {
@@ -2672,6 +2676,44 @@ fn antigravity_quota_window(
     })
 }
 
+// Claude's status omits ultracode. Its transcript holds what the toggle printed and, from the next prompt, a
+// record that also covers flags and resumes, so each status reads what the transcript gained since the last
+// one. A conversation new to the tab starts from a tail long enough to hold the last record, which Claude
+// repeats after each compaction.
+fn claude_ultracode(transcript: &Path, previous: Option<(u64, bool)>) -> (u64, bool) {
+    const TOGGLED: &str = "<local-command-stdout>Ultracode ";
+    let reached = previous.map(|(read, _)| read);
+    let Some((start, added)) = read_from(transcript, reached, 16 * 1024 * 1024) else {
+        return (0, false);
+    };
+    // The last line may still be being written.
+    let read = added
+        .iter()
+        .rposition(|&byte| byte == b'\n')
+        .map_or(0, |end| end + 1);
+    let ultracode = String::from_utf8_lossy(&added[..read])
+        .lines()
+        .rev()
+        .filter(|line| line.contains("\"ultra_effort_") || line.contains(TOGGLED))
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .find_map(|record| match record["attachment"]["type"].as_str() {
+            Some("ultra_effort_enter") => Some(true),
+            Some("ultra_effort_exit") => Some(false),
+            _ => {
+                let printed = record["message"]["content"].as_str()?;
+                match printed.strip_prefix(TOGGLED)?.get(..3)? {
+                    "on " => Some(true),
+                    "off" => Some(false),
+                    _ => None,
+                }
+            }
+        });
+    (
+        start + read as u64,
+        ultracode.unwrap_or(previous.is_some_and(|(_, ultracode)| ultracode)),
+    )
+}
+
 // Claude's status line and Antigravity's title command share the model and context fields, so one
 // writer keeps the snapshot `read_usage` serves for both.
 fn write_usage_snapshot(
@@ -2741,6 +2783,19 @@ fn write_usage_snapshot(
     let thinking = input
         .pointer("/thinking/enabled")
         .and_then(serde_json::Value::as_bool);
+    let conversation = input
+        .get("session_id")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_owned);
+    let written = fs::read(path).unwrap_or_default();
+    let transcript = input["transcript_path"].as_str().filter(|_| claude);
+    let transcript = transcript.map(|transcript| {
+        let previous = serde_json::from_slice::<UsageSnapshot>(&written)
+            .ok()
+            .filter(|previous| previous.conversation == conversation)
+            .and_then(|previous| Some((previous.transcript_read?, previous.ultracode)));
+        claude_ultracode(Path::new(transcript), previous)
+    });
     let snapshot = UsageSnapshot {
         identity: input
             .get("email")
@@ -2801,14 +2856,13 @@ fn write_usage_snapshot(
             .into_iter()
             .collect(),
         windows,
-        conversation: input
-            .get("session_id")
-            .and_then(serde_json::Value::as_str)
-            .map(str::to_owned),
+        conversation,
+        ultracode: transcript.is_some_and(|(_, ultracode)| ultracode),
+        transcript_read: transcript.map(|(read, _)| read),
         ..UsageSnapshot::default()
     };
     let usage = serde_json::to_vec(&snapshot).map_err(|error| error.to_string())?;
-    if !fs::read(path).is_ok_and(|current| current == usage) {
+    if written != usage {
         write_atomic(Path::new(path), &usage)?;
     }
     Ok(snapshot)
@@ -3743,15 +3797,21 @@ fn codex_requests(
     codex_requests_once(&endpoint, requests)
 }
 
-fn file_tail(path: &Path) -> Option<String> {
-    const TAIL_BYTES: u64 = 256 * 1024;
+// A file's bytes from a position an earlier read reached, or else its tail, and where they start.
+fn read_from(path: &Path, start: Option<u64>, tail: u64) -> Option<(u64, Vec<u8>)> {
     let mut file = fs::File::open(path).ok()?;
     let length = file.metadata().ok()?.len();
-    file.seek(SeekFrom::Start(length.saturating_sub(TAIL_BYTES)))
-        .ok()?;
-    let mut tail = Vec::new();
-    file.take(TAIL_BYTES).read_to_end(&mut tail).ok()?;
-    Some(String::from_utf8_lossy(&tail).into_owned())
+    let start = start
+        .filter(|&start| start <= length)
+        .unwrap_or(length.saturating_sub(tail));
+    file.seek(SeekFrom::Start(start)).ok()?;
+    let mut bytes = Vec::new();
+    file.take(length - start).read_to_end(&mut bytes).ok()?;
+    Some((start, bytes))
+}
+
+fn file_tail(path: &Path) -> Option<String> {
+    read_from(path, None, 256 * 1024).map(|(_, tail)| String::from_utf8_lossy(&tail).into_owned())
 }
 
 // Codex defines context as raw total tokens, including reasoning, less its discounted baseline.

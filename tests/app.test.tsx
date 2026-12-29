@@ -613,6 +613,7 @@ describe("app", () => {
       model: "claude-opus",
       reasoning: "high",
       serviceTier: "Fast",
+      ultracode: true,
       contextUsedPercent: 42.4,
       contextWindow: 200000,
       contextTokens: 84800,
@@ -625,8 +626,14 @@ describe("app", () => {
     });
     await click(button("Usage"));
     await waitFor(() => panel().includes("Personal · Max · dev@example.com"), "the account");
-    expect(panel()).toContain("Fast");
-    for (const shown of ["42%", "115.2K left", "$1.50 so far", "Expiry dates unavailable for remaining resets."])
+    for (const shown of [
+      "Fast",
+      "Ultracode",
+      "42%",
+      "115.2K left",
+      "$1.50 so far",
+      "Expiry dates unavailable for remaining resets.",
+    ])
       expect(panel()).toContain(shown);
     expect(calls.findLast(([cmd]) => cmd === "read_usage")?.[1]).toMatchObject({
       agent: "claude",
@@ -919,6 +926,16 @@ describe("app", () => {
     await waitFor(() => panel().includes("rustc --crate-name lite"), "the session's own resources");
     expect(panel()).toContain("3.0 / 36 GB");
     expect(panel()).not.toContain("python3");
+    // Collapsed, the section keeps one live summary, in every session
+    const resources = () => document.querySelector('[aria-label="Session resources"] > button');
+    await click(resources());
+    expect(panel()).not.toContain("rustc");
+    expect(panel()).toContain("24%3.0 GB");
+    await click(row(second));
+    await waitFor(() => panel().includes("6%1.0 GB"), "the next session's summary");
+    await click(resources());
+    await waitFor(() => panel().includes("python3 train.py"), "the expanded resources");
+    await click(row(first));
     await click(button("Git"));
 
     await click(button("Sidebar activity"));

@@ -24,6 +24,7 @@ import {
   Save,
   Search,
   Trash2,
+  Workflow,
   X,
   Zap,
 } from "lucide-react";
@@ -452,6 +453,7 @@ interface UsageSnapshot {
   bankedResetExpiries: (number | null)[];
   windows: UsageWindow[];
   conversation: string | null;
+  ultracode: boolean;
 }
 
 const formatNumber = new Intl.NumberFormat(undefined, {
@@ -2112,7 +2114,14 @@ function UsagePanel({
   const [error, setError] = useState("");
   const [codexTier, setCodexTier] = useState<string>();
   const tier = session.agent === "codex" ? codexTier : usage?.serviceTier;
-  const showTier = session.running && tier && !/^(standard|default|auto|fast off)$/i.test(tier);
+  const modes = [
+    {
+      title: "Service tier",
+      icon: Zap,
+      label: tier && !/^(standard|default|auto|fast off)$/i.test(tier) && (tier === "Fast on" ? "Fast" : tier),
+    },
+    { title: "Dynamic workflows on every task", icon: Workflow, label: usage?.ultracode && "Ultracode" },
+  ].filter(({ label }) => session.running && label);
   const identity = usage?.identity;
 
   // Usage is read while it is visible, and again as the session works. A working agent redraws several
@@ -2195,7 +2204,7 @@ function UsagePanel({
                   : sessionLabel(session)}
               </span>
             </span>
-            {usage?.reasoning || showTier ? (
+            {usage?.reasoning || modes.length ? (
               <div className="flex flex-wrap gap-1 @max-[5.5rem]:*:px-1 @max-[5.5rem]:[&_svg]:hidden">
                 {usage?.reasoning ? (
                   <Badge variant="secondary" title="Reasoning">
@@ -2203,12 +2212,12 @@ function UsagePanel({
                     {usage.reasoning}
                   </Badge>
                 ) : null}
-                {showTier ? (
-                  <Badge variant="info" title="Service tier" className="capitalize">
-                    <Zap />
-                    {tier === "Fast on" ? "Fast" : tier}
+                {modes.map(({ title, icon: Icon, label }) => (
+                  <Badge key={title} variant="info" title={title} className="capitalize">
+                    <Icon />
+                    {label}
                   </Badge>
-                ) : null}
+                ))}
               </div>
             ) : null}
           </div>
@@ -2259,26 +2268,32 @@ function UsagePanel({
                     ) : null}
                   </p>
                   {usage.contextUsedPercent != null ? (
-                    <div
-                      className="relative mt-3"
-                      title={
-                        usage.contextCompactPercent != null
-                          ? `${agentLabel(session.agent)} compacts the conversation at the mark`
-                          : undefined
-                      }
-                    >
-                      <Meter
-                        label="Context used"
-                        value={usage.contextUsedPercent}
-                        className="[&_[data-slot=progress-track]]:h-2"
-                      />
-                      {usage.contextCompactPercent != null ? (
-                        <span
-                          className="absolute -inset-y-0.5 w-0.5 -translate-x-1/2 rounded-full bg-foreground transition-[left] duration-500 ease-out motion-reduce:transition-none"
-                          style={{ left: `${usage.contextCompactPercent}%` }}
-                        />
-                      ) : null}
-                    </div>
+                    <Tooltip disabled={usage.contextCompactPercent == null}>
+                      {/* Padded past the bar it explains, which is too thin to point at. */}
+                      <TooltipTrigger render={<div className="-mb-2 py-2" />}>
+                        <div className="relative mt-1">
+                          <Meter
+                            label="Context used"
+                            value={usage.contextUsedPercent}
+                            className="[&_[data-slot=progress-track]]:h-2 [&_[data-slot=progress-track]]:bg-foreground/10"
+                          />
+                          {/* The space compaction keeps the conversation out of is hatched, as a reserve. */}
+                          {usage.contextCompactPercent != null ? (
+                            <span
+                              className="absolute inset-y-0 right-0 rounded-r-full border-l-2 border-foreground/70 bg-[repeating-linear-gradient(-45deg,currentColor_0_1px,transparent_1px_4px)] text-foreground/35 transition-[left] duration-500 ease-out motion-reduce:transition-none"
+                              style={{ left: `${usage.contextCompactPercent}%` }}
+                            />
+                          ) : null}
+                        </div>
+                      </TooltipTrigger>
+                      <TooltipContent side="bottom">
+                        {`${agentLabel(session.agent)} compacts the conversation where the stripes begin${
+                          usage.contextWindow && usage.contextCompactPercent != null
+                            ? `, near ${formatNumber.format((usage.contextWindow * usage.contextCompactPercent) / 100)} tokens`
+                            : ""
+                        }. It replaces older messages with a summary, so you can keep working.`}
+                      </TooltipContent>
+                    </Tooltip>
                   ) : null}
                   <p className="mt-2 flex text-xs text-muted-foreground tabular-nums">
                     {usage.contextWindow && usage.contextTokens != null ? (
@@ -2368,9 +2383,9 @@ function UsagePanel({
               ) : null}
             </div>
           )}
-          {session.running ? <SessionResources session={session} active={active} /> : null}
         </div>
       </ScrollArea>
+      {session.running ? <SessionResources session={session} active={active} fontSize={fontSize} /> : null}
     </div>
   );
 }
