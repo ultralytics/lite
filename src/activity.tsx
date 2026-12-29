@@ -713,8 +713,8 @@ export function SessionResources({ session, active }: { session: Session; active
         <ChevronRight className={cn("size-3.5 shrink-0 transition-transform", !collapsed && "rotate-90")} />
         <span className="font-medium">Resources</span>
         <span className="ml-auto truncate text-muted-foreground tabular-nums">
-          {collapsed && load && !session.host
-            ? `${formatLoad(load, "cpu", true)} CPU, ${formatLoad(load, "memory", true)}`
+          {collapsed
+            ? load && !session.host && `${formatLoad(load, "cpu", true)} CPU, ${formatLoad(load, "memory", true)}`
             : snapshot?.cpuModel}
         </span>
       </button>
