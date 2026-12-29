@@ -2648,8 +2648,8 @@ pub fn capture_claude_status(path: &str, activity_path: &str) -> Result<(), Stri
     follow_claude_ultracode(&input, Path::new(activity_path))
 }
 
-// Claude's status omits ultracode, so each one reads what the session's transcript gained since the last. The
-// state is kept beside the launch's activity because a toggle ends with its process, and out of the usage
+// Claude's status omits ultracode, so each one reads what the conversation's transcript gained since the last.
+// The state is kept beside the launch's activity because a toggle ends with its process, and out of the usage
 // snapshot because that file's modified time dates the account's limits.
 #[derive(Default, Deserialize, PartialEq, Serialize)]
 struct ClaudeUltracode {
@@ -2696,20 +2696,20 @@ fn follow_claude_ultracode(input: &serde_json::Value, activity_path: &Path) -> R
         .iter()
         .rposition(|&byte| byte == b'\n')
         .map_or(0, |end| end + 1);
-    // A conversation opened later in the launch keeps what the process already has.
-    let change = (known || !saved.prompted)
-        .then(|| {
-            String::from_utf8_lossy(&added[..read])
-                .lines()
-                .rev()
-                .find_map(|line| ultracode_change(line, known))
-        })
-        .flatten();
+    let launch = fs::metadata(activity_path)
+        .and_then(|directory| directory.created().or_else(|_| directory.modified()))
+        .ok()
+        .and_then(|time| time.duration_since(SystemTime::UNIX_EPOCH).ok())
+        .map_or(0, |time| time.as_secs());
+    let change = String::from_utf8_lossy(&added[..read])
+        .lines()
+        .rev()
+        .find_map(|line| ultracode_change(line, launch));
     let state = ClaudeUltracode {
         transcript: transcript.to_owned(),
         read: start + read as u64,
-        on: change.unwrap_or(saved.on),
-        prompted: saved.prompted || input["prompt_id"].is_string(),
+        on: change.unwrap_or(known && saved.on),
+        prompted: known && saved.prompted || input["prompt_id"].is_string(),
     };
     if state == saved {
         return Ok(());
@@ -2721,11 +2721,11 @@ fn follow_claude_ultracode(input: &serde_json::Value, activity_path: &Path) -> R
 }
 
 // Claude records a change with the next prompt, however it was made. A toggle also prints its result at once,
-// in a system record while Claude is working, which counts only for the launch it was printed in.
-fn ultracode_change(line: &str, printed: bool) -> Option<bool> {
+// in a system record while Claude is working, which counts only for the launch that printed it.
+fn ultracode_change(line: &str, launch: u64) -> Option<bool> {
     const PRINTED: &str = "<local-command-stdout>";
     if !line.contains("\"ultra_effort_")
-        && !(printed && line.contains(PRINTED) && line.contains("Ultracode o"))
+        && !(line.contains(PRINTED) && line.contains("Ultracode o"))
     {
         return None;
     }
@@ -2741,7 +2741,7 @@ fn ultracode_change(line: &str, printed: bool) -> Option<bool> {
         .strip_prefix(PRINTED)?;
     // "Ultracode on" or "Ultracode off", alone or after the level the picker set with it.
     let (_, state) = text.rsplit_once("Ultracode o")?;
-    Some(state.starts_with('n'))
+    (rfc3339_seconds(&record["timestamp"])? >= launch).then(|| state.starts_with('n'))
 }
 
 fn antigravity_quota_window(
@@ -2765,7 +2765,7 @@ fn antigravity_quota_window(
     Some(UsageWindow {
         label: format!("{family} · {}", window.replace("weekly", "Week")),
         used_percent: (1.0 - remaining) * 100.0,
-        resets_at: quota_reset(&entry["reset_time"]).or(fallback_reset),
+        resets_at: rfc3339_seconds(&entry["reset_time"]).or(fallback_reset),
         window_minutes: None,
     })
 }
@@ -2894,7 +2894,7 @@ fn write_usage_snapshot(
         // Antigravity dates only the reset that expires first.
         banked_reset_expiries: input
             .pointer("/banked_resets/soonest_expire_time")
-            .and_then(quota_reset)
+            .and_then(rfc3339_seconds)
             .map(Some)
             .into_iter()
             .collect(),
@@ -4993,7 +4993,7 @@ fn antigravity_identity<R: Runtime>(
     })
 }
 
-fn quota_reset(value: &serde_json::Value) -> Option<u64> {
+fn rfc3339_seconds(value: &serde_json::Value) -> Option<u64> {
     value
         .as_str()
         .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
@@ -5118,7 +5118,7 @@ fn kimi_limits<R: Runtime>(app: &AppHandle<R>, fresh: bool) -> Vec<UsageWindow> 
                     Some(UsageWindow {
                         label: limit_label(Some(minutes)),
                         used_percent: limit["usedRatio"].as_f64()? * 100.0,
-                        resets_at: quota_reset(&limit["resetAt"]),
+                        resets_at: rfc3339_seconds(&limit["resetAt"]),
                         window_minutes: Some(minutes),
                     })
                 })
