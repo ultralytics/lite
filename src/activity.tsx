@@ -29,7 +29,6 @@ import { ScrollArea } from "@/components/ui/scroll-area";
 import { Loading } from "@/components/ui/spinner";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { cn, including, without } from "@/lib/utils";
-import { contentZoomStyle } from "@/theme";
 import type { Session } from "@/types";
 
 // Every optional field arrives from Serde as null, never as a missing key.
@@ -73,7 +72,6 @@ interface ActivityState {
   snapshot?: Snapshot;
   error: string;
   resource: Resource;
-  // One choice for every session, as the inspector's tab is.
   collapsed: boolean;
 }
 
@@ -318,7 +316,7 @@ function summarizeHost({ host, sessions, ...snapshot }: Snapshot) {
   return { cpu, load, tiles };
 }
 
-const FOCUS_RING = "focus-visible:ring-2 focus-visible:ring-ring/50 focus-visible:outline-none";
+export const FOCUS_RING = "focus-visible:ring-2 focus-visible:ring-ring/50 focus-visible:outline-none";
 
 function ResourceTile({
   item: { key, label, icon: Icon },
@@ -680,16 +678,8 @@ export function ActivityDialog({
   );
 }
 
-// One session's own share of the computer, docked below its provider usage so the two never read as one.
-export function SessionResources({
-  session,
-  active,
-  fontSize,
-}: {
-  session: Session;
-  active: boolean;
-  fontSize: number;
-}) {
+// One session's own share of the computer, beneath its provider usage.
+export function SessionResources({ session, active }: { session: Session; active: boolean }) {
   const { snapshot, error, resource, collapsed } = useActivity(active);
   const load = snapshot?.sessions.find((item) => item.id === session.id);
   const responsive = (full: string, compact: string) => (
@@ -710,72 +700,55 @@ export function SessionResources({
     return { value: responsive(pair, formatCpu(percent)), percent };
   };
   return (
-    <section aria-label="Session resources" className="flex max-h-2/5 shrink-0 flex-col border-t bg-muted/60">
+    <section
+      aria-label="Session resources"
+      className={cn("-mx-3 mt-5 flex flex-col gap-3 border-y bg-muted/60 p-3", collapsed && "*:not-first:hidden")}
+    >
       <button
         type="button"
         aria-expanded={!collapsed}
-        className={cn(
-          "flex h-9 shrink-0 items-center gap-1.5 px-3 text-xs transition-colors hover:bg-foreground/5 focus-visible:ring-inset",
-          FOCUS_RING,
-        )}
+        className={cn("flex items-center gap-1.5 rounded text-xs", FOCUS_RING)}
         onClick={() => publish({ collapsed: !collapsed })}
       >
         <ChevronRight className={cn("size-3.5 shrink-0 transition-transform", !collapsed && "rotate-90")} />
         <span className="font-medium">Resources</span>
-        <span className="ml-auto flex min-w-0 gap-3 text-muted-foreground tabular-nums">
-          {!collapsed ? (
-            <span className="truncate @max-[15rem]/inspector:hidden">{snapshot?.cpuModel}</span>
-          ) : load && !session.host ? (
-            RESOURCES.slice(0, 2).map(({ key, label, icon: Icon }) => (
-              <span
-                key={key}
-                title={label}
-                className="flex shrink-0 items-center gap-1 @max-[12rem]/inspector:last:hidden"
-              >
-                <Icon aria-label={label} className="size-3.5 @max-[15rem]/inspector:hidden" />
-                {formatLoad(load, key, true)}
-              </span>
-            ))
-          ) : null}
+        <span className="ml-auto truncate text-muted-foreground tabular-nums">
+          {collapsed && load && !session.host
+            ? `${formatLoad(load, "cpu", true)} CPU, ${formatLoad(load, "memory", true)}`
+            : snapshot?.cpuModel}
         </span>
       </button>
-      {collapsed ? null : (
-        <ScrollArea className="flex min-h-0 flex-col">
-          <div className="flex flex-col gap-3 px-3 pb-3" style={contentZoomStyle(fontSize)}>
-            <RemoteNote host={session.host} />
-            {error ? <p className="text-xs text-destructive">{error}</p> : null}
-            {snapshot && load ? (
-              <>
-                <div className="flex flex-col gap-1.5">
-                  {RESOURCES.map((item) => (
-                    <ResourceTile
-                      key={item.key}
-                      item={item}
-                      selected={resource === item.key}
-                      tile={tile(load, item.key, snapshot.memoryTotal)}
-                      className="-mx-1.5 px-1.5 py-1 text-sm [&_[data-slot=progress-track]]:bg-foreground/10"
-                    />
-                  ))}
-                </div>
-                <div className="flex flex-col gap-1 text-xs">
-                  <h4 className="font-medium text-muted-foreground">
-                    Processes
-                    <span className="@max-[12rem]/inspector:hidden"> by {resource === "cpu" ? "CPU" : resource}</span>
-                  </h4>
-                  <Processes load={load} resource={resource} className="flex justify-between gap-2">
-                    {(process) => (
-                      <span className="shrink-0 text-muted-foreground tabular-nums">
-                        {formatLoad(process, resource, true)}
-                      </span>
-                    )}
-                  </Processes>
-                </div>
-              </>
-            ) : error ? null : (
-              <Loading label="Measuring resources…" />
-            )}
+      <RemoteNote host={session.host} />
+      {error ? <p className="text-xs text-destructive">{error}</p> : null}
+      {snapshot && load ? (
+        <>
+          <div className="flex flex-col gap-1.5">
+            {RESOURCES.map((item) => (
+              <ResourceTile
+                key={item.key}
+                item={item}
+                selected={resource === item.key}
+                tile={tile(load, item.key, snapshot.memoryTotal)}
+                className="px-1.5 py-1 text-sm"
+              />
+            ))}
           </div>
-        </ScrollArea>
+          <div className="flex flex-col gap-1 text-xs">
+            <h4 className="font-medium text-muted-foreground">
+              Processes
+              <span className="@max-[12rem]/inspector:hidden"> by {resource === "cpu" ? "CPU" : resource}</span>
+            </h4>
+            <Processes load={load} resource={resource} className="flex justify-between gap-2">
+              {(process) => (
+                <span className="shrink-0 text-muted-foreground tabular-nums">
+                  {formatLoad(process, resource, true)}
+                </span>
+              )}
+            </Processes>
+          </div>
+        </>
+      ) : error ? null : (
+        <Loading label="Measuring resources…" />
       )}
     </section>
   );

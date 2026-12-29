@@ -2250,6 +2250,24 @@ fn claude_week(config: &ClaudeConfig, model: Option<&str>) -> Option<UsageWindow
     })
 }
 
+// Claude and Qwen keep each project's transcripts in a folder of its own.
+fn project_transcript(home: &Path, file: &str) -> Option<PathBuf> {
+    fs::read_dir(home.join("projects"))
+        .ok()?
+        .flatten()
+        .map(|project| project.path().join(file))
+        .find(|path| path.is_file())
+}
+
+// Claude's status line omits ultracode. Its transcript records each change with the next prompt, and repeats
+// the record after a compaction, so the last one is near the end.
+fn claude_ultracode(transcript: &Path) -> bool {
+    file_tail(transcript, 16 * 1024 * 1024).is_some_and(|tail| {
+        tail.rsplit_once(r#""type":"ultra_effort_"#)
+            .is_some_and(|(_, state)| state.starts_with("enter"))
+    })
+}
+
 // A Claude started from a shell has no status line to report its context, so the newest main-thread
 // response in its transcript does. Claude names each running process's conversation in a file per pid,
 // under the config folder that process's own environment chose.
@@ -2283,12 +2301,8 @@ fn claude_shell_context<R: Runtime>(
         let id = uuid::Uuid::parse_str(process.get("sessionId")?.as_str()?).ok()?;
         Some((home, id))
     })?;
-    let path = fs::read_dir(home.join("projects"))
-        .ok()?
-        .flatten()
-        .map(|project| project.path().join(format!("{id}.jsonl")))
-        .find(|path| path.is_file())?;
-    file_tail(&path)?
+    let path = project_transcript(&home, &format!("{id}.jsonl"))?;
+    file_tail(&path, TAIL_BYTES)?
         .lines()
         .rev()
         .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
@@ -2309,6 +2323,7 @@ fn claude_shell_context<R: Runtime>(
             (tokens > 0).then(|| UsageSnapshot {
                 model: message["model"].as_str().map(str::to_owned),
                 context_tokens: Some(tokens),
+                ultracode: claude_ultracode(&path),
                 ..UsageSnapshot::default()
             })
         })
@@ -2344,20 +2359,8 @@ fn claude_launch_id<R: Runtime>(
         .and_then(|usage| serde_json::from_slice::<UsageSnapshot>(&usage).ok())
         .and_then(|usage| usage.conversation)
         .filter(|id| uuid::Uuid::parse_str(id).is_ok() && free(id));
-    let projects: Vec<PathBuf> = provider_home(app, "claude", account)
-        .ok()
-        .and_then(|home| fs::read_dir(home.join("projects")).ok())
-        .into_iter()
-        .flatten()
-        .flatten()
-        .map(|project| project.path())
-        .collect();
-    let transcript = |id: &str| {
-        projects
-            .iter()
-            .map(|project| project.join(format!("{id}.jsonl")))
-            .find(|path| path.is_file())
-    };
+    let home = provider_home(app, "claude", account).ok();
+    let transcript = |id: &str| project_transcript(home.as_ref()?, &format!("{id}.jsonl"));
     let known = known.unwrap_or(session_id);
     for id in reported.iter().map(String::as_str).chain([known]) {
         if transcript(id).is_some_and(|path| claude_transcript_has_messages(&path)) {
@@ -2645,106 +2648,7 @@ pub fn capture_claude_status(path: &str, activity_path: &str) -> Result<(), Stri
     } else {
         println!("\x1b]6973;lite-{activity}\x07Lite");
     }
-    follow_claude_ultracode(&input, Path::new(activity_path))
-}
-
-// Claude's status omits ultracode, so each one reads what the conversation's transcript gained since the last.
-// The state is kept beside the launch's activity because a toggle ends with its process, and out of the usage
-// snapshot because that file's modified time dates the account's limits.
-#[derive(Default, Deserialize, PartialEq, Serialize)]
-struct ClaudeUltracode {
-    transcript: String,
-    read: u64,
-    on: bool,
-    // Claude corrects its record with the first prompt, so until then an earlier launch's proves nothing.
-    prompted: bool,
-}
-
-fn claude_ultracode(activity_directory: &Path) -> ClaudeUltracode {
-    fs::read(activity_directory.join("ultracode"))
-        .ok()
-        .and_then(|state| serde_json::from_slice(&state).ok())
-        .unwrap_or_default()
-}
-
-fn follow_claude_ultracode(input: &serde_json::Value, activity_path: &Path) -> Result<(), String> {
-    // Claude repeats its record after each compaction, so this much holds the last one.
-    const TAIL_BYTES: u64 = 16 * 1024 * 1024;
-    let (Some(transcript), Some(directory)) = (
-        input["transcript_path"].as_str(),
-        activity_path.parent().filter(|_| activity_path.is_dir()),
-    ) else {
-        return Ok(());
-    };
-    let saved = claude_ultracode(directory);
-    let length = fs::metadata(transcript).map_or(0, |metadata| metadata.len());
-    let known = saved.transcript == transcript && saved.read <= length;
-    let start = if known {
-        saved.read
-    } else {
-        length.saturating_sub(TAIL_BYTES)
-    };
-    let mut added = Vec::new();
-    if start < length {
-        let mut file = fs::File::open(transcript).map_err(|error| error.to_string())?;
-        file.seek(SeekFrom::Start(start))
-            .and_then(|_| file.read_to_end(&mut added))
-            .map_err(|error| error.to_string())?;
-    }
-    // The last line may still be being written.
-    let read = added
-        .iter()
-        .rposition(|&byte| byte == b'\n')
-        .map_or(0, |end| end + 1);
-    let launch = fs::metadata(activity_path)
-        .and_then(|directory| directory.created().or_else(|_| directory.modified()))
-        .ok()
-        .and_then(|time| time.duration_since(SystemTime::UNIX_EPOCH).ok())
-        .map_or(0, |time| time.as_secs());
-    let change = String::from_utf8_lossy(&added[..read])
-        .lines()
-        .rev()
-        .find_map(|line| ultracode_change(line, launch));
-    let state = ClaudeUltracode {
-        transcript: transcript.to_owned(),
-        read: start + read as u64,
-        on: change.unwrap_or(known && saved.on),
-        prompted: known && saved.prompted || input["prompt_id"].is_string(),
-    };
-    if state == saved {
-        return Ok(());
-    }
-    write_atomic(
-        &directory.join("ultracode"),
-        &serde_json::to_vec(&state).map_err(|error| error.to_string())?,
-    )
-}
-
-// Claude records a change with the next prompt, however it was made. A toggle also prints its result at once,
-// in a system record while Claude is working, which counts only for the launch that printed it.
-fn ultracode_change(line: &str, launch: u64) -> Option<bool> {
-    const PRINTED: &str = "<local-command-stdout>";
-    if !line.contains("\"ultra_effort_")
-        && !(line.contains(PRINTED) && line.contains("Ultracode o"))
-    {
-        return None;
-    }
-    let record: serde_json::Value = serde_json::from_str(line).ok()?;
-    match record["attachment"]["type"].as_str() {
-        Some("ultra_effort_enter") => return Some(true),
-        Some("ultra_effort_exit") => return Some(false),
-        _ => {}
-    }
-    let text = record["message"]["content"]
-        .as_str()
-        .or(record["content"].as_str())?
-        .strip_prefix(PRINTED)?;
-    // "Ultracode on" or "Ultracode off", alone or after the level the picker set with it. "Ultracode off for
-    // this model" is no toggle: it returns with the model, unannounced.
-    let (_, state) = text
-        .rsplit_once("Ultracode o")
-        .filter(|(_, state)| !state.starts_with("ff for this model"))?;
-    (rfc3339_seconds(&record["timestamp"])? >= launch).then(|| state.starts_with('n'))
+    Ok(())
 }
 
 fn antigravity_quota_window(
@@ -2768,7 +2672,7 @@ fn antigravity_quota_window(
     Some(UsageWindow {
         label: format!("{family} · {}", window.replace("weekly", "Week")),
         used_percent: (1.0 - remaining) * 100.0,
-        resets_at: rfc3339_seconds(&entry["reset_time"]).or(fallback_reset),
+        resets_at: quota_reset(&entry["reset_time"]).or(fallback_reset),
         window_minutes: None,
     })
 }
@@ -2897,7 +2801,7 @@ fn write_usage_snapshot(
         // Antigravity dates only the reset that expires first.
         banked_reset_expiries: input
             .pointer("/banked_resets/soonest_expire_time")
-            .and_then(rfc3339_seconds)
+            .and_then(quota_reset)
             .map(Some)
             .into_iter()
             .collect(),
@@ -3844,21 +3748,22 @@ fn codex_requests(
     codex_requests_once(&endpoint, requests)
 }
 
-fn file_tail(path: &Path) -> Option<String> {
-    const TAIL_BYTES: u64 = 256 * 1024;
+const TAIL_BYTES: u64 = 256 * 1024;
+
+fn file_tail(path: &Path, bytes: u64) -> Option<String> {
     let mut file = fs::File::open(path).ok()?;
     let length = file.metadata().ok()?.len();
-    file.seek(SeekFrom::Start(length.saturating_sub(TAIL_BYTES)))
+    file.seek(SeekFrom::Start(length.saturating_sub(bytes)))
         .ok()?;
     let mut tail = Vec::new();
-    file.take(TAIL_BYTES).read_to_end(&mut tail).ok()?;
+    file.take(bytes).read_to_end(&mut tail).ok()?;
     Some(String::from_utf8_lossy(&tail).into_owned())
 }
 
 // Codex defines context as raw total tokens, including reasoning, less its discounted baseline.
 fn codex_context(path: &Path) -> Option<UsageSnapshot> {
     const BASELINE_TOKENS: u64 = 12_000;
-    let (tokens, window) = file_tail(path)?
+    let (tokens, window) = file_tail(path, TAIL_BYTES)?
         .lines()
         .rev()
         .filter(|line| line.contains("token_count"))
@@ -3887,7 +3792,7 @@ fn codex_context(path: &Path) -> Option<UsageSnapshot> {
 }
 
 fn qwen_context(path: &Path) -> Option<UsageSnapshot> {
-    file_tail(path)?
+    file_tail(path, TAIL_BYTES)?
         .lines()
         .rev()
         .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
@@ -4278,7 +4183,7 @@ fn transcript_github_lines(path: &Path, agent: &str) -> Option<String> {
             lines.push('\n');
         }
     };
-    for line in file_tail(path)?.lines().filter(github) {
+    for line in file_tail(path, TAIL_BYTES)?.lines().filter(github) {
         let Ok(event) = serde_json::from_str::<serde_json::Value>(line) else {
             continue;
         };
@@ -4996,7 +4901,7 @@ fn antigravity_identity<R: Runtime>(
     })
 }
 
-fn rfc3339_seconds(value: &serde_json::Value) -> Option<u64> {
+fn quota_reset(value: &serde_json::Value) -> Option<u64> {
     value
         .as_str()
         .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
@@ -5121,7 +5026,7 @@ fn kimi_limits<R: Runtime>(app: &AppHandle<R>, fresh: bool) -> Vec<UsageWindow> 
                     Some(UsageWindow {
                         label: limit_label(Some(minutes)),
                         used_percent: limit["usedRatio"].as_f64()? * 100.0,
-                        resets_at: rfc3339_seconds(&limit["resetAt"]),
+                        resets_at: quota_reset(&limit["resetAt"]),
                         window_minutes: Some(minutes),
                     })
                 })
@@ -5580,14 +5485,8 @@ fn codex_profile_exists<R: Runtime>(app: &AppHandle<R>, provider: &str) -> bool 
 }
 
 fn qwen_session_path<R: Runtime>(app: &AppHandle<R>, session_id: &str) -> Option<PathBuf> {
-    let projects = provider_home(app, "qwen", None)
-        .and_then(|home| fs::read_dir(home.join("projects")).map_err(|error| error.to_string()))
-        .ok()?;
-    let expected = format!("{session_id}.jsonl");
-    projects.flatten().take(512).find_map(|project| {
-        let path = project.path().join("chats").join(&expected);
-        path.is_file().then_some(path)
-    })
+    let home = provider_home(app, "qwen", None).ok()?;
+    project_transcript(&home, &format!("chats/{session_id}.jsonl"))
 }
 
 fn kimi_context<R: Runtime>(app: &AppHandle<R>, session_id: &str) -> Option<UsageSnapshot> {
@@ -5597,7 +5496,7 @@ fn kimi_context<R: Runtime>(app: &AppHandle<R>, session_id: &str) -> Option<Usag
         .take(512)
         .map(|w| w.path().join(session_id).join("agents/main/wire.jsonl"))
         .find(|path| path.is_file())?;
-    let tail = file_tail(&path)?;
+    let tail = file_tail(&path, TAIL_BYTES)?;
     let records = || {
         tail.lines()
             .rev()
@@ -9462,13 +9361,12 @@ async fn read_usage<R: Runtime>(
                     }
                     Err(error) => return Err(error.to_string()),
                 };
-                if agent == "claude" {
-                    let data = app
-                        .path()
-                        .app_data_dir()
-                        .map_err(|error| error.to_string())?;
-                    let state = claude_ultracode(&data.join(format!("activity-{session_id}")));
-                    usage.ultracode = state.on && state.prompted;
+                if agent == "claude"
+                    && let Some(id) = &usage.conversation
+                    && let Ok(home) = provider_home(&app, "claude", account.as_deref())
+                    && let Some(path) = project_transcript(&home, &format!("{id}.jsonl"))
+                {
+                    usage.ultracode = claude_ultracode(&path);
                 }
                 if !uses_account {
                     // Drop any subscription limits or identity cached before an API key was saved.

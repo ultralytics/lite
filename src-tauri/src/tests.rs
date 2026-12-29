@@ -1194,10 +1194,8 @@ fn usage_reports_reach_the_page_and_are_deleted_with_the_session() {
     );
     assert!(usage("claude", &id).unwrap().is_none());
 
-    let launch =
-        |run: &str| claude_settings(workspace.app.handle(), Some(&account), &id, run).unwrap();
     // The settings point Claude's status line and hooks back at Lite, at this session's own files
-    let settings = launch("first");
+    let settings = claude_settings(workspace.app.handle(), Some(&account), &id, "run").unwrap();
     let settings: serde_json::Value = serde_json::from_slice(&fs::read(settings).unwrap()).unwrap();
     let status = settings["statusLine"]["command"].as_str().unwrap();
     assert!(status.contains("--claude-statusline") && status.contains(&format!("usage-{id}.json")));
@@ -1268,57 +1266,6 @@ fn usage_reports_reach_the_page_and_are_deleted_with_the_session() {
             .as_deref(),
         Some("off")
     );
-
-    // Ultracode is only in the transcript, whose last record holds once a launch has had a prompt
-    let transcript = workspace.base.join("transcript.jsonl");
-    let runs = workspace.app.path().app_data_dir().unwrap();
-    let runs = runs.join(format!("activity-{id}"));
-    let follow = |run: &str, prompt: Option<&str>, transcript: &Path, added: &str| {
-        let mut file = fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(transcript)
-            .unwrap();
-        file.write_all(added.as_bytes()).unwrap();
-        let input = serde_json::json!({ "transcript_path": transcript, "prompt_id": prompt });
-        follow_claude_ultracode(&input, &runs.join(run)).unwrap();
-        usage("claude", &id).unwrap().unwrap().ultracode
-    };
-    let ultracode =
-        |run: &str, prompt: Option<&str>, added: &str| follow(run, prompt, &transcript, added);
-    let sent = Some("prompt");
-    let record = |kind: &str| format!("{{\"attachment\":{{\"type\":\"ultra_effort_{kind}\"}}}}\n");
-    let (enter, exit) = (record("enter"), record("exit"));
-    let printed = |year: u16, text: &str| {
-        let text = format!("<local-command-stdout>{text}</local-command-stdout>");
-        let time = format!("{year}-01-01T00:00:00.000Z");
-        let system = serde_json::json!({ "timestamp": time, "content": text });
-        let user = serde_json::json!({ "timestamp": time, "message": { "content": text } });
-        [format!("{user}\n"), format!("{system}\n")]
-    };
-    let [picked, _] = printed(2999, "Set effort level to xhigh · Ultracode on");
-    let [_, toggled] = printed(2999, "Ultracode off. Effort stays xhigh.");
-    let [switched, _] = printed(
-        2999,
-        "Set model to Haiku 4.5 · Ultracode off for this model",
-    );
-    let [earlier, _] = printed(2020, "Ultracode on (this session only)");
-    assert!(ultracode("first", sent, &picked));
-    assert!(!ultracode("first", sent, &toggled));
-    assert!(ultracode("first", sent, &(enter + "{}\n")));
-    assert!(ultracode("first", sent, &switched));
-    // Resumed with ultracode still on, a prompt adds no record
-    launch("second");
-    assert!(!ultracode("second", None, ""));
-    assert!(ultracode("second", sent, "{}\n"));
-    assert!(ultracode("second", sent, &exit[..20]));
-    assert!(!ultracode("second", sent, &exit[20..]));
-    // An earlier launch's toggle, which a fork copies, is not this one's
-    assert!(!ultracode("second", sent, &earlier));
-    // Another conversation in the same launch starts over
-    assert!(ultracode("second", sent, &record("enter")));
-    let cleared = workspace.base.join("cleared.jsonl");
-    assert!(!follow("second", sent, &cleared, ""));
 
     // Antigravity's quota is named by model family and stays out of Claude's merge, and its
     // current context comes from `total_input_tokens` without double-counting cumulative output.

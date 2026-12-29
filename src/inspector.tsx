@@ -24,7 +24,6 @@ import {
   Save,
   Search,
   Trash2,
-  Workflow,
   X,
   Zap,
 } from "lucide-react";
@@ -44,7 +43,7 @@ import {
 } from "react";
 import { flushSync } from "react-dom";
 
-import { refreshActivity, SessionResources } from "@/activity";
+import { FOCUS_RING, refreshActivity, SessionResources } from "@/activity";
 import { GitHubLogomark, ProviderIcon } from "@/brand-icons";
 import { Badge } from "@/components/ui/badge";
 import { ActionIconButton, Button } from "@/components/ui/button";
@@ -2114,23 +2113,12 @@ function UsagePanel({
   const [error, setError] = useState("");
   const [codexTier, setCodexTier] = useState<string>();
   const tier = session.agent === "codex" ? codexTier : usage?.serviceTier;
-  const modes = [
-    {
-      title: "Service tier",
-      icon: Zap,
-      label: tier && !/^(standard|default|auto|fast off)$/i.test(tier) && (tier === "Fast on" ? "Fast" : tier),
-    },
-    { title: "Dynamic workflows on every task", icon: Workflow, label: usage?.ultracode && "Ultracode" },
-  ].filter(({ label }) => session.running && label);
+  const showTier = tier && !/^(standard|default|auto|fast off)$/i.test(tier);
+  const modes = [showTier && (tier === "Fast on" ? "Fast" : tier), usage?.ultracode && "Ultracode"].filter(
+    (mode) => session.running && mode,
+  );
   const identity = usage?.identity;
-  const compaction =
-    usage?.contextCompactPercent != null
-      ? `${agentLabel(session.agent)} compacts the conversation where the stripes begin${
-          usage.contextWindow
-            ? `, near ${formatNumber.format((usage.contextWindow * usage.contextCompactPercent) / 100)} tokens`
-            : ""
-        }. It replaces older messages with a summary, so you can keep working.`
-      : undefined;
+  const compaction = `${agentLabel(session.agent)} compacts the conversation where the stripes begin. It replaces older messages with a summary, so you can keep working.`;
 
   // Usage is read while it is visible, and again as the session works. A working agent redraws several
   // times a second, so a read follows the first output it has not covered by a fixed wait instead of waiting
@@ -2220,10 +2208,10 @@ function UsagePanel({
                     {usage.reasoning}
                   </Badge>
                 ) : null}
-                {modes.map(({ title, icon: Icon, label }) => (
-                  <Badge key={title} variant="info" title={title} className="capitalize">
-                    <Icon />
-                    {label}
+                {modes.map((mode) => (
+                  <Badge key={String(mode)} variant="info" className="capitalize">
+                    <Zap />
+                    {mode}
                   </Badge>
                 ))}
               </div>
@@ -2282,14 +2270,13 @@ function UsagePanel({
                         value={usage.contextUsedPercent}
                         className="[&_[data-slot=progress-track]]:h-2 [&_[data-slot=progress-track]]:bg-foreground/10"
                       />
-                      {compaction ? (
+                      {usage.contextCompactPercent != null ? (
                         <Tooltip>
-                          {/* Taller than the bar it explains, which is too thin to point at. */}
+                          {/* Striped as a reserve, and taller than the bar, which is too thin to point at. */}
                           <TooltipTrigger
                             aria-label={compaction}
-                            className="absolute inset-x-0 -inset-y-2 cursor-default rounded-md focus-visible:ring-2 focus-visible:ring-ring/50 focus-visible:outline-none"
+                            className={cn("absolute inset-x-0 -inset-y-2 cursor-default rounded-md", FOCUS_RING)}
                           >
-                            {/* The space compaction keeps the conversation out of is striped, as a reserve. */}
                             <span
                               className="absolute inset-y-2 right-0 rounded-r-full border-l-2 border-foreground/70 bg-[repeating-linear-gradient(-45deg,currentColor_0_1px,transparent_1px_4px)] text-foreground/35 transition-[left] duration-500 ease-out motion-reduce:transition-none"
                               style={{ left: `${usage.contextCompactPercent}%` }}
@@ -2388,9 +2375,9 @@ function UsagePanel({
               ) : null}
             </div>
           )}
+          {session.running ? <SessionResources session={session} active={active} /> : null}
         </div>
       </ScrollArea>
-      {session.running ? <SessionResources session={session} active={active} fontSize={fontSize} /> : null}
     </div>
   );
 }
