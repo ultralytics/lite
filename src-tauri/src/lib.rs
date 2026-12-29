@@ -1019,6 +1019,8 @@ pub struct UsageSnapshot {
     windows: Vec<UsageWindow>,
     // The Claude conversation the snapshot came from, kept for `claude_launch_id`.
     conversation: Option<String>,
+    #[serde(default)]
+    ultracode: bool,
 }
 
 impl UsageSnapshot {
@@ -2248,6 +2250,24 @@ fn claude_week(config: &ClaudeConfig, model: Option<&str>) -> Option<UsageWindow
     })
 }
 
+// Claude and Qwen keep each project's transcripts in a folder of its own.
+fn project_transcript(home: &Path, file: &str) -> Option<PathBuf> {
+    fs::read_dir(home.join("projects"))
+        .ok()?
+        .flatten()
+        .map(|project| project.path().join(file))
+        .find(|path| path.is_file())
+}
+
+// Claude's status line omits ultracode. Its transcript records each change with the next prompt, and repeats
+// the record after a compaction, so the last one is near the end.
+fn claude_ultracode(transcript: &Path) -> bool {
+    file_tail(transcript, 16 * 1024 * 1024).is_some_and(|tail| {
+        tail.rsplit_once(r#""type":"ultra_effort_"#)
+            .is_some_and(|(_, state)| state.starts_with("enter"))
+    })
+}
+
 // A Claude started from a shell has no status line to report its context, so the newest main-thread
 // response in its transcript does. Claude names each running process's conversation in a file per pid,
 // under the config folder that process's own environment chose.
@@ -2281,12 +2301,8 @@ fn claude_shell_context<R: Runtime>(
         let id = uuid::Uuid::parse_str(process.get("sessionId")?.as_str()?).ok()?;
         Some((home, id))
     })?;
-    let path = fs::read_dir(home.join("projects"))
-        .ok()?
-        .flatten()
-        .map(|project| project.path().join(format!("{id}.jsonl")))
-        .find(|path| path.is_file())?;
-    file_tail(&path)?
+    let path = project_transcript(&home, &format!("{id}.jsonl"))?;
+    file_tail(&path, TAIL_BYTES)?
         .lines()
         .rev()
         .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
@@ -2307,6 +2323,7 @@ fn claude_shell_context<R: Runtime>(
             (tokens > 0).then(|| UsageSnapshot {
                 model: message["model"].as_str().map(str::to_owned),
                 context_tokens: Some(tokens),
+                ultracode: claude_ultracode(&path),
                 ..UsageSnapshot::default()
             })
         })
@@ -2342,20 +2359,8 @@ fn claude_launch_id<R: Runtime>(
         .and_then(|usage| serde_json::from_slice::<UsageSnapshot>(&usage).ok())
         .and_then(|usage| usage.conversation)
         .filter(|id| uuid::Uuid::parse_str(id).is_ok() && free(id));
-    let projects: Vec<PathBuf> = provider_home(app, "claude", account)
-        .ok()
-        .and_then(|home| fs::read_dir(home.join("projects")).ok())
-        .into_iter()
-        .flatten()
-        .flatten()
-        .map(|project| project.path())
-        .collect();
-    let transcript = |id: &str| {
-        projects
-            .iter()
-            .map(|project| project.join(format!("{id}.jsonl")))
-            .find(|path| path.is_file())
-    };
+    let home = provider_home(app, "claude", account).ok();
+    let transcript = |id: &str| project_transcript(home.as_ref()?, &format!("{id}.jsonl"));
     let known = known.unwrap_or(session_id);
     for id in reported.iter().map(String::as_str).chain([known]) {
         if transcript(id).is_some_and(|path| claude_transcript_has_messages(&path)) {
@@ -3743,21 +3748,22 @@ fn codex_requests(
     codex_requests_once(&endpoint, requests)
 }
 
-fn file_tail(path: &Path) -> Option<String> {
-    const TAIL_BYTES: u64 = 256 * 1024;
+const TAIL_BYTES: u64 = 256 * 1024;
+
+fn file_tail(path: &Path, bytes: u64) -> Option<String> {
     let mut file = fs::File::open(path).ok()?;
     let length = file.metadata().ok()?.len();
-    file.seek(SeekFrom::Start(length.saturating_sub(TAIL_BYTES)))
+    file.seek(SeekFrom::Start(length.saturating_sub(bytes)))
         .ok()?;
     let mut tail = Vec::new();
-    file.take(TAIL_BYTES).read_to_end(&mut tail).ok()?;
+    file.take(bytes).read_to_end(&mut tail).ok()?;
     Some(String::from_utf8_lossy(&tail).into_owned())
 }
 
 // Codex defines context as raw total tokens, including reasoning, less its discounted baseline.
 fn codex_context(path: &Path) -> Option<UsageSnapshot> {
     const BASELINE_TOKENS: u64 = 12_000;
-    let (tokens, window) = file_tail(path)?
+    let (tokens, window) = file_tail(path, TAIL_BYTES)?
         .lines()
         .rev()
         .filter(|line| line.contains("token_count"))
@@ -3786,7 +3792,7 @@ fn codex_context(path: &Path) -> Option<UsageSnapshot> {
 }
 
 fn qwen_context(path: &Path) -> Option<UsageSnapshot> {
-    file_tail(path)?
+    file_tail(path, TAIL_BYTES)?
         .lines()
         .rev()
         .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
@@ -4177,7 +4183,7 @@ fn transcript_github_lines(path: &Path, agent: &str) -> Option<String> {
             lines.push('\n');
         }
     };
-    for line in file_tail(path)?.lines().filter(github) {
+    for line in file_tail(path, TAIL_BYTES)?.lines().filter(github) {
         let Ok(event) = serde_json::from_str::<serde_json::Value>(line) else {
             continue;
         };
@@ -5479,14 +5485,8 @@ fn codex_profile_exists<R: Runtime>(app: &AppHandle<R>, provider: &str) -> bool 
 }
 
 fn qwen_session_path<R: Runtime>(app: &AppHandle<R>, session_id: &str) -> Option<PathBuf> {
-    let projects = provider_home(app, "qwen", None)
-        .and_then(|home| fs::read_dir(home.join("projects")).map_err(|error| error.to_string()))
-        .ok()?;
-    let expected = format!("{session_id}.jsonl");
-    projects.flatten().take(512).find_map(|project| {
-        let path = project.path().join("chats").join(&expected);
-        path.is_file().then_some(path)
-    })
+    let home = provider_home(app, "qwen", None).ok()?;
+    project_transcript(&home, &format!("chats/{session_id}.jsonl"))
 }
 
 fn kimi_context<R: Runtime>(app: &AppHandle<R>, session_id: &str) -> Option<UsageSnapshot> {
@@ -5496,7 +5496,7 @@ fn kimi_context<R: Runtime>(app: &AppHandle<R>, session_id: &str) -> Option<Usag
         .take(512)
         .map(|w| w.path().join(session_id).join("agents/main/wire.jsonl"))
         .find(|path| path.is_file())?;
-    let tail = file_tail(&path)?;
+    let tail = file_tail(&path, TAIL_BYTES)?;
     let records = || {
         tail.lines()
             .rev()
@@ -9361,6 +9361,13 @@ async fn read_usage<R: Runtime>(
                     }
                     Err(error) => return Err(error.to_string()),
                 };
+                if agent == "claude"
+                    && let Some(id) = &usage.conversation
+                    && let Ok(home) = provider_home(&app, "claude", account.as_deref())
+                    && let Some(path) = project_transcript(&home, &format!("{id}.jsonl"))
+                {
+                    usage.ultracode = claude_ultracode(&path);
+                }
                 if !uses_account {
                     // Drop any subscription limits or identity cached before an API key was saved.
                     usage.identity = None;

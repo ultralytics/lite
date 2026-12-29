@@ -72,9 +72,10 @@ interface ActivityState {
   snapshot?: Snapshot;
   error: string;
   resource: Resource;
+  collapsed: boolean;
 }
 
-const IDLE: ActivityState = { error: "", resource: "cpu" };
+const IDLE: ActivityState = { error: "", resource: "cpu", collapsed: false };
 const POLL_INTERVAL = 3000;
 const listeners = new Set<() => void>();
 let state = IDLE;
@@ -315,7 +316,7 @@ function summarizeHost({ host, sessions, ...snapshot }: Snapshot) {
   return { cpu, load, tiles };
 }
 
-const FOCUS_RING = "focus-visible:ring-2 focus-visible:ring-ring/50 focus-visible:outline-none";
+export const FOCUS_RING = "focus-visible:ring-2 focus-visible:ring-ring/50 focus-visible:outline-none";
 
 function ResourceTile({
   item: { key, label, icon: Icon },
@@ -679,7 +680,7 @@ export function ActivityDialog({
 
 // One session's own share of the computer, beneath its provider usage.
 export function SessionResources({ session, active }: { session: Session; active: boolean }) {
-  const { snapshot, error, resource } = useActivity(active);
+  const { snapshot, error, resource, collapsed } = useActivity(active);
   const load = snapshot?.sessions.find((item) => item.id === session.id);
   const responsive = (full: string, compact: string) => (
     <>
@@ -699,25 +700,36 @@ export function SessionResources({ session, active }: { session: Session; active
     return { value: responsive(pair, formatCpu(percent)), percent };
   };
   return (
-    <section aria-label="Session resources" className="mt-5 flex flex-col gap-3 border-t pt-4">
-      <div className="flex items-baseline justify-between gap-2">
-        <h3 className="shrink-0 text-xs font-medium text-muted-foreground">Resources</h3>
-        <span className="truncate text-[11px] text-muted-foreground @max-[15rem]/inspector:hidden">
-          {snapshot?.cpuModel}
+    <section
+      aria-label="Session resources"
+      className={cn("-mx-3 mt-5 flex flex-col gap-3 border-y bg-muted/60 p-3", collapsed && "*:not-first:hidden")}
+    >
+      <button
+        type="button"
+        aria-expanded={!collapsed}
+        className={cn("flex items-center gap-1.5 rounded text-xs", FOCUS_RING)}
+        onClick={() => publish({ collapsed: !collapsed })}
+      >
+        <ChevronRight className={cn("size-3.5 shrink-0 transition-transform", !collapsed && "rotate-90")} />
+        <span className="font-medium">Resources</span>
+        <span className="ml-auto truncate text-muted-foreground tabular-nums">
+          {collapsed
+            ? load && !session.host && `${formatLoad(load, "cpu", true)} CPU, ${formatLoad(load, "memory", true)}`
+            : snapshot?.cpuModel}
         </span>
-      </div>
+      </button>
       <RemoteNote host={session.host} />
       {error ? <p className="text-xs text-destructive">{error}</p> : null}
       {snapshot && load ? (
         <>
-          <div className="flex flex-col gap-1.5 rounded-lg bg-muted/60 p-3 @max-[12rem]/inspector:p-2">
+          <div className="flex flex-col gap-1.5">
             {RESOURCES.map((item) => (
               <ResourceTile
                 key={item.key}
                 item={item}
                 selected={resource === item.key}
                 tile={tile(load, item.key, snapshot.memoryTotal)}
-                className="-mx-1.5 px-1.5 py-1 text-sm"
+                className="px-1.5 py-1 text-sm"
               />
             ))}
           </div>
