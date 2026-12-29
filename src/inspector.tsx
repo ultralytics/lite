@@ -43,7 +43,7 @@ import {
 } from "react";
 import { flushSync } from "react-dom";
 
-import { refreshActivity, SessionResources } from "@/activity";
+import { FOCUS_RING, refreshActivity, SessionResources } from "@/activity";
 import { GitHubLogomark, ProviderIcon } from "@/brand-icons";
 import { Badge } from "@/components/ui/badge";
 import { ActionIconButton, Button } from "@/components/ui/button";
@@ -452,6 +452,7 @@ interface UsageSnapshot {
   bankedResetExpiries: (number | null)[];
   windows: UsageWindow[];
   conversation: string | null;
+  ultracode: boolean;
 }
 
 const formatNumber = new Intl.NumberFormat(undefined, {
@@ -2114,8 +2115,12 @@ function UsagePanel({
   const [error, setError] = useState("");
   const [codexTier, setCodexTier] = useState<string>();
   const tier = session.agent === "codex" ? codexTier : usage?.serviceTier;
-  const showTier = session.running && tier && !/^(standard|default|auto|fast off)$/i.test(tier);
+  const showTier = tier && !/^(standard|default|auto|fast off)$/i.test(tier);
+  const modes = [showTier && (tier === "Fast on" ? "Fast" : tier), usage?.ultracode && "Ultracode"].filter(
+    (mode) => session.running && mode,
+  );
   const identity = usage?.identity;
+  const compaction = `${agentLabel(session.agent)} compacts the conversation where the stripes begin. It replaces older messages with a summary, so you can keep working.`;
 
   // Usage is read while it is visible, and again as the session works. A working agent redraws several
   // times a second, so a read follows the first output it has not covered by a fixed wait instead of waiting
@@ -2197,7 +2202,7 @@ function UsagePanel({
                   : sessionLabel(session)}
               </span>
             </span>
-            {usage?.reasoning || showTier ? (
+            {usage?.reasoning || modes.length ? (
               <div className="flex flex-wrap gap-1 @max-[5.5rem]:*:px-1 @max-[5.5rem]:[&_svg]:hidden">
                 {usage?.reasoning ? (
                   <Badge variant="secondary" title="Reasoning">
@@ -2205,12 +2210,12 @@ function UsagePanel({
                     {usage.reasoning}
                   </Badge>
                 ) : null}
-                {showTier ? (
-                  <Badge variant="info" title="Service tier" className="capitalize">
+                {modes.map((mode) => (
+                  <Badge key={String(mode)} variant="info" className="capitalize">
                     <Zap />
-                    {tier === "Fast on" ? "Fast" : tier}
+                    {mode}
                   </Badge>
-                ) : null}
+                ))}
               </div>
             ) : null}
           </div>
@@ -2261,24 +2266,26 @@ function UsagePanel({
                     ) : null}
                   </p>
                   {usage.contextUsedPercent != null ? (
-                    <div
-                      className="relative mt-3"
-                      title={
-                        usage.contextCompactPercent != null
-                          ? `${agentLabel(session.agent)} compacts the conversation at the mark`
-                          : undefined
-                      }
-                    >
+                    <div className="relative mt-3">
                       <Meter
                         label="Context used"
                         value={usage.contextUsedPercent}
-                        className="[&_[data-slot=progress-track]]:h-2"
+                        className="[&_[data-slot=progress-track]]:h-2 [&_[data-slot=progress-track]]:bg-foreground/10"
                       />
                       {usage.contextCompactPercent != null ? (
-                        <span
-                          className="absolute -inset-y-0.5 w-0.5 -translate-x-1/2 rounded-full bg-foreground transition-[left] duration-500 ease-out motion-reduce:transition-none"
-                          style={{ left: `${usage.contextCompactPercent}%` }}
-                        />
+                        <Tooltip>
+                          {/* Striped as a reserve, and taller than the bar, which is too thin to point at. */}
+                          <TooltipTrigger
+                            aria-label={compaction}
+                            className={cn("absolute inset-x-0 -inset-y-2 cursor-default rounded-md", FOCUS_RING)}
+                          >
+                            <span
+                              className="absolute inset-y-2 right-0 rounded-r-full border-l-2 border-foreground/70 bg-[repeating-linear-gradient(-45deg,currentColor_0_1px,transparent_1px_4px)] text-foreground/35 transition-[left] duration-500 ease-out motion-reduce:transition-none"
+                              style={{ left: `${usage.contextCompactPercent}%` }}
+                            />
+                          </TooltipTrigger>
+                          <TooltipContent side="bottom">{compaction}</TooltipContent>
+                        </Tooltip>
                       ) : null}
                     </div>
                   ) : null}
