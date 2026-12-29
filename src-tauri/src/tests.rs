@@ -1298,10 +1298,15 @@ fn usage_reports_reach_the_page_and_are_deleted_with_the_session() {
     };
     let [picked, _] = printed(2999, "Set effort level to xhigh · Ultracode on");
     let [_, toggled] = printed(2999, "Ultracode off. Effort stays xhigh.");
+    let [switched, _] = printed(
+        2999,
+        "Set model to Haiku 4.5 · Ultracode off for this model",
+    );
     let [earlier, _] = printed(2020, "Ultracode on (this session only)");
     assert!(ultracode("first", sent, &picked));
     assert!(!ultracode("first", sent, &toggled));
     assert!(ultracode("first", sent, &(enter + "{}\n")));
+    assert!(ultracode("first", sent, &switched));
     // Resumed with ultracode still on, a prompt adds no record
     launch("second");
     assert!(!ultracode("second", None, ""));

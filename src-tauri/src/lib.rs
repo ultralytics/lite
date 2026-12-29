@@ -2739,8 +2739,11 @@ fn ultracode_change(line: &str, launch: u64) -> Option<bool> {
         .as_str()
         .or(record["content"].as_str())?
         .strip_prefix(PRINTED)?;
-    // "Ultracode on" or "Ultracode off", alone or after the level the picker set with it.
-    let (_, state) = text.rsplit_once("Ultracode o")?;
+    // "Ultracode on" or "Ultracode off", alone or after the level the picker set with it. "Ultracode off for
+    // this model" is no toggle: it returns with the model, unannounced.
+    let (_, state) = text
+        .rsplit_once("Ultracode o")
+        .filter(|(_, state)| !state.starts_with("ff for this model"))?;
     (rfc3339_seconds(&record["timestamp"])? >= launch).then(|| state.starts_with('n'))
 }
 
