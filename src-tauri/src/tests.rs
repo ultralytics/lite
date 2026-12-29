@@ -1194,11 +1194,10 @@ fn usage_reports_reach_the_page_and_are_deleted_with_the_session() {
     );
     assert!(usage("claude", &id).unwrap().is_none());
 
-    let launch = |run: &str, ultracode: bool| {
-        claude_settings(workspace.app.handle(), Some(&account), &id, run, ultracode).unwrap()
-    };
+    let launch =
+        |run: &str| claude_settings(workspace.app.handle(), Some(&account), &id, run).unwrap();
     // The settings point Claude's status line and hooks back at Lite, at this session's own files
-    let settings = launch("first", false);
+    let settings = launch("first");
     let settings: serde_json::Value = serde_json::from_slice(&fs::read(settings).unwrap()).unwrap();
     let status = settings["statusLine"]["command"].as_str().unwrap();
     assert!(status.contains("--claude-statusline") && status.contains(&format!("usage-{id}.json")));
@@ -1270,38 +1269,44 @@ fn usage_reports_reach_the_page_and_are_deleted_with_the_session() {
         Some("off")
     );
 
-    // Ultracode is only in the transcript, followed from where each launch found it
+    // Ultracode is only in the transcript, whose last record holds once a launch has had a prompt
     let transcript = workspace.base.join("transcript.jsonl");
     let runs = workspace.app.path().app_data_dir().unwrap();
     let runs = runs.join(format!("activity-{id}"));
-    let ultracode = |run: &str, added: &str| {
+    let ultracode = |run: &str, prompt: Option<&str>, added: &str| {
         let mut file = fs::OpenOptions::new()
             .create(true)
             .append(true)
             .open(&transcript)
             .unwrap();
         file.write_all(added.as_bytes()).unwrap();
-        follow_claude_ultracode(&path_text(&transcript), &runs.join(run)).unwrap();
+        let input = serde_json::json!({ "transcript_path": transcript, "prompt_id": prompt });
+        follow_claude_ultracode(&input, &runs.join(run)).unwrap();
         usage("claude", &id).unwrap().unwrap().ultracode
     };
+    let sent = Some("prompt");
     let record = |kind: &str| format!("{{\"attachment\":{{\"type\":\"ultra_effort_{kind}\"}}}}\n");
-    let printed = |text: &str| format!("<local-command-stdout>{text}</local-command-stdout>");
     let (enter, exit) = (record("enter"), record("exit"));
-    assert!(!ultracode("first", ""));
-    assert!(ultracode("first", &(enter + "{}\n")));
-    assert!(ultracode("first", &exit[..20]));
-    assert!(!ultracode("first", &exit[20..]));
+    let printed = |text: &str| format!("<local-command-stdout>{text}</local-command-stdout>");
     let picked = printed("Set effort level to xhigh · Ultracode on");
     let picked = serde_json::json!({ "message": { "content": picked } });
-    assert!(ultracode("first", &format!("{picked}\n")));
     let toggled = printed("Ultracode off. Effort stays xhigh.");
     let toggled = serde_json::json!({ "type": "system", "content": toggled });
-    assert!(!ultracode("first", &format!("{toggled}\n")));
-    assert!(ultracode("first", &format!("{picked}\n")));
-    launch("second", false);
-    assert!(!ultracode("second", ""));
-    launch("third", true);
-    assert!(ultracode("third", ""));
+    assert!(!ultracode("first", None, ""));
+    assert!(!ultracode("first", sent, "{}\n"));
+    assert!(ultracode("first", sent, &format!("{picked}\n")));
+    assert!(!ultracode("first", sent, &format!("{toggled}\n")));
+    assert!(ultracode("first", sent, &(enter + "{}\n")));
+    // Resumed with ultracode still on, a prompt adds no record
+    launch("second");
+    assert!(!ultracode("second", None, ""));
+    assert!(ultracode("second", sent, "{}\n"));
+    assert!(ultracode("second", sent, &exit[..20]));
+    assert!(!ultracode("second", sent, &exit[20..]));
+    // What an earlier launch printed without a prompt is not this one's
+    assert!(ultracode("second", sent, &format!("{picked}\n")));
+    launch("third");
+    assert!(!ultracode("third", sent, "{}\n"));
 
     // Antigravity's quota is named by model family and stays out of Claude's merge, and its
     // current context comes from `total_input_tokens` without double-counting cumulative output.

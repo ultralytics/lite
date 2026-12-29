@@ -2550,7 +2550,6 @@ fn claude_settings<R: Runtime>(
     account: Option<&str>,
     session_id: &str,
     run_id: &str,
-    ultracode: bool,
 ) -> Result<PathBuf, String> {
     let directory = app
         .path()
@@ -2566,10 +2565,6 @@ fn claude_settings<R: Runtime>(
     }
     let activity_path = activity_directory.join(run_id);
     fs::create_dir_all(&activity_path).map_err(|error| error.to_string())?;
-    // Resumed with ultracode still on, Claude records nothing new to follow.
-    if ultracode {
-        save_claude_ultracode(&activity_path, &(String::new(), 0, true))?;
-    }
     let executable = std::env::current_exe().map_err(|error| error.to_string())?;
     let status = format!(
         "{} --claude-statusline {} {}",
@@ -2650,17 +2645,20 @@ pub fn capture_claude_status(path: &str, activity_path: &str) -> Result<(), Stri
     } else {
         println!("\x1b]6973;lite-{activity}\x07Lite");
     }
-    input["transcript_path"]
-        .as_str()
-        .map_or(Ok(()), |transcript| {
-            follow_claude_ultracode(transcript, Path::new(activity_path))
-        })
+    follow_claude_ultracode(&input, Path::new(activity_path))
 }
 
-// The transcript a session's statuses follow, how far they have read it, and whether ultracode is on. It is
-// kept beside the launch's activity because a toggle lasts only as long as the process, and out of the usage
+// Claude's status omits ultracode, so each one reads what the session's transcript gained since the last. The
+// state is kept beside the launch's activity because a toggle ends with its process, and out of the usage
 // snapshot because that file's modified time dates the account's limits.
-type ClaudeUltracode = (String, u64, bool);
+#[derive(Default, Deserialize, PartialEq, Serialize)]
+struct ClaudeUltracode {
+    transcript: String,
+    read: u64,
+    on: bool,
+    // Claude corrects its record with the first prompt, so until then an earlier launch's proves nothing.
+    prompted: bool,
+}
 
 fn claude_ultracode(activity_directory: &Path) -> ClaudeUltracode {
     fs::read(activity_directory.join("ultracode"))
@@ -2669,24 +2667,22 @@ fn claude_ultracode(activity_directory: &Path) -> ClaudeUltracode {
         .unwrap_or_default()
 }
 
-fn save_claude_ultracode(activity_path: &Path, state: &ClaudeUltracode) -> Result<(), String> {
-    write_atomic(
-        &activity_path.with_file_name("ultracode"),
-        &serde_json::to_vec(state).map_err(|error| error.to_string())?,
-    )
-}
-
-// Claude's status omits ultracode, so each one reads what the transcript gained since the last.
-fn follow_claude_ultracode(transcript: &str, activity_path: &Path) -> Result<(), String> {
-    let Some(directory) = activity_path.parent().filter(|_| activity_path.is_dir()) else {
+fn follow_claude_ultracode(input: &serde_json::Value, activity_path: &Path) -> Result<(), String> {
+    // Claude repeats its record after each compaction, so this much holds the last one.
+    const TAIL_BYTES: u64 = 16 * 1024 * 1024;
+    let (Some(transcript), Some(directory)) = (
+        input["transcript_path"].as_str(),
+        activity_path.parent().filter(|_| activity_path.is_dir()),
+    ) else {
         return Ok(());
     };
     let saved = claude_ultracode(directory);
     let length = fs::metadata(transcript).map_or(0, |metadata| metadata.len());
-    let start = if saved.0 == transcript && saved.1 <= length {
-        saved.1
+    let known = saved.transcript == transcript && saved.read <= length;
+    let start = if known {
+        saved.read
     } else {
-        length
+        length.saturating_sub(TAIL_BYTES)
     };
     let mut added = Vec::new();
     if start < length {
@@ -2700,27 +2696,36 @@ fn follow_claude_ultracode(transcript: &str, activity_path: &Path) -> Result<(),
         .iter()
         .rposition(|&byte| byte == b'\n')
         .map_or(0, |end| end + 1);
-    let change = String::from_utf8_lossy(&added[..read])
-        .lines()
-        .rev()
-        .find_map(ultracode_change);
-    let state = (
-        transcript.to_owned(),
-        start + read as u64,
-        change.unwrap_or(saved.2),
-    );
+    // A conversation opened later in the launch keeps what the process already has.
+    let change = (known || !saved.prompted)
+        .then(|| {
+            String::from_utf8_lossy(&added[..read])
+                .lines()
+                .rev()
+                .find_map(|line| ultracode_change(line, known))
+        })
+        .flatten();
+    let state = ClaudeUltracode {
+        transcript: transcript.to_owned(),
+        read: start + read as u64,
+        on: change.unwrap_or(saved.on),
+        prompted: saved.prompted || input["prompt_id"].is_string(),
+    };
     if state == saved {
         return Ok(());
     }
-    save_claude_ultracode(activity_path, &state)
+    write_atomic(
+        &directory.join("ultracode"),
+        &serde_json::to_vec(&state).map_err(|error| error.to_string())?,
+    )
 }
 
-// A toggle prints its result at once, in a system record while Claude is working. The next prompt then
-// carries a record of any change, however it was made.
-fn ultracode_change(line: &str) -> Option<bool> {
+// Claude records a change with the next prompt, however it was made. A toggle also prints its result at once,
+// in a system record while Claude is working, which counts only for the launch it was printed in.
+fn ultracode_change(line: &str, printed: bool) -> Option<bool> {
     const PRINTED: &str = "<local-command-stdout>";
     if !line.contains("\"ultra_effort_")
-        && !(line.contains(PRINTED) && line.contains("Ultracode o"))
+        && !(printed && line.contains(PRINTED) && line.contains("Ultracode o"))
     {
         return None;
     }
@@ -2730,12 +2735,12 @@ fn ultracode_change(line: &str) -> Option<bool> {
         Some("ultra_effort_exit") => return Some(false),
         _ => {}
     }
-    let printed = record["message"]["content"]
+    let text = record["message"]["content"]
         .as_str()
         .or(record["content"].as_str())?
         .strip_prefix(PRINTED)?;
     // "Ultracode on" or "Ultracode off", alone or after the level the picker set with it.
-    let (_, state) = printed.rsplit_once("Ultracode o")?;
+    let (_, state) = text.rsplit_once("Ultracode o")?;
     Some(state.starts_with('n'))
 }
 
@@ -7116,15 +7121,7 @@ async fn spawn_session<R: Runtime>(
         {
             command.args(["--mcp-config", &path_text(&config)]);
         }
-        let settings = claude_settings(
-            &app,
-            account.as_deref(),
-            &session_id,
-            &run_id,
-            flags
-                .iter()
-                .any(|flag| matches!(flag.as_str(), "ultracode" | "--effort=ultracode")),
-        )?;
+        let settings = claude_settings(&app, account.as_deref(), &session_id, &run_id)?;
         command.args(["--settings", &path_text(&settings)]);
         if let Some(prompt) = initial_prompt {
             command.arg(prompt);
@@ -9467,8 +9464,8 @@ async fn read_usage<R: Runtime>(
                         .path()
                         .app_data_dir()
                         .map_err(|error| error.to_string())?;
-                    usage.ultracode =
-                        claude_ultracode(&data.join(format!("activity-{session_id}"))).2;
+                    let state = claude_ultracode(&data.join(format!("activity-{session_id}")));
+                    usage.ultracode = state.on && state.prompted;
                 }
                 if !uses_account {
                     // Drop any subscription limits or identity cached before an API key was saved.
