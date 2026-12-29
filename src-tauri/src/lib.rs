@@ -1021,8 +1021,6 @@ pub struct UsageSnapshot {
     conversation: Option<String>,
     #[serde(default)]
     ultracode: bool,
-    // How much of that conversation's transcript `ultracode` was read from.
-    transcript_read: Option<u64>,
 }
 
 impl UsageSnapshot {
@@ -2552,6 +2550,7 @@ fn claude_settings<R: Runtime>(
     account: Option<&str>,
     session_id: &str,
     run_id: &str,
+    ultracode: bool,
 ) -> Result<PathBuf, String> {
     let directory = app
         .path()
@@ -2567,6 +2566,10 @@ fn claude_settings<R: Runtime>(
     }
     let activity_path = activity_directory.join(run_id);
     fs::create_dir_all(&activity_path).map_err(|error| error.to_string())?;
+    // Resumed with ultracode still on, Claude records nothing new to follow.
+    if ultracode {
+        save_claude_ultracode(&activity_path, &(String::new(), 0, true))?;
+    }
     let executable = std::env::current_exe().map_err(|error| error.to_string())?;
     let status = format!(
         "{} --claude-statusline {} {}",
@@ -2647,7 +2650,93 @@ pub fn capture_claude_status(path: &str, activity_path: &str) -> Result<(), Stri
     } else {
         println!("\x1b]6973;lite-{activity}\x07Lite");
     }
-    Ok(())
+    input["transcript_path"]
+        .as_str()
+        .map_or(Ok(()), |transcript| {
+            follow_claude_ultracode(transcript, Path::new(activity_path))
+        })
+}
+
+// The transcript a session's statuses follow, how far they have read it, and whether ultracode is on. It is
+// kept beside the launch's activity because a toggle lasts only as long as the process, and out of the usage
+// snapshot because that file's modified time dates the account's limits.
+type ClaudeUltracode = (String, u64, bool);
+
+fn claude_ultracode(activity_directory: &Path) -> ClaudeUltracode {
+    fs::read(activity_directory.join("ultracode"))
+        .ok()
+        .and_then(|state| serde_json::from_slice(&state).ok())
+        .unwrap_or_default()
+}
+
+fn save_claude_ultracode(activity_path: &Path, state: &ClaudeUltracode) -> Result<(), String> {
+    write_atomic(
+        &activity_path.with_file_name("ultracode"),
+        &serde_json::to_vec(state).map_err(|error| error.to_string())?,
+    )
+}
+
+// Claude's status omits ultracode, so each one reads what the transcript gained since the last.
+fn follow_claude_ultracode(transcript: &str, activity_path: &Path) -> Result<(), String> {
+    let Some(directory) = activity_path.parent().filter(|_| activity_path.is_dir()) else {
+        return Ok(());
+    };
+    let saved = claude_ultracode(directory);
+    let length = fs::metadata(transcript).map_or(0, |metadata| metadata.len());
+    let start = if saved.0 == transcript && saved.1 <= length {
+        saved.1
+    } else {
+        length
+    };
+    let mut added = Vec::new();
+    if start < length {
+        let mut file = fs::File::open(transcript).map_err(|error| error.to_string())?;
+        file.seek(SeekFrom::Start(start))
+            .and_then(|_| file.read_to_end(&mut added))
+            .map_err(|error| error.to_string())?;
+    }
+    // The last line may still be being written.
+    let read = added
+        .iter()
+        .rposition(|&byte| byte == b'\n')
+        .map_or(0, |end| end + 1);
+    let change = String::from_utf8_lossy(&added[..read])
+        .lines()
+        .rev()
+        .find_map(ultracode_change);
+    let state = (
+        transcript.to_owned(),
+        start + read as u64,
+        change.unwrap_or(saved.2),
+    );
+    if state == saved {
+        return Ok(());
+    }
+    save_claude_ultracode(activity_path, &state)
+}
+
+// A toggle prints its result at once, in a system record while Claude is working. The next prompt then
+// carries a record of any change, however it was made.
+fn ultracode_change(line: &str) -> Option<bool> {
+    const PRINTED: &str = "<local-command-stdout>";
+    if !line.contains("\"ultra_effort_")
+        && !(line.contains(PRINTED) && line.contains("Ultracode o"))
+    {
+        return None;
+    }
+    let record: serde_json::Value = serde_json::from_str(line).ok()?;
+    match record["attachment"]["type"].as_str() {
+        Some("ultra_effort_enter") => return Some(true),
+        Some("ultra_effort_exit") => return Some(false),
+        _ => {}
+    }
+    let printed = record["message"]["content"]
+        .as_str()
+        .or(record["content"].as_str())?
+        .strip_prefix(PRINTED)?;
+    // "Ultracode on" or "Ultracode off", alone or after the level the picker set with it.
+    let (_, state) = printed.rsplit_once("Ultracode o")?;
+    Some(state.starts_with('n'))
 }
 
 fn antigravity_quota_window(
@@ -2674,44 +2763,6 @@ fn antigravity_quota_window(
         resets_at: quota_reset(&entry["reset_time"]).or(fallback_reset),
         window_minutes: None,
     })
-}
-
-// Claude's status omits ultracode. Its transcript holds what the toggle printed and, from the next prompt, a
-// record that also covers flags and resumes, so each status reads what the transcript gained since the last
-// one. A conversation new to the tab starts from a tail long enough to hold the last record, which Claude
-// repeats after each compaction.
-fn claude_ultracode(transcript: &Path, previous: Option<(u64, bool)>) -> (u64, bool) {
-    const TOGGLED: &str = "<local-command-stdout>Ultracode ";
-    let reached = previous.map(|(read, _)| read);
-    let Some((start, added)) = read_from(transcript, reached, 16 * 1024 * 1024) else {
-        return (0, false);
-    };
-    // The last line may still be being written.
-    let read = added
-        .iter()
-        .rposition(|&byte| byte == b'\n')
-        .map_or(0, |end| end + 1);
-    let ultracode = String::from_utf8_lossy(&added[..read])
-        .lines()
-        .rev()
-        .filter(|line| line.contains("\"ultra_effort_") || line.contains(TOGGLED))
-        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
-        .find_map(|record| match record["attachment"]["type"].as_str() {
-            Some("ultra_effort_enter") => Some(true),
-            Some("ultra_effort_exit") => Some(false),
-            _ => {
-                let printed = record["message"]["content"].as_str()?;
-                match printed.strip_prefix(TOGGLED)?.get(..3)? {
-                    "on " => Some(true),
-                    "off" => Some(false),
-                    _ => None,
-                }
-            }
-        });
-    (
-        start + read as u64,
-        ultracode.unwrap_or(previous.is_some_and(|(_, ultracode)| ultracode)),
-    )
 }
 
 // Claude's status line and Antigravity's title command share the model and context fields, so one
@@ -2783,19 +2834,6 @@ fn write_usage_snapshot(
     let thinking = input
         .pointer("/thinking/enabled")
         .and_then(serde_json::Value::as_bool);
-    let conversation = input
-        .get("session_id")
-        .and_then(serde_json::Value::as_str)
-        .map(str::to_owned);
-    let written = fs::read(path).unwrap_or_default();
-    let transcript = input["transcript_path"].as_str().filter(|_| claude);
-    let transcript = transcript.map(|transcript| {
-        let previous = serde_json::from_slice::<UsageSnapshot>(&written)
-            .ok()
-            .filter(|previous| previous.conversation == conversation)
-            .and_then(|previous| Some((previous.transcript_read?, previous.ultracode)));
-        claude_ultracode(Path::new(transcript), previous)
-    });
     let snapshot = UsageSnapshot {
         identity: input
             .get("email")
@@ -2856,13 +2894,14 @@ fn write_usage_snapshot(
             .into_iter()
             .collect(),
         windows,
-        conversation,
-        ultracode: transcript.is_some_and(|(_, ultracode)| ultracode),
-        transcript_read: transcript.map(|(read, _)| read),
+        conversation: input
+            .get("session_id")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned),
         ..UsageSnapshot::default()
     };
     let usage = serde_json::to_vec(&snapshot).map_err(|error| error.to_string())?;
-    if written != usage {
+    if !fs::read(path).is_ok_and(|current| current == usage) {
         write_atomic(Path::new(path), &usage)?;
     }
     Ok(snapshot)
@@ -3797,21 +3836,15 @@ fn codex_requests(
     codex_requests_once(&endpoint, requests)
 }
 
-// A file's bytes from a position an earlier read reached, or else its tail, and where they start.
-fn read_from(path: &Path, start: Option<u64>, tail: u64) -> Option<(u64, Vec<u8>)> {
+fn file_tail(path: &Path) -> Option<String> {
+    const TAIL_BYTES: u64 = 256 * 1024;
     let mut file = fs::File::open(path).ok()?;
     let length = file.metadata().ok()?.len();
-    let start = start
-        .filter(|&start| start <= length)
-        .unwrap_or(length.saturating_sub(tail));
-    file.seek(SeekFrom::Start(start)).ok()?;
-    let mut bytes = Vec::new();
-    file.take(length - start).read_to_end(&mut bytes).ok()?;
-    Some((start, bytes))
-}
-
-fn file_tail(path: &Path) -> Option<String> {
-    read_from(path, None, 256 * 1024).map(|(_, tail)| String::from_utf8_lossy(&tail).into_owned())
+    file.seek(SeekFrom::Start(length.saturating_sub(TAIL_BYTES)))
+        .ok()?;
+    let mut tail = Vec::new();
+    file.take(TAIL_BYTES).read_to_end(&mut tail).ok()?;
+    Some(String::from_utf8_lossy(&tail).into_owned())
 }
 
 // Codex defines context as raw total tokens, including reasoning, less its discounted baseline.
@@ -7083,7 +7116,15 @@ async fn spawn_session<R: Runtime>(
         {
             command.args(["--mcp-config", &path_text(&config)]);
         }
-        let settings = claude_settings(&app, account.as_deref(), &session_id, &run_id)?;
+        let settings = claude_settings(
+            &app,
+            account.as_deref(),
+            &session_id,
+            &run_id,
+            flags
+                .iter()
+                .any(|flag| matches!(flag.as_str(), "ultracode" | "--effort=ultracode")),
+        )?;
         command.args(["--settings", &path_text(&settings)]);
         if let Some(prompt) = initial_prompt {
             command.arg(prompt);
@@ -9421,6 +9462,14 @@ async fn read_usage<R: Runtime>(
                     }
                     Err(error) => return Err(error.to_string()),
                 };
+                if agent == "claude" {
+                    let data = app
+                        .path()
+                        .app_data_dir()
+                        .map_err(|error| error.to_string())?;
+                    usage.ultracode =
+                        claude_ultracode(&data.join(format!("activity-{session_id}"))).2;
+                }
                 if !uses_account {
                     // Drop any subscription limits or identity cached before an API key was saved.
                     usage.identity = None;

@@ -2123,6 +2123,14 @@ function UsagePanel({
     { title: "Dynamic workflows on every task", icon: Workflow, label: usage?.ultracode && "Ultracode" },
   ].filter(({ label }) => session.running && label);
   const identity = usage?.identity;
+  const compaction =
+    usage?.contextCompactPercent != null
+      ? `${agentLabel(session.agent)} compacts the conversation where the stripes begin${
+          usage.contextWindow
+            ? `, near ${formatNumber.format((usage.contextWindow * usage.contextCompactPercent) / 100)} tokens`
+            : ""
+        }. It replaces older messages with a summary, so you can keep working.`
+      : undefined;
 
   // Usage is read while it is visible, and again as the session works. A working agent redraws several
   // times a second, so a read follows the first output it has not covered by a fixed wait instead of waiting
@@ -2268,32 +2276,29 @@ function UsagePanel({
                     ) : null}
                   </p>
                   {usage.contextUsedPercent != null ? (
-                    <Tooltip disabled={usage.contextCompactPercent == null}>
-                      {/* Padded past the bar it explains, which is too thin to point at. */}
-                      <TooltipTrigger render={<div className="-mb-2 py-2" />}>
-                        <div className="relative mt-1">
-                          <Meter
-                            label="Context used"
-                            value={usage.contextUsedPercent}
-                            className="[&_[data-slot=progress-track]]:h-2 [&_[data-slot=progress-track]]:bg-foreground/10"
-                          />
-                          {/* The space compaction keeps the conversation out of is hatched, as a reserve. */}
-                          {usage.contextCompactPercent != null ? (
+                    <div className="relative mt-3">
+                      <Meter
+                        label="Context used"
+                        value={usage.contextUsedPercent}
+                        className="[&_[data-slot=progress-track]]:h-2 [&_[data-slot=progress-track]]:bg-foreground/10"
+                      />
+                      {compaction ? (
+                        <Tooltip>
+                          {/* Taller than the bar it explains, which is too thin to point at. */}
+                          <TooltipTrigger
+                            aria-label={compaction}
+                            className="absolute inset-x-0 -inset-y-2 cursor-default rounded-md focus-visible:ring-2 focus-visible:ring-ring/50 focus-visible:outline-none"
+                          >
+                            {/* The space compaction keeps the conversation out of is striped, as a reserve. */}
                             <span
-                              className="absolute inset-y-0 right-0 rounded-r-full border-l-2 border-foreground/70 bg-[repeating-linear-gradient(-45deg,currentColor_0_1px,transparent_1px_4px)] text-foreground/35 transition-[left] duration-500 ease-out motion-reduce:transition-none"
+                              className="absolute inset-y-2 right-0 rounded-r-full border-l-2 border-foreground/70 bg-[repeating-linear-gradient(-45deg,currentColor_0_1px,transparent_1px_4px)] text-foreground/35 transition-[left] duration-500 ease-out motion-reduce:transition-none"
                               style={{ left: `${usage.contextCompactPercent}%` }}
                             />
-                          ) : null}
-                        </div>
-                      </TooltipTrigger>
-                      <TooltipContent side="bottom">
-                        {`${agentLabel(session.agent)} compacts the conversation where the stripes begin${
-                          usage.contextWindow && usage.contextCompactPercent != null
-                            ? `, near ${formatNumber.format((usage.contextWindow * usage.contextCompactPercent) / 100)} tokens`
-                            : ""
-                        }. It replaces older messages with a summary, so you can keep working.`}
-                      </TooltipContent>
-                    </Tooltip>
+                          </TooltipTrigger>
+                          <TooltipContent side="bottom">{compaction}</TooltipContent>
+                        </Tooltip>
+                      ) : null}
+                    </div>
                   ) : null}
                   <p className="mt-2 flex text-xs text-muted-foreground tabular-nums">
                     {usage.contextWindow && usage.contextTokens != null ? (

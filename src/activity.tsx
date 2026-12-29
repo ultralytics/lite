@@ -710,12 +710,12 @@ export function SessionResources({
     return { value: responsive(pair, formatCpu(percent)), percent };
   };
   return (
-    <section aria-label="Session resources" className="flex max-h-3/5 shrink-0 flex-col border-t bg-muted/60">
+    <section aria-label="Session resources" className="flex max-h-2/5 shrink-0 flex-col border-t bg-muted/60">
       <button
         type="button"
         aria-expanded={!collapsed}
         className={cn(
-          "flex h-9 shrink-0 items-center gap-1.5 px-3 text-xs transition-colors hover:bg-foreground/5",
+          "flex h-9 shrink-0 items-center gap-1.5 px-3 text-xs transition-colors hover:bg-foreground/5 focus-visible:ring-inset",
           FOCUS_RING,
         )}
         onClick={() => publish({ collapsed: !collapsed })}
@@ -725,9 +725,13 @@ export function SessionResources({
         <span className="ml-auto flex min-w-0 gap-3 text-muted-foreground tabular-nums">
           {!collapsed ? (
             <span className="truncate @max-[15rem]/inspector:hidden">{snapshot?.cpuModel}</span>
-          ) : load ? (
+          ) : load && !session.host ? (
             RESOURCES.slice(0, 2).map(({ key, label, icon: Icon }) => (
-              <span key={key} title={label} className="flex shrink-0 items-center gap-1">
+              <span
+                key={key}
+                title={label}
+                className="flex shrink-0 items-center gap-1 @max-[12rem]/inspector:last:hidden"
+              >
                 <Icon aria-label={label} className="size-3.5 @max-[15rem]/inspector:hidden" />
                 {formatLoad(load, key, true)}
               </span>
