@@ -817,11 +817,11 @@ export function SessionResources({ session, active }: { session: Session; active
       aria-label="Session resources"
       className={cn("-mx-3 mt-5 flex flex-col gap-3 border-y bg-muted/60 p-3", collapsed && "*:not-first:hidden")}
     >
-      <div className="flex items-center gap-1.5">
+      <div className="flex flex-wrap items-center gap-1.5">
         <button
           type="button"
           aria-expanded={!collapsed}
-          className={cn("flex min-w-0 flex-1 items-center gap-1.5 rounded text-xs", FOCUS_RING)}
+          className={cn("flex min-w-24 flex-1 items-center gap-1.5 rounded text-xs", FOCUS_RING)}
           onClick={() => publish({ collapsed: !collapsed })}
         >
           <ChevronRight className={cn("size-3.5 shrink-0 transition-transform", !collapsed && "rotate-90")} />
