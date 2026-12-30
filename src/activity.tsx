@@ -27,6 +27,7 @@ import {
 import { Meter } from "@/components/ui/progress";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { Loading } from "@/components/ui/spinner";
+import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { cn, including, without } from "@/lib/utils";
 import type { Session } from "@/types";
@@ -37,8 +38,12 @@ interface Load {
   memory: number;
   diskRead: number;
   diskWritten: number;
+  diskReadTotal: number;
+  diskWrittenTotal: number;
   received: number | null;
   sent: number | null;
+  receivedTotal: number | null;
+  sentTotal: number | null;
   connections: { pending: number; total: number } | null;
 }
 
@@ -72,10 +77,11 @@ interface ActivityState {
   snapshot?: Snapshot;
   error: string;
   resource: Resource;
+  total: boolean;
   collapsed: boolean;
 }
 
-const IDLE: ActivityState = { error: "", resource: "cpu", collapsed: false };
+const IDLE: ActivityState = { error: "", resource: "cpu", total: false, collapsed: false };
 const POLL_INTERVAL = 3000;
 const listeners = new Set<() => void>();
 let state = IDLE;
@@ -159,8 +165,8 @@ function formatAmount(value: number, divisor: number) {
   return scaled < 10 && divisor > 1 ? scaled.toFixed(1) : Math.round(scaled).toString();
 }
 
-function formatBytes(bytes: number) {
-  const [divisor, unit] = unitFor(bytes, 1024);
+function formatBytes(bytes: number, base = 1024) {
+  const [divisor, unit] = unitFor(bytes, base);
   return `${formatAmount(bytes, divisor)} ${unit}`;
 }
 
@@ -173,17 +179,19 @@ function formatRate(rate: number) {
   return `${formatAmount(rate, divisor)} ${unit}/s`;
 }
 
-function formatTransfer(received: number, sent: number) {
+function formatTransfer(received: number, sent: number, total = false) {
   const peak = Math.max(received, sent);
-  if (peak < QUIET) return "Idle";
-  const [divisor, unit] = unitFor(Math.max(peak, 1000), 1000);
-  return `↓ ${formatAmount(received, divisor)}  ↑ ${formatAmount(sent, divisor)} ${unit}/s`;
+  if (total ? !peak : peak < QUIET) return total ? "0 B" : "Idle";
+  const [divisor, unit] = unitFor(total ? peak : Math.max(peak, 1000), 1000);
+  return `↓ ${formatAmount(received, divisor)}  ↑ ${formatAmount(sent, divisor)} ${unit}${total ? "" : "/s"}`;
 }
 
-function formatDisk({ diskRead, diskWritten }: Load) {
-  const parts = [diskRead >= QUIET && `${formatRate(diskRead)} read`];
-  parts.push(diskWritten >= QUIET && `${formatRate(diskWritten)} written`);
-  return parts.filter(Boolean).join(", ") || "Idle";
+function formatDisk(load: Load, total = false) {
+  const [read, written] = total ? [load.diskReadTotal, load.diskWrittenTotal] : [load.diskRead, load.diskWritten];
+  const format = (value: number) => (total ? formatBytes(value, 1000) : formatRate(value));
+  const active = (value: number) => (total ? value > 0 : value >= QUIET);
+  const parts = [active(read) && `${format(read)} read`, active(written) && `${format(written)} written`];
+  return parts.filter(Boolean).join(", ") || (total ? "0 B" : "Idle");
 }
 
 // Rounded in the total's unit, so what is used and what is available add up to it on screen.
@@ -216,32 +224,44 @@ function formatConnections(count: number) {
   return `${count} connection${count === 1 ? "" : "s"}`;
 }
 
-// A connection count stands in for network speed where the system does not report one by process.
-function networkSpeed(load: Load) {
-  return load.received == null || load.sent == null ? undefined : load.received + load.sent;
+function networkValues(load: Load, total = false): [number, number] | undefined {
+  const received = total ? load.receivedTotal : load.received;
+  const sent = total ? load.sentTotal : load.sent;
+  return received == null || sent == null ? undefined : [received, sent];
 }
 
-export function loadScore(load: Load, resource: Resource) {
+// A connection count stands in for network traffic where the system does not report bytes by process.
+function networkAmount(load: Load, total = false) {
+  const values = networkValues(load, total);
+  return values && values[0] + values[1];
+}
+
+export function loadScore(load: Load, resource: Resource, total = false) {
   if (resource === "cpu") return Math.round(load.cpu);
   if (resource === "memory") return load.memory;
-  if (resource === "disk") return load.diskRead + load.diskWritten;
-  const speed = networkSpeed(load);
-  if (speed === undefined) return load.connections?.total ?? 0;
-  return speed >= QUIET ? speed : (load.connections?.pending ?? 0) / 1000;
+  if (resource === "disk") return total ? load.diskWrittenTotal : load.diskRead + load.diskWritten;
+  const amount = networkAmount(load, total);
+  if (amount === undefined) return load.connections?.total ?? 0;
+  return (total ? amount > 0 : amount >= QUIET) ? amount : (load.connections?.pending ?? 0) / 1000;
 }
 
-function formatLoad(load: Load, resource: Resource, compact = false) {
+function formatLoad(load: Load, resource: Resource, compact = false, total = false) {
   if (resource === "cpu") return formatCpu(load.cpu);
   if (resource === "memory") return formatBytes(load.memory);
-  if (resource === "disk") return formatRate(load.diskRead + load.diskWritten);
+  if (resource === "disk")
+    return total ? formatBytes(load.diskWrittenTotal, 1000) : formatRate(load.diskRead + load.diskWritten);
   const { connections } = load;
-  const speed = networkSpeed(load);
-  if (speed === undefined) {
+  const values = networkValues(load, total);
+  if (!values) {
     if (!connections) return "—";
     return compact ? String(connections.total) : formatConnections(connections.total);
   }
-  if (speed < QUIET && connections?.pending) return `${connections.pending} ${compact ? "conn." : "connecting"}`;
-  return compact || speed < QUIET ? formatRate(speed) : formatTransfer(load.received ?? 0, load.sent ?? 0);
+  const [received, sent] = values;
+  const amount = received + sent;
+  const quiet = total ? !amount : amount < QUIET;
+  if (quiet && connections?.pending) return `${connections.pending} ${compact ? "conn." : "connecting"}`;
+  if (compact || quiet) return total ? formatBytes(amount, 1000) : formatRate(amount);
+  return formatTransfer(received, sent, total);
 }
 
 interface Tile {
@@ -258,10 +278,10 @@ function connectionDetails({ connections }: Load) {
   return [[formatConnections(total), ...(pending ? [`${pending} connecting`] : [])]];
 }
 
-// Disk speed covers Lite's own sessions; every other host figure covers the whole computer.
-function summarizeHost({ host, sessions, ...snapshot }: Snapshot) {
+// Disk I/O covers Lite's own sessions; every other host figure covers the whole computer.
+function summarizeHost({ host, sessions, ...snapshot }: Snapshot, total: boolean) {
   const sum = (value: (load: Load) => number | undefined) =>
-    sessions.reduce((total, load) => total + (value(load) ?? 0), 0);
+    sessions.reduce((acc, load) => acc + (value(load) ?? 0), 0);
   const hasConnections = sessions.some((item) => item.connections != null);
   const liteConnections = hasConnections
     ? { total: sum((item) => item.connections?.total), pending: sum((item) => item.connections?.pending) }
@@ -270,6 +290,8 @@ function summarizeHost({ host, sessions, ...snapshot }: Snapshot) {
     ...host,
     diskRead: sum((item) => item.diskRead),
     diskWritten: sum((item) => item.diskWritten),
+    diskReadTotal: sum((item) => item.diskReadTotal),
+    diskWrittenTotal: sum((item) => item.diskWrittenTotal),
     connections: host.connections ?? liteConnections,
   };
   // Core counts and clock speeds repeat what is shown beside the name.
@@ -283,8 +305,13 @@ function summarizeHost({ host, sessions, ...snapshot }: Snapshot) {
   const disk =
     diskTotal != null && diskAvailable != null ? formatCapacity(diskTotal - diskAvailable, diskTotal, 1000) : undefined;
   const share = sum((item) => item.cpu);
+  const liteNetworkBytes = sum((item) => networkAmount(item, total));
   const liteNetwork = [
-    sessions.some((item) => networkSpeed(item) !== undefined) ? formatRate(sum(networkSpeed)) : "",
+    sessions.some((item) => networkAmount(item, total) !== undefined)
+      ? total
+        ? formatBytes(liteNetworkBytes, 1000)
+        : formatRate(liteNetworkBytes)
+      : "",
     liteConnections ? formatConnections(liteConnections.total) : "",
   ]
     .filter(Boolean)
@@ -304,12 +331,16 @@ function summarizeHost({ host, sessions, ...snapshot }: Snapshot) {
     },
     memory: { value: formatCpu(memory.percent), percent: memory.percent, details: [memory.details] },
     disk: {
-      value: disk ? formatCpu(disk.percent) : formatLoad(load, "disk"),
+      value: disk ? formatCpu(disk.percent) : formatLoad(load, "disk", false, total),
       percent: disk?.percent,
-      details: [...(disk ? [disk.details] : []), [`Lite ${formatDisk(load)}`]],
+      details: [...(disk ? [disk.details] : []), [`Lite ${formatDisk(load, total)}`]],
     },
     network: {
-      value: formatTransfer(host.received ?? 0, host.sent ?? 0),
+      value: formatTransfer(
+        (total ? host.receivedTotal : host.received) ?? 0,
+        (total ? host.sentTotal : host.sent) ?? 0,
+        total,
+      ),
       details: [...connectionDetails(host), ...(liteNetworkRow ? [liteNetworkRow] : [])],
     },
   };
@@ -375,24 +406,49 @@ function ResourceTile({
   );
 }
 
-function rankProcesses({ processes }: SessionLoad, resource: Resource) {
+function ActivityMode({ total, className }: { total: boolean; className?: string }) {
+  return (
+    <Tabs
+      value={total ? "total" : "live"}
+      onValueChange={(value) => publish({ total: value === "total" })}
+      className={cn("shrink-0", className)}
+    >
+      <TabsList aria-label="Transfer display" className="p-0.5 group-data-[orientation=horizontal]/tabs:h-6">
+        <TabsTrigger value="live" className="px-2 text-[11px]" title="Live disk and network speeds">
+          Live
+        </TabsTrigger>
+        <TabsTrigger
+          value="total"
+          className="px-2 text-[11px]"
+          title="Cumulative totals for running processes and open connections"
+        >
+          Total
+        </TabsTrigger>
+      </TabsList>
+    </Tabs>
+  );
+}
+
+function rankProcesses({ processes }: SessionLoad, resource: Resource, total: boolean) {
   return [...processes].sort(
-    (left, right) => loadScore(right, resource) - loadScore(left, resource) || left.pid - right.pid,
+    (left, right) => loadScore(right, resource, total) - loadScore(left, resource, total) || left.pid - right.pid,
   );
 }
 
 function Processes({
   load,
   resource,
+  total,
   className,
   children,
 }: {
   load: SessionLoad;
   resource: Resource;
+  total: boolean;
   className: string;
   children: (load: Load) => ReactNode;
 }) {
-  const ranked = rankProcesses(load, resource);
+  const ranked = rankProcesses(load, resource, total);
   return (
     <>
       {ranked.slice(0, 8).map((process) => (
@@ -414,18 +470,43 @@ function RemoteNote({ host }: { host?: string }) {
 }
 
 // The host summary pinned above the sidebar's sessions, where picking a resource ranks them by it.
-export function SidebarActivityCard({ snapshot, resource }: { snapshot?: Snapshot; resource: Resource }) {
-  const summary = snapshot && summarizeHost(snapshot);
+export function SidebarActivityCard({
+  snapshot,
+  resource,
+  total,
+}: {
+  snapshot?: Snapshot;
+  resource: Resource;
+  total: boolean;
+}) {
+  const summary = snapshot && summarizeHost(snapshot, total);
   return (
     <section className="mx-2 mb-1.5 shrink-0 rounded-lg bg-sidebar-accent/50 p-1" aria-label="Host activity">
       {summary ? (
-        <div className="mb-1 flex justify-between gap-2 px-1.5 pt-0.5 text-[10px] text-muted-foreground @max-[13rem]/sessions:hidden">
-          <span className="truncate" title={snapshot.cpuModel}>
+        <div className="mb-1 flex items-center gap-1.5 px-1.5 pt-0.5 text-[10px] text-muted-foreground">
+          <span className="min-w-0 truncate @max-[13rem]/sessions:hidden" title={snapshot.cpuModel}>
             {summary.cpu}
           </span>
-          <span className="shrink-0 tabular-nums">
+          <span className="ml-auto shrink-0 tabular-nums @max-[15.5rem]/sessions:hidden">
             {summary.tiles.memory.details?.[0][1].replace("available", "avail.")}
           </span>
+          <button
+            type="button"
+            aria-pressed={total}
+            title={
+              total
+                ? "Showing cumulative totals for running processes and open connections"
+                : "Showing live disk and network speeds"
+            }
+            className={cn(
+              "shrink-0 rounded px-1 py-0.5 font-medium transition-colors hover:bg-foreground/10 hover:text-foreground @max-[15.5rem]/sessions:ml-auto",
+              FOCUS_RING,
+              total && "bg-background/70 text-foreground shadow-2xs",
+            )}
+            onClick={() => publish({ total: !total })}
+          >
+            {total ? "Total" : "Live"}
+          </button>
         </div>
       ) : null}
       <div className="grid grid-cols-2 gap-1 @max-[11rem]/sessions:grid-cols-1">
@@ -435,7 +516,7 @@ export function SidebarActivityCard({ snapshot, resource }: { snapshot?: Snapsho
             ? "–"
             : key === "cpu" || key === "memory"
               ? summary.tiles[key].value
-              : formatLoad(summary.load, key, true).replace("0 B/s", "Idle");
+              : formatLoad(summary.load, key, true, total).replace("0 B/s", "Idle");
           return (
             <Tooltip key={key}>
               <TooltipTrigger
@@ -460,7 +541,17 @@ export function SidebarActivityCard({ snapshot, resource }: { snapshot?: Snapsho
 }
 
 // What a sidebar row shows of its session, making way for the row's actions where they share a line.
-export function SessionMetric({ load, resource, style }: { load?: Load; resource: Resource; style: CSSProperties }) {
+export function SessionMetric({
+  load,
+  resource,
+  total = false,
+  style,
+}: {
+  load?: Load;
+  resource: Resource;
+  total?: boolean;
+  style: CSSProperties;
+}) {
   if (!load) return null;
   return (
     <span
@@ -468,32 +559,33 @@ export function SessionMetric({ load, resource, style }: { load?: Load; resource
         "shrink-0 text-right text-[11px] tabular-nums group-focus-within/item:hidden group-hover/item:hidden @max-[15rem]/sessions:self-start @max-[15rem]/sessions:pt-0.5 @max-[15rem]/sessions:group-focus-within/item:inline @max-[15rem]/sessions:group-hover/item:inline",
         resource === "network" && load.connections?.pending
           ? "font-medium text-warning"
-          : loadScore(load, resource) > 0
+          : loadScore(load, resource, total) > 0
             ? "text-foreground/80"
             : "text-muted-foreground",
       )}
       style={style}
     >
-      {formatLoad(load, resource, true)}
+      {formatLoad(load, resource, true, total)}
     </span>
   );
 }
 
 const COLUMNS = "grid grid-cols-[minmax(0,1fr)_3.5rem_4.5rem_4.75rem_7rem_5.25rem] items-center gap-2";
 
-function LoadCells({ load, selected }: { load: Load; selected?: Resource }) {
+function LoadCells({ load, selected, total }: { load: Load; selected?: Resource; total: boolean }) {
   const { connections } = load;
   return (
     <>
       {RESOURCES.map(({ key }) => (
         <span
           key={key}
+          title={key === "disk" ? formatDisk(load, total) : undefined}
           className={cn(
             "truncate text-right text-muted-foreground tabular-nums",
-            selected === key && loadScore(load, key) > 0 && "font-medium text-foreground",
+            selected === key && loadScore(load, key, total) > 0 && "font-medium text-foreground",
           )}
         >
-          {formatLoad(load, key)}
+          {formatLoad(load, key, false, total)}
         </span>
       ))}
       <span
@@ -516,7 +608,7 @@ interface ActivityDialogProps {
 }
 
 function ActivityTable({ sessions, selectedId, onSelectSession }: ActivityDialogProps) {
-  const { snapshot, error, resource } = useActivity(true);
+  const { snapshot, error, resource, total } = useActivity(true);
   const [expanded, setExpanded] = useState(() => new Set<string>());
   const loads = new Map(snapshot?.sessions.map((load) => [load.id, load]));
   const rows = sessions
@@ -524,16 +616,19 @@ function ActivityTable({ sessions, selectedId, onSelectSession }: ActivityDialog
       const load = loads.get(session.id);
       return load ? [{ id: session.id, session, load }] : [];
     })
-    .sort((left, right) => loadScore(right.load, resource) - loadScore(left.load, resource));
+    .sort((left, right) => loadScore(right.load, resource, total) - loadScore(left.load, resource, total));
   const { arrange, handlers } = useFrozenOrder(
-    resource,
+    `${resource}:${total}`,
     rows.map(({ id }) => id),
   );
-  const { tiles } = snapshot ? summarizeHost(snapshot) : {};
+  const { tiles } = snapshot ? summarizeHost(snapshot, total) : {};
   return (
     <>
-      <DialogHeader className="pr-14">
-        <DialogTitle>Activity</DialogTitle>
+      <DialogHeader className="pr-16">
+        <div className="flex items-center justify-between gap-2">
+          <DialogTitle className="pr-0">Activity</DialogTitle>
+          <ActivityMode total={total} />
+        </div>
         <DialogDescription>
           {snapshot
             ? [snapshot.hostName, snapshot.osVersion, formatUptime(snapshot.uptime)].filter(Boolean).join(" · ")
@@ -559,9 +654,15 @@ function ActivityTable({ sessions, selectedId, onSelectSession }: ActivityDialog
                 />
               ))}
             </section>
-            {rows.some(({ load }) => load.connections && networkSpeed(load) === undefined) ? (
+            {total ? (
               <p className="text-xs text-muted-foreground">
-                Per-process network speed isn't available here, so network ranks by active connections.
+                Session totals count running processes and open connections; exited commands and closed sockets aren't
+                retained.
+              </p>
+            ) : null}
+            {rows.some(({ load }) => load.connections && networkAmount(load, total) === undefined) ? (
+              <p className="text-xs text-muted-foreground">
+                Per-process network traffic isn't available here, so network ranks by active connections.
               </p>
             ) : null}
             {rows.length ? (
@@ -576,7 +677,7 @@ function ActivityTable({ sessions, selectedId, onSelectSession }: ActivityDialog
                       className="text-right transition-colors hover:text-foreground focus-visible:underline focus-visible:outline-none aria-pressed:text-foreground"
                       onClick={() => publish({ resource: key })}
                     >
-                      {label}
+                      {key === "disk" && total ? "Written" : label}
                     </button>
                   ))}
                   <span className="text-right">Connections</span>
@@ -584,7 +685,7 @@ function ActivityTable({ sessions, selectedId, onSelectSession }: ActivityDialog
                 <div className="divide-y divide-border/50">
                   {arrange(rows).map(({ id, session, load }) => {
                     const open = expanded.has(id);
-                    const [busiest, ...others] = rankProcesses(load, resource);
+                    const [busiest, ...others] = rankProcesses(load, resource, total);
                     return (
                       <div key={id}>
                         <div
@@ -624,13 +725,13 @@ function ActivityTable({ sessions, selectedId, onSelectSession }: ActivityDialog
                               </span>
                             </button>
                           </div>
-                          <LoadCells load={load} selected={resource} />
+                          <LoadCells load={load} selected={resource} total={total} />
                         </div>
                         {open ? (
                           <div className="flex flex-col gap-1 bg-muted/25 py-1.5 pr-2 pl-8 text-[11px]">
                             <RemoteNote host={session.host} />
-                            <Processes load={load} resource={resource} className={COLUMNS}>
-                              {(process) => <LoadCells load={process} />}
+                            <Processes load={load} resource={resource} total={total} className={COLUMNS}>
+                              {(process) => <LoadCells load={process} total={total} />}
                             </Processes>
                           </div>
                         ) : null}
@@ -680,7 +781,7 @@ export function ActivityDialog({
 
 // One session's own share of the computer, beneath its provider usage.
 export function SessionResources({ session, active }: { session: Session; active: boolean }) {
-  const { snapshot, error, resource, collapsed } = useActivity(active);
+  const { snapshot, error, resource, total, collapsed } = useActivity(active);
   const load = snapshot?.sessions.find((item) => item.id === session.id);
   const responsive = (full: string, compact: string) => (
     <>
@@ -688,15 +789,15 @@ export function SessionResources({ session, active }: { session: Session; active
       <span className="hidden @max-[17rem]/inspector:inline">{compact}</span>
     </>
   );
-  const tile = (load: Load, key: Resource, total: number): Tile => {
-    const compact = formatLoad(load, key, true);
+  const tile = (load: Load, key: Resource, totalMemory: number): Tile => {
+    const compact = formatLoad(load, key, true, total);
     if (key === "cpu") return { value: compact, percent: load.cpu };
-    if (key === "disk") return { value: responsive(formatDisk(load), compact) };
+    if (key === "disk") return { value: responsive(formatDisk(load, total), compact) };
     if (key === "network")
-      return { value: responsive(formatLoad(load, key), compact), details: connectionDetails(load) };
-    const percent = (load.memory / total) * 100;
-    const [divisor, unit] = unitFor(total, 1024);
-    const pair = `${formatAmount(load.memory, divisor)} / ${formatAmount(total, divisor)} ${unit}`;
+      return { value: responsive(formatLoad(load, key, false, total), compact), details: connectionDetails(load) };
+    const percent = (load.memory / totalMemory) * 100;
+    const [divisor, unit] = unitFor(totalMemory, 1024);
+    const pair = `${formatAmount(load.memory, divisor)} / ${formatAmount(totalMemory, divisor)} ${unit}`;
     return { value: responsive(pair, formatCpu(percent)), percent };
   };
   return (
@@ -704,20 +805,23 @@ export function SessionResources({ session, active }: { session: Session; active
       aria-label="Session resources"
       className={cn("-mx-3 mt-5 flex flex-col gap-3 border-y bg-muted/60 p-3", collapsed && "*:not-first:hidden")}
     >
-      <button
-        type="button"
-        aria-expanded={!collapsed}
-        className={cn("flex items-center gap-1.5 rounded text-xs", FOCUS_RING)}
-        onClick={() => publish({ collapsed: !collapsed })}
-      >
-        <ChevronRight className={cn("size-3.5 shrink-0 transition-transform", !collapsed && "rotate-90")} />
-        <span className="font-medium">Resources</span>
-        <span className="ml-auto truncate text-muted-foreground tabular-nums">
-          {collapsed
-            ? load && !session.host && `${formatLoad(load, "cpu", true)} CPU, ${formatLoad(load, "memory", true)}`
-            : snapshot?.cpuModel}
-        </span>
-      </button>
+      <div className="flex items-center gap-1.5">
+        <button
+          type="button"
+          aria-expanded={!collapsed}
+          className={cn("flex min-w-0 flex-1 items-center gap-1.5 rounded text-xs", FOCUS_RING)}
+          onClick={() => publish({ collapsed: !collapsed })}
+        >
+          <ChevronRight className={cn("size-3.5 shrink-0 transition-transform", !collapsed && "rotate-90")} />
+          <span className="font-medium">Resources</span>
+          <span className="ml-auto truncate text-muted-foreground tabular-nums">
+            {collapsed
+              ? load && !session.host && `${formatLoad(load, "cpu", true)} CPU, ${formatLoad(load, "memory", true)}`
+              : snapshot?.cpuModel}
+          </span>
+        </button>
+        {!collapsed ? <ActivityMode total={total} /> : null}
+      </div>
       <RemoteNote host={session.host} />
       {error ? <p className="text-xs text-destructive">{error}</p> : null}
       {snapshot && load ? (
@@ -736,12 +840,18 @@ export function SessionResources({ session, active }: { session: Session; active
           <div className="flex flex-col gap-1 text-xs">
             <h4 className="font-medium text-muted-foreground">
               Processes
-              <span className="@max-[12rem]/inspector:hidden"> by {resource === "cpu" ? "CPU" : resource}</span>
+              <span className="@max-[12rem]/inspector:hidden">
+                {" "}
+                by {resource === "cpu" ? "CPU" : resource === "disk" && total ? "disk written" : resource}
+              </span>
             </h4>
-            <Processes load={load} resource={resource} className="flex justify-between gap-2">
+            <Processes load={load} resource={resource} total={total} className="flex justify-between gap-2">
               {(process) => (
-                <span className="shrink-0 text-muted-foreground tabular-nums">
-                  {formatLoad(process, resource, true)}
+                <span
+                  title={resource === "disk" ? formatDisk(process, total) : undefined}
+                  className="shrink-0 text-muted-foreground tabular-nums"
+                >
+                  {formatLoad(process, resource, true, total)}
                 </span>
               )}
             </Processes>

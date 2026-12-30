@@ -894,19 +894,25 @@ describe("app", () => {
       received: number,
       pending: number,
       total: number,
+      diskWrittenTotal = 0,
+      receivedTotal = 0,
     ) => ({
       cpu,
       memory: memory * GiB,
       diskRead: 0,
       diskWritten,
+      diskReadTotal: 0,
+      diskWrittenTotal,
       received,
       sent: 0,
+      receivedTotal,
+      sentTotal: 0,
       connections: { pending, total },
     });
-    const rustc = load(24, 3, 41e6, 7e4, 0, 2);
-    const python = load(6, 1, 0, 6.1e6, 2, 12);
+    const rustc = load(24, 3, 41e6, 7e4, 0, 2, 1.4e9, 8.2e6);
+    const python = load(6, 1, 0, 6.1e6, 2, 12, 84e9, 2.7e9);
     ipc.read_activity = () => ({
-      host: load(43, 21.4, 0, 6.5e6, 3, 84),
+      host: load(43, 21.4, 0, 6.5e6, 3, 84, 0, 14e9),
       hostName: "MacBook-Pro",
       osVersion: "macOS 15.4",
       uptime: 4 * 86400 + 12 * 3600,
@@ -956,6 +962,14 @@ describe("app", () => {
         "12 (2…)",
       ])
         expect(dialog()?.textContent).toContain(shown);
+      const tab = (label: string) =>
+        [...(dialog()?.querySelectorAll<HTMLElement>('[role="tab"]') ?? [])].find((node) => node.textContent === label);
+      await click(tab("Total"));
+      await waitFor(() => dialog()?.textContent?.includes("84 GB"), "cumulative disk and network totals");
+      for (const shown of ["Lite 85 GB written", "↓ 14  ↑ 0.0 GB", "↓ 2.7  ↑ 0.0 GB", "Written"])
+        expect(dialog()?.textContent).toContain(shown);
+      await click(tab("Live"));
+      await waitFor(() => dialog()?.textContent?.includes("Lite 41 MB/s written"), "live rates again");
       const name = row(second)?.querySelector("[data-session-title]")?.textContent;
       await click(dialog()?.querySelector(`button[aria-label="Show processes for ${name}"]`));
       await waitFor(() => dialog()?.textContent?.includes("python3 train.py"), "the session's processes");

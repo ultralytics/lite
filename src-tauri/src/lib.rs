@@ -9445,8 +9445,12 @@ struct Load {
     memory: u64,
     disk_read: f64,
     disk_written: f64,
+    disk_read_total: u64,
+    disk_written_total: u64,
     received: Option<f64>,
     sent: Option<f64>,
+    received_total: Option<u64>,
+    sent_total: Option<u64>,
     connections: Option<Connections>,
 }
 
@@ -9469,7 +9473,7 @@ struct SessionLoad {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct Activity {
-    // Disk speeds are measured only for sessions, never for the whole computer.
+    // Disk I/O is measured only for sessions, never for the whole computer.
     host: Load,
     host_name: Option<String>,
     os_version: Option<String>,
@@ -9815,6 +9819,10 @@ impl Sampler {
                 });
                 Some(moved.sum::<u64>() as f64 / seconds)
             };
+            let total = |bytes: fn(&Socket) -> u64| {
+                (sockets.is_some() && !cfg!(windows))
+                    .then(|| owned().map(|(_, socket)| bytes(socket)).sum())
+            };
             let cpu_time = sum(&|process| {
                 let before = self.cpu_times.get(&process.pid()).copied();
                 process
@@ -9826,8 +9834,12 @@ impl Sampler {
                 memory: sum(&|process| process.memory()),
                 disk_read: sum(&|process| process.disk_usage().read_bytes) as f64 / seconds,
                 disk_written: sum(&|process| process.disk_usage().written_bytes) as f64 / seconds,
+                disk_read_total: sum(&|process| process.disk_usage().total_read_bytes),
+                disk_written_total: sum(&|process| process.disk_usage().total_written_bytes),
                 received: speed(|socket| socket.received),
                 sent: speed(|socket| socket.sent),
+                received_total: total(|socket| socket.received),
+                sent_total: total(|socket| socket.sent),
                 connections: sockets
                     .is_some()
                     .then(|| count_connections(owned().map(|(_, socket)| socket))),
@@ -9858,6 +9870,8 @@ impl Sampler {
         };
         let received: u64 = interfaces().map(|(_, data)| data.received()).sum();
         let sent: u64 = interfaces().map(|(_, data)| data.transmitted()).sum();
+        let received_total: u64 = interfaces().map(|(_, data)| data.total_received()).sum();
+        let sent_total: u64 = interfaces().map(|(_, data)| data.total_transmitted()).sum();
         // The disk that matters is the one holding the user's own files; refreshed every minute.
         if self
             .disks_at
@@ -9878,6 +9892,8 @@ impl Sampler {
                 memory: self.system.used_memory(),
                 received: Some(received as f64 / seconds),
                 sent: Some(sent as f64 / seconds),
+                received_total: Some(received_total),
+                sent_total: Some(sent_total),
                 connections: (!cfg!(target_os = "macos"))
                     .then(|| {
                         sockets
