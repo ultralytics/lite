@@ -181,7 +181,7 @@ function formatRate(rate: number) {
 
 function formatTransfer(received: number, sent: number, total = false) {
   const peak = Math.max(received, sent);
-  if (total ? !peak : peak < QUIET) return total ? "0 B" : "Idle";
+  if (total ? peak <= 0 : peak < QUIET) return total ? "0 B" : "Idle";
   const [divisor, unit] = unitFor(total ? peak : Math.max(peak, 1000), 1000);
   return `↓ ${formatAmount(received, divisor)}  ↑ ${formatAmount(sent, divisor)} ${unit}${total ? "" : "/s"}`;
 }
@@ -258,10 +258,14 @@ function formatLoad(load: Load, resource: Resource, compact = false, total = fal
   }
   const [received, sent] = values;
   const amount = received + sent;
-  const quiet = total ? !amount : amount < QUIET;
+  const quiet = total ? amount <= 0 : amount < QUIET;
   if (quiet && connections?.pending) return `${connections.pending} ${compact ? "conn." : "connecting"}`;
   if (compact || quiet) return total ? formatBytes(amount, 1000) : formatRate(amount);
   return formatTransfer(received, sent, total);
+}
+
+function resourceLabel(key: Resource, label: string, total: boolean) {
+  return key === "disk" && total ? "Written" : label;
 }
 
 interface Tile {
@@ -322,6 +326,13 @@ function summarizeHost({ host, sessions, ...snapshot }: Snapshot, total: boolean
         ...(!host.connections && liteConnections?.pending ? [`${liteConnections.pending} connecting`] : []),
       ]
     : undefined;
+  const [hostReceived, hostSent] = networkValues(host, total) ?? [0, 0];
+  const liteDisk = total
+    ? [
+        `Lite ${formatBytes(load.diskWrittenTotal, 1000)} written`,
+        ...(load.diskReadTotal > 0 ? [`${formatBytes(load.diskReadTotal, 1000)} read`] : []),
+      ]
+    : [`Lite ${formatDisk(load)}`];
   const tiles: Record<Resource, Tile> = {
     cpu: {
       value: formatCpu(host.cpu),
@@ -333,14 +344,10 @@ function summarizeHost({ host, sessions, ...snapshot }: Snapshot, total: boolean
     disk: {
       value: disk ? formatCpu(disk.percent) : formatLoad(load, "disk", false, total),
       percent: disk?.percent,
-      details: [...(disk ? [disk.details] : []), [`Lite ${formatDisk(load, total)}`]],
+      details: [...(disk ? [disk.details] : []), liteDisk],
     },
     network: {
-      value: formatTransfer(
-        (total ? host.receivedTotal : host.received) ?? 0,
-        (total ? host.sentTotal : host.sent) ?? 0,
-        total,
-      ),
+      value: formatTransfer(hostReceived, hostSent, total),
       details: [...connectionDetails(host), ...(liteNetworkRow ? [liteNetworkRow] : [])],
     },
   };
@@ -358,7 +365,7 @@ function ResourceTile({
   className,
   ...props
 }: ComponentProps<"button"> & {
-  item: (typeof RESOURCES)[number];
+  item: { key: Resource; label: string; icon: (typeof RESOURCES)[number]["icon"] };
   selected: boolean;
   count?: number;
   warning?: boolean;
@@ -406,12 +413,12 @@ function ResourceTile({
   );
 }
 
-function ActivityMode({ total, className }: { total: boolean; className?: string }) {
+function ActivityMode({ total }: { total: boolean }) {
   return (
     <Tabs
       value={total ? "total" : "live"}
       onValueChange={(value) => publish({ total: value === "total" })}
-      className={cn("shrink-0", className)}
+      className="shrink-0"
     >
       <TabsList aria-label="Transfer display" className="p-0.5 group-data-[orientation=horizontal]/tabs:h-6">
         <TabsTrigger value="live" className="px-2 text-[11px]" title="Live disk and network speeds">
@@ -420,7 +427,7 @@ function ActivityMode({ total, className }: { total: boolean; className?: string
         <TabsTrigger
           value="total"
           className="px-2 text-[11px]"
-          title="Cumulative totals for running processes and open connections"
+          title="Host network since boot; session totals cover running processes and open connections"
         >
           Total
         </TabsTrigger>
@@ -493,25 +500,24 @@ export function SidebarActivityCard({
           <button
             type="button"
             aria-pressed={total}
-            title={
-              total
-                ? "Showing cumulative totals for running processes and open connections"
-                : "Showing live disk and network speeds"
-            }
+            title="Show cumulative totals (host network since boot; sessions count running processes and open connections)"
             className={cn(
-              "shrink-0 rounded px-1 py-0.5 font-medium transition-colors hover:bg-foreground/10 hover:text-foreground @max-[15.5rem]/sessions:ml-auto",
+              "shrink-0 rounded px-1 py-0.5 font-medium transition-colors @max-[15.5rem]/sessions:ml-auto",
               FOCUS_RING,
-              total && "bg-background/70 text-foreground shadow-2xs",
+              total
+                ? "bg-background/70 text-foreground shadow-2xs"
+                : "bg-foreground/5 hover:bg-foreground/10 hover:text-foreground",
             )}
             onClick={() => publish({ total: !total })}
           >
-            {total ? "Total" : "Live"}
+            Total
           </button>
         </div>
       ) : null}
       <div className="grid grid-cols-2 gap-1 @max-[11rem]/sessions:grid-cols-1">
         {RESOURCES.map((item) => {
-          const { key, label } = item;
+          const { key } = item;
+          const label = resourceLabel(key, item.label, total);
           const value = !summary
             ? "–"
             : key === "cpu" || key === "memory"
@@ -522,7 +528,7 @@ export function SidebarActivityCard({
               <TooltipTrigger
                 render={
                   <ResourceTile
-                    item={item}
+                    item={{ ...item, label }}
                     selected={resource === key}
                     warning={key === "network" && Boolean(summary?.load.connections?.pending)}
                     tile={{ value }}
@@ -544,12 +550,12 @@ export function SidebarActivityCard({
 export function SessionMetric({
   load,
   resource,
-  total = false,
+  total,
   style,
 }: {
   load?: Load;
   resource: Resource;
-  total?: boolean;
+  total: boolean;
   style: CSSProperties;
 }) {
   if (!load) return null;
@@ -624,8 +630,8 @@ function ActivityTable({ sessions, selectedId, onSelectSession }: ActivityDialog
   const { tiles } = snapshot ? summarizeHost(snapshot, total) : {};
   return (
     <>
-      <DialogHeader className="pr-16">
-        <div className="flex items-center justify-between gap-2">
+      <DialogHeader className="pr-14">
+        <div className="flex items-center gap-3">
           <DialogTitle className="pr-0">Activity</DialogTitle>
           <ActivityMode total={total} />
         </div>
@@ -656,8 +662,8 @@ function ActivityTable({ sessions, selectedId, onSelectSession }: ActivityDialog
             </section>
             {total ? (
               <p className="text-xs text-muted-foreground">
-                Session totals count running processes and open connections; exited commands and closed sockets aren't
-                retained.
+                Host network is since boot. Session totals count running processes and open connections; exited commands
+                and closed sockets aren't retained.
               </p>
             ) : null}
             {rows.some(({ load }) => load.connections && networkAmount(load, total) === undefined) ? (
@@ -677,7 +683,7 @@ function ActivityTable({ sessions, selectedId, onSelectSession }: ActivityDialog
                       className="text-right transition-colors hover:text-foreground focus-visible:underline focus-visible:outline-none aria-pressed:text-foreground"
                       onClick={() => publish({ resource: key })}
                     >
-                      {key === "disk" && total ? "Written" : label}
+                      {resourceLabel(key, label, total)}
                     </button>
                   ))}
                   <span className="text-right">Connections</span>
@@ -792,7 +798,13 @@ export function SessionResources({ session, active }: { session: Session; active
   const tile = (load: Load, key: Resource, totalMemory: number): Tile => {
     const compact = formatLoad(load, key, true, total);
     if (key === "cpu") return { value: compact, percent: load.cpu };
-    if (key === "disk") return { value: responsive(formatDisk(load, total), compact) };
+    if (key === "disk")
+      return total
+        ? {
+            value: compact,
+            details: load.diskReadTotal > 0 ? [[`${formatBytes(load.diskReadTotal, 1000)} read`]] : undefined,
+          }
+        : { value: responsive(formatDisk(load), compact) };
     if (key === "network")
       return { value: responsive(formatLoad(load, key, false, total), compact), details: connectionDetails(load) };
     const percent = (load.memory / totalMemory) * 100;
@@ -830,7 +842,7 @@ export function SessionResources({ session, active }: { session: Session; active
             {RESOURCES.map((item) => (
               <ResourceTile
                 key={item.key}
-                item={item}
+                item={{ ...item, label: resourceLabel(item.key, item.label, total) }}
                 selected={resource === item.key}
                 tile={tile(load, item.key, snapshot.memoryTotal)}
                 className="px-1.5 py-1 text-sm"
@@ -842,7 +854,7 @@ export function SessionResources({ session, active }: { session: Session; active
               Processes
               <span className="@max-[12rem]/inspector:hidden">
                 {" "}
-                by {resource === "cpu" ? "CPU" : resource === "disk" && total ? "disk written" : resource}
+                by {resource === "cpu" ? "CPU" : resource === "disk" && total ? "written" : resource}
               </span>
             </h4>
             <Processes load={load} resource={resource} total={total} className="flex justify-between gap-2">
