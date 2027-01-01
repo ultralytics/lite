@@ -269,7 +269,7 @@ export function terminalLinks(
 const HARNESS: Partial<Record<Agent, { gutter: RegExp; inline: number; highlight: number }>> = {
   claude: { gutter: /^(?:⏺ | {2})(▎(?: |$))?/, inline: 2, highlight: 1 },
   codex: { gutter: /^(?:• | {2})(>(?: |$))?/, inline: 2, highlight: 3 },
-  gemini: { gutter: /^(?:✦ | {2})(│(?: |$))?/, inline: 1, highlight: 2 },
+  gemini: { gutter: /^(?:✦ | {2})(│(?![^│]*│)(?: |$))?/, inline: 1, highlight: 2 },
 };
 const LIST_ITEM = /^( *)(?:[-*•●◦▪‣]|(\d{1,3})[.)]) +(.*)$/;
 // Where a row's wrapped continuation starts: under its text, past any marker before it.
@@ -355,12 +355,16 @@ function selectedLines(terminal: Terminal, selection: string, agent: Agent) {
   const { gutter, inline, highlight } = HARNESS[agent] ?? { gutter: /^ {2}/ };
   let read = "";
   let markerColor = -1;
+  let bar: string | undefined;
   for (let y = range?.start.y ?? 0; range && y <= range.end.y; y++) {
     const row = terminal.buffer.active.getLine(y);
     const from = y === range.start.y ? range.start.x : 0;
     const drawn = row?.translateToString(true) ?? "";
-    const [marker, bar] = gutter.exec(drawn) ?? [""];
-    if (!row?.isWrapped) markerColor = -1;
+    let marker = "";
+    if (!row?.isWrapped) {
+      [marker, bar] = gutter.exec(drawn) ?? [""];
+      markerColor = -1;
+    }
     const line: Line = {
       y,
       text: "",
@@ -383,8 +387,9 @@ function selectedLines(terminal: Terminal, selection: string, agent: Agent) {
       const normalized = chars === "\u00a0" ? " " : chars;
       if (normalized !== " ") {
         line.end = x + cell.getWidth();
-        if (x < marker.length) markerColor = cell.getFgColor();
-        else if (word < 0) word = x;
+        if (x < marker.length) {
+          if (bar) markerColor = cell.getFgColor();
+        } else if (word < 0) word = x;
       } else if (word >= 0 && gap < 0) gap = x;
       if (x < from || x >= (y === range.end.y ? range.end.x : terminal.cols)) continue;
       line.text += normalized;
@@ -395,13 +400,13 @@ function selectedLines(terminal: Terminal, selection: string, agent: Agent) {
           (cell.isItalic() && !(bar && agent === "claude") ? 2 : 0) |
           (cell.isStrikethrough() ? 4 : 0)
         : (line.styles[line.styles.length - 1] ?? 0);
-      if (!style && x >= marker.length && cell.isBgDefault() && !cell.isDim() && !linkId(cell)) {
+      if (!style && x >= marker.length && cell.isBgDefault() && !cell.isDim() && !cell.isUnderline() && !linkId(cell)) {
         // Code is set apart by color alone, unlike the grays of tool output or a quote in its bar's color.
         const mode = cell.getFgColorMode() >> 24;
         const color = cell.getFgColor();
         const hue = mode === 1 ? color % 8 === 4 || color % 8 === 6 : color > 16 && color < 231;
         if (mode === inline && hue && color !== markerColor) style = CODE;
-        line.block ||= mode === highlight;
+        line.block ||= !bar && normalized !== " " && mode === highlight;
       }
       for (let unit = 0; unit < normalized.length; unit++) line.styles.push(style);
     }
@@ -431,6 +436,7 @@ function selectedLines(terminal: Terminal, selection: string, agent: Agent) {
   const indentOf = (row: Line) => row.text.length - row.text.trimStart().length;
   for (let start = 0, end = 0; end <= rows.length; end++)
     if (end === rows.length || !rows[end].text) {
+      if (end < rows.length) rows[end].block = false;
       const block = rows.slice(start, end);
       const border = Math.min(...block.filter((row) => TABLE.test(row.text)).map(indentOf));
       const code =
