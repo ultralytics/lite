@@ -193,7 +193,7 @@ export function connectTerminalOutput(sessionId: string, read: () => string) {
 // A row continues the previous one when the wrapper cut a token too long for a row, or had no room for the
 // row's first word; the continuation drops its indentation and a blockquote or command gutter. Output markers
 // and table rows begin lines of their own.
-const CONTINUATION_GUTTER = /^(?:\s+>(?:\s+|$)|\s*(?:[│▎┃](?:\s+|$))?)/;
+export const CONTINUATION_GUTTER = /^(?:\s+>(?:\s+|$)|\s*(?:[│▎┃](?:\s+|$))?)/;
 const LINE_START = /^[\u2500-\u257f•⏺❯›⎿]/;
 const BORDER = /[\u2500-\u257f]$/;
 

@@ -14,6 +14,7 @@ import { Button } from "@/components/ui/button";
 import { InputGroup, InputGroupAddon, InputGroupButton, InputGroupInput } from "@/components/ui/input-group";
 import { toast } from "@/components/ui/toast";
 import {
+  CONTINUATION_GUTTER,
   connectTerminalOutput,
   continuation,
   notifyTerminalOutput,
@@ -136,8 +137,14 @@ const FILE_PATH =
 const LINK =
   /(https?:\/\/(?:\([^\s()<>"']*\)|[^\s()<>"'*`{}|\\^])*(?:\([^\s()<>"']*\)|[^\s()<>"'*`{}|\\^.,;:!?~[\]]))/i;
 
+type OscCell = { hasExtendedAttrs?(): number; extended?: { urlId?: number } };
+type OscCore = {
+  _linkProviderService?: { linkProviders: unknown[] };
+  _oscLinkService?: { getLinkData(id: number): { uri: string } | undefined };
+};
+
 // Read the same logical link from any of its rows, whether xterm or the program drew the wrap.
-function terminalLinks(
+export function terminalLinks(
   terminal: Terminal,
   y: number,
   open: (event: MouseEvent, path: string, line?: number) => void,
@@ -145,6 +152,11 @@ function terminalLinks(
 ): ILink[] {
   const buffer = terminal.buffer.active;
   const cell = buffer.getNullCell();
+  const osc = (terminal as unknown as { _core?: OscCore })._core?._oscLinkService;
+  const oscId = (line: IBufferLine | undefined, x: number) => {
+    const loaded = line?.getCell(x, cell) as OscCell | undefined;
+    return loaded?.hasExtendedAttrs?.() ? (loaded.extended?.urlId ?? 0) : 0;
+  };
   // Wrap decisions use columns. A wide glyph occupies two, and a combining sequence occupies one.
   const layout = (row: number) => {
     const line = buffer.getLine(row);
@@ -156,7 +168,15 @@ function terminalLinks(
   const softWrap = { from: 0, space: "" };
   const wrap = (row: number) => {
     if (buffer.getLine(row)?.isWrapped) return softWrap;
-    return continuation(layout(row - 1).trimEnd(), layout(row), terminal.cols);
+    const prev = layout(row - 1).trimEnd();
+    const next = layout(row);
+    const join = continuation(prev, next, terminal.cols);
+    if (join) return join;
+    if (!osc || !prev) return;
+    const from = CONTINUATION_GUTTER.exec(next)?.[0].length ?? 0;
+    const id = oscId(buffer.getLine(row - 1), prev.length - 1);
+    if (id && id === oscId(buffer.getLine(row), from) && !/^(?:https?|file):\/\//i.test(next.slice(from)))
+      return { from, space: "" };
   };
   let first = y - 1;
   while (first > 0 && wrap(first)) first--;
@@ -186,17 +206,65 @@ function terminalLinks(
     return { x: index < start ? Math.max(1, from) : x + (last ? cell.getWidth() : 1), y: first + i + 1 };
   };
   const links: ILink[] = [];
+  const oscCells = new Set<number>();
+  if (osc) {
+    let active: { uri: string; start: { x: number; y: number }; end: { x: number; y: number } } | undefined;
+    const flush = () => {
+      if (active && active.start.y <= y && active.end.y >= y) {
+        const { uri, start, end } = active;
+        links.push({
+          range: { start, end },
+          text: uri,
+          activate: (event) => open(event, uri),
+          hover: () => hover(uri),
+          leave: () => hover(),
+        });
+      }
+      active = undefined;
+    };
+    for (const [i, row] of rows.entries()) {
+      const rowY = first + i + 1;
+      let startX = i ? row.from : 0;
+      if (i && !oscId(row.line, startX)) {
+        const gutter = CONTINUATION_GUTTER.exec(row.line.translateToString(false))?.[0].length ?? 0;
+        if (gutter > startX && oscId(row.line, gutter)) startX = gutter;
+      }
+      const startsUrl = /^(?:https?|file):\/\//i.test(row.line.translateToString(true, startX).trimStart());
+      let endX = Math.min(terminal.cols, row.line.length);
+      while (endX > startX && !oscId(row.line, endX - 1) && !cell.getChars().trim()) endX--;
+      for (let x = startX; x < endX; x++) {
+        const id = oscId(row.line, x);
+        const uri = id ? osc.getLinkData(id)?.uri : undefined;
+        if (!uri) {
+          flush();
+          continue;
+        }
+        if (rowY === y) oscCells.add(x + 1);
+        if (active?.uri === uri && !(x === startX && i > 0 && startsUrl)) active.end = { x: x + 1, y: rowY };
+        else {
+          flush();
+          active = { uri, start: { x: x + 1, y: rowY }, end: { x: x + 1, y: rowY } };
+        }
+      }
+    }
+    flush();
+  }
   const hovered = rows[y - 1 - first];
   const add = (start: number, label: string, target: string, line?: number) => {
     const end = start + label.length - 1;
-    if (start < hovered.end && end >= hovered.start)
+    if (start < hovered.end && end >= hovered.start) {
+      const range = { start: point(start, false), end: point(end, true) };
+      const from = range.start.y < y ? 1 : range.start.x;
+      const to = range.end.y > y ? terminal.cols : range.end.x;
+      for (let col = from; col <= to; col++) if (oscCells.has(col)) return;
       links.push({
-        range: { start: point(start, false), end: point(end, true) },
+        range,
         text: label,
         activate: (event) => open(event, target, line),
         hover: () => hover(target),
         leave: () => hover(),
       });
+    }
   };
   let offset = 0;
   for (const [i, part] of text.split(LINK).entries()) {
@@ -240,7 +308,6 @@ const GUTTER: Partial<Record<Agent, RegExp>> = {
 const LIST_ITEM = /^( *)(?:[-*•●◦▪‣]|(\d{1,3})[.)]) +(.*)$/;
 // Where a row's wrapped continuation starts: under its text, past any marker before it.
 const CONTINUATION = /^ *(?:(?:[-*•●◦▪‣⏺✦❯›>▎⎿]|\d{1,3}[.)]) +)*/;
-const QUOTE = /^(?: +>(?: +|$)| *▎(?: +|$))/;
 const HEADING = /^#{1,6} /;
 const TABLE = /[─━│┃┌┐└┘├┤┬┴┼]/;
 // Each style's HTML tag and the Markdown that marks it.
@@ -321,7 +388,7 @@ function selectedLines(terminal: Terminal, selection: string, agent: Agent) {
     const row = terminal.buffer.active.getLine(y);
     const from = y === range.start.y ? range.start.x : 0;
     const drawn = row?.translateToString(true).trimEnd() ?? "";
-    const indent = QUOTE.exec(drawn)?.[0].length ?? drawn.length - drawn.trimStart().length;
+    const indent = CONTINUATION_GUTTER.exec(drawn)?.[0].length ?? 0;
     const line: Line = {
       y,
       text: "",
@@ -670,12 +737,6 @@ export function TerminalView({
       lineHeight: 1.25,
       minimumContrastRatio: 4.5,
       overviewRuler: { width: 6 },
-      linkHandler: {
-        activate: (event, url) => openLink(event, url),
-        hover: (_event, url) => hoverLink(url),
-        leave: () => hoverLink(),
-        allowNonHttpProtocols: true,
-      },
       scrollback: 5000,
       theme: themes[themeRef.current],
     });
@@ -691,6 +752,8 @@ export function TerminalView({
     // Shells count emoji as two cells; xterm's default Unicode 6 widths count one and misplace the cursor.
     terminal.loadAddon(new Unicode11Addon());
     terminal.unicode.activeVersion = "11";
+    // Replace xterm's single-row OscLinkProvider so wrapped OSC 8 and plain links share one owner.
+    (terminal as unknown as { _core?: OscCore })._core?._linkProviderService?.linkProviders.splice(0, 1);
     terminal.registerLinkProvider({
       provideLinks: (y, callback) => callback(terminalLinks(terminal, y, openLink, hoverLink)),
     });

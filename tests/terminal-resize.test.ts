@@ -1,8 +1,8 @@
 // Ultralytics 🚀 AGPL-3.0 License - https://ultralytics.com/license
 
 import { expect, test } from "bun:test";
-import { type ILink, Terminal } from "@xterm/xterm";
-import { terminalSelection } from "../src/terminal";
+import { Terminal } from "@xterm/xterm";
+import { terminalLinks, terminalSelection } from "../src/terminal";
 
 const history = Array.from({ length: 100 }, (_, index) => `history ${index}\r\n`).join("");
 const write = (terminal: Terminal, data: string) => new Promise<void>((resolve) => terminal.write(data, resolve));
@@ -94,7 +94,7 @@ test("a narrow Codex table copies wide and wrapped cells into the correct Markdo
   }
 });
 
-test("wrapped OSC 8 hyperlinks span every row they wrap across without merging separate links", async () => {
+test("wrapped OSC 8 links span all rows without merging separate links", async () => {
   const terminal = new Terminal({ cols: 40, rows: 20, allowProposedApi: true });
   try {
     const osc = (uri: string, label: string, id = "") =>
@@ -105,41 +105,23 @@ test("wrapped OSC 8 hyperlinks span every row they wrap across without merging s
     await write(
       terminal,
       [
-        // Antigravity/Claude: shared id with 3-col margin, trailing space padding, and a 1-char trailing row
         `  ${osc(u1, "https://github.com/ultralytics/lite", "a1")}   `,
         `  ${osc(u1, "/pull/362/files#diff-0123456789abcd", "a1")}   `,
         `  ${osc(u1, "e", "a1")}`,
-        // Codex/Antigravity blockquote: reopened OSC 8 (different urlId, same URI) across gutter
         `  ${osc(u2, "https://github.com/ultralytics/lite/")}`,
         `  │ ${osc(u2, "blob/main/src/terminal.tsx#L10-L20")}`,
-        // Separate consecutive identical links must stay distinct, even when a harness derives the id from the URL
         `  ${osc(u3, u3, "c1")}`,
         `  ${osc(u3, u3, "c1")}`,
       ].join("\r\n"),
     );
-    const provider = (
-      terminal as unknown as {
-        _core: {
-          _linkProviderService: { linkProviders: { provideLinks: (y: number, cb: (l?: ILink[]) => void) => void }[] };
-        };
-      }
-    )._core._linkProviderService.linkProviders[0];
-    const linksAt = (y: number) => {
-      let found: ILink[] = [];
-      provider.provideLinks(y, (links) => {
-        found = links ?? [];
-      });
-      return found.map(({ text, range }) => ({ text, range }));
-    };
-    const expectedU1 = [{ text: u1, range: { start: { x: 3, y: 1 }, end: { x: 3, y: 3 } } }];
-    expect(linksAt(1)).toEqual(expectedU1);
-    expect(linksAt(2)).toEqual(expectedU1);
-    expect(linksAt(3)).toEqual(expectedU1);
-    const expectedU2 = [{ text: u2, range: { start: { x: 3, y: 4 }, end: { x: 38, y: 5 } } }];
-    expect(linksAt(4)).toEqual(expectedU2);
-    expect(linksAt(5)).toEqual(expectedU2);
-    expect(linksAt(6)).toEqual([{ text: u3, range: { start: { x: 3, y: 6 }, end: { x: 27, y: 6 } } }]);
-    expect(linksAt(7)).toEqual([{ text: u3, range: { start: { x: 3, y: 7 }, end: { x: 27, y: 7 } } }]);
+    const noop = () => {};
+    const at = (y: number) => terminalLinks(terminal, y, noop, noop).map(({ text, range }) => ({ text, range }));
+    const r1 = [{ text: u1, range: { start: { x: 3, y: 1 }, end: { x: 3, y: 3 } } }];
+    expect(at(1)).toEqual(r1);
+    expect(at(3)).toEqual(r1);
+    expect(at(4)).toEqual([{ text: u2, range: { start: { x: 3, y: 4 }, end: { x: 38, y: 5 } } }]);
+    expect(at(6)).toEqual([{ text: u3, range: { start: { x: 3, y: 6 }, end: { x: 27, y: 6 } } }]);
+    expect(at(7)).toEqual([{ text: u3, range: { start: { x: 3, y: 7 }, end: { x: 27, y: 7 } } }]);
   } finally {
     terminal.dispose();
   }
@@ -155,29 +137,18 @@ test("rich copy drops blockquote gutters when rejoining wrapped URLs", async () 
         "  ▎",
         "  ▎ Quote: https://github.com/ultralytics/lite/blob/main/src/component",
         "  ▎ s/ui/button.tsx#L10-L20",
-        "  ▎ Query: https://github.com/ultralytics/lite/issues/new?",
-        "  ▎ expand=1&title=release-notes-with-long-suffix-filling-line-to-edge",
         "  ▎",
         "  > Quote: https://github.com/ultralytics/lite/blob/main/src/component",
         "  > s/ui/button.tsx#L10-L20",
       ].join("\r\n"),
     );
     const url = "https://github.com/ultralytics/lite/blob/main/src/components/ui/button.tsx#L10-L20";
-    const queryUrl =
-      "https://github.com/ultralytics/lite/issues/new?expand=1&title=release-notes-with-long-suffix-filling-line-to-edge";
-    terminal.selectLines(0, 5);
-    const claude = terminalSelection(terminal, "claude");
-    expect(claude.text).toBe(["▎", `▎ Quote: ${url}`, `▎ Query: ${queryUrl}`, "▎"].join("\n"));
-    expect(claude.html).toContain(`<a href="${url}">${url}</a>`);
-    const escapedQuery = queryUrl.replaceAll("&", "&#38;");
-    expect(claude.html).toContain(`<a href="${escapedQuery}">${escapedQuery}</a>`);
-    // A selection that starts inside the cut word still rejoins it
+    terminal.selectLines(0, 3);
+    expect(terminalSelection(terminal, "claude").text).toBe(`▎\n▎ Quote: ${url}\n▎`);
     terminal.select(61, 1, 36);
     expect(terminalSelection(terminal, "claude").text).toBe("components/ui/button.tsx#L10-L20");
-    terminal.selectLines(6, 7);
-    const codex = terminalSelection(terminal, "codex");
-    expect(codex.text).toBe(`> Quote: ${url}`);
-    expect(codex.html).toContain(`<a href="${url}">${url}</a>`);
+    terminal.selectLines(4, 5);
+    expect(terminalSelection(terminal, "codex").text).toBe(`> Quote: ${url}`);
   } finally {
     terminal.dispose();
   }

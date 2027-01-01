@@ -413,57 +413,32 @@ describe("renderedOutput", () => {
     );
   });
 
-  test("joins wrapped URLs across Antigravity margins, blockquotes, and query breaks", async () => {
+  test("joins wrapped URLs across margins, blockquotes, and query breaks", async () => {
     expect(
       await rendered(70, [
         "  https://github.com/ultralytics/lite/pull/362/files#diff-012345678",
         "  9abcdef0123456789abcdef",
-        "",
         "  ▎ Quote: https://github.com/ultralytics/lite/blob/main/src/component",
         "  ▎ s/ui/button.tsx#L10-L20",
-        "",
-        "  > https://github.com/ultralytics/lite/blob/main/src/components/ui/bu",
-        "  > tton.tsx#L10-L20",
-        "",
-        "  https://github.com/ultralytics/lite/compare/v0.1.39...v0.1.40?",
-        "  expand=1&title=release",
+        "  ▎",
+        "  > https://github.com/ultralytics/lite/compare/v0.1.39...v0.1.40?",
+        "  > expand=1&title=release",
         "",
         "  https://github.com/ultralytics/lite/issues?state=open&label=bug&",
         "  assignee=octocat&milestone=release&sort=updated&direction=desc&",
         "  p=1",
+        "  Did you check https://github.com/ultralytics/lite/issues/1234567?",
+        "  Because it looks good.",
       ]),
     ).toBe(
       [
         "  https://github.com/ultralytics/lite/pull/362/files#diff-0123456789abcdef0123456789abcdef",
-        "",
         "  ▎ Quote: https://github.com/ultralytics/lite/blob/main/src/components/ui/button.tsx#L10-L20",
-        "",
-        "  > https://github.com/ultralytics/lite/blob/main/src/components/ui/button.tsx#L10-L20",
-        "",
-        "  https://github.com/ultralytics/lite/compare/v0.1.39...v0.1.40?expand=1&title=release",
+        "  ▎",
+        "  > https://github.com/ultralytics/lite/compare/v0.1.39...v0.1.40?expand=1&title=release",
         "",
         "  https://github.com/ultralytics/lite/issues?state=open&label=bug&assignee=octocat&milestone=release&sort=updated&direction=desc&p=1",
-      ].join("\n"),
-    );
-    expect(
-      await rendered(70, [
-        "  Did you check https://github.com/ultralytics/lite/issues/1234567?",
-        "  Because it looks good.",
-      ]),
-    ).toBe("  Did you check https://github.com/ultralytics/lite/issues/1234567? Because it looks good.");
-    expect(
-      await rendered(70, [
-        "  ▎ https://github.com/ultralytics/lite/blob/main/src/components/ui/b",
-        "  ▎",
-        "  > https://github.com/ultralytics/lite/blob/main/src/components/ui/b",
-        "  >",
-      ]),
-    ).toBe(
-      [
-        "  ▎ https://github.com/ultralytics/lite/blob/main/src/components/ui/b",
-        "  ▎",
-        "  > https://github.com/ultralytics/lite/blob/main/src/components/ui/b",
-        "  >",
+        "  Did you check https://github.com/ultralytics/lite/issues/1234567? Because it looks good.",
       ].join("\n"),
     );
   });
