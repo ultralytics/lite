@@ -169,7 +169,7 @@ test("rich copy drops blockquote gutters when rejoining wrapped URLs", async () 
     const claude = terminalSelection(terminal, "claude");
     expect(claude.text).toBe(["▎", `▎ Quote: ${url}`, `▎ Query: ${queryUrl}`, "▎"].join("\n"));
     expect(claude.html).toContain(`<a href="${url}">${url}</a>`);
-    const escapedQuery = queryUrl.replace("&", "&#38;");
+    const escapedQuery = queryUrl.replaceAll("&", "&#38;");
     expect(claude.html).toContain(`<a href="${escapedQuery}">${escapedQuery}</a>`);
     terminal.selectLines(6, 7);
     const codex = terminalSelection(terminal, "codex");

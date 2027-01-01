@@ -397,7 +397,6 @@ function selectedLines(terminal: Terminal, selection: string, agent: Agent) {
       !previous?.text ||
       !previous.word ||
       !body ||
-      !line.word ||
       line.table ||
       previous.table ||
       // Two Markdown rows can meet at the right margin even when neither wraps.
