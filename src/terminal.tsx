@@ -310,9 +310,9 @@ const GUTTER: Partial<Record<Agent, RegExp>> = {
 const LIST_ITEM = /^( *)(?:([-*•●◦▪‣])|(\d{1,3})[.)]) +(.*)$/;
 // Where a row's wrapped continuation starts: under its text, past any marker before it.
 const CONTINUATION = /^ *(?:(?:[-*•●◦▪‣⏺✦❯›>▎│⎿]|\d{1,3}[.)]) +)*/;
-const QUOTE_LINE = /^ *(?:>|▎|│)(?: (.*)|$)/;
+const QUOTE_LINE = /^ *(>|▎|│)(?: (.*)|$)/;
 const HEADING = /^#{1,6} /;
-const TABLE = /[━┌┐└┘├┤┬┴┼]/;
+const TABLE = /[━┌┐└┘├┤┬┴┼]|│[^│]*│/;
 const SLACK_LINK = /<(https?:\/\/[^|>\s]+)\|([^>]+)>/g;
 const HTML_LINK = new RegExp(`${SLACK_LINK.source}|${LINK.source}`, "gi");
 // Each style's HTML tag and the Markdown that marks it (code is innermost).
@@ -423,6 +423,12 @@ function inlineMarkdown(text: string, styles: number[], links?: string[]) {
   });
 }
 
+// Only Gemini uses │ for blockquotes; Claude uses ▎ and Codex uses > (Codex uses │ for command output).
+function quoteMatch(text: string, agent: Agent) {
+  const match = QUOTE_LINE.exec(text);
+  return match && (match[1] !== "│" || agent === "gemini") ? match : null;
+}
+
 // The CLIs draw Markdown as styled cells and break a paragraph wherever its next word stops fitting, so a
 // row rejoins the one above it when that row had no room left for the row's first word.
 function selectedLines(terminal: Terminal, selection: string, agent: Agent) {
@@ -435,7 +441,7 @@ function selectedLines(terminal: Terminal, selection: string, agent: Agent) {
   let lastQuote = "";
   let lastQuoteFg = -1;
   const rowQuote = (target: IBufferLine | undefined, text: string) => {
-    const quote = /^(?:[⏺•✦] | *)([>▎│])(?: |$)/.exec(text)?.[1] ?? "";
+    const quote = quoteMatch(text.replace(/^[⏺•✦] /, "  "), agent)?.[1] ?? "";
     const markerX = quote === ">" ? text.indexOf(">") : -1;
     const cell = markerX >= 0 ? target?.getCell(markerX) : undefined;
     const quoteFg = cell && cell.getFgColorMode() >> 24 === 2 ? cell.getFgColor() : -1;
@@ -575,7 +581,7 @@ function selectedLines(terminal: Terminal, selection: string, agent: Agent) {
         block.every(
           (row) =>
             !LIST_ITEM.test(row.text) &&
-            !QUOTE_LINE.test(row.text) &&
+            !quoteMatch(row.text, agent) &&
             !headingMarker(row.text, row.styles) &&
             !row.links.some(Boolean) &&
             !row.styles.some((style) => (agent === "claude" ? style !== 0 : (style & 1) !== 0)) &&
@@ -733,13 +739,12 @@ function parsedTable(terminal: Terminal, grid: Line[]) {
     if (!cols) cols = endIdx - startIdx;
     else if (endIdx - startIdx !== cols) return;
     const segs = raw.slice(startIdx, endIdx);
-    const col0 = segs[0].trim();
     const continues =
       row &&
       (!rows.length ||
         splits > 1 ||
         (row.some((c, i) => c.text && !segs[i].trim()) &&
-          (!col0 || continuation(row[0].text, col0, innerWidth(0, col0), row[0].end)?.space === "") &&
+          !segs[0].trim() &&
           segs.every((s, i) => {
             const part = s.trim();
             if (!part) return true;
@@ -794,7 +799,8 @@ export function terminalSelection(terminal: Terminal, agent: Agent): { text: str
       blank();
       const margin = Math.min(...codeBlock.map((line) => line.text.length - line.text.trimStart().length));
       const body = codeBlock.map((line) => line.text.slice(margin)).join("\n");
-      const fence = body.includes("```") ? "````" : "```";
+      let fence = "```";
+      while (body.includes(fence)) fence += "`";
       markdown.push(fence, body, fence);
       html += `<pre><code>${escapeHtml(body)}</code></pre>\n`;
     }
@@ -827,11 +833,11 @@ export function terminalSelection(terminal: Terminal, agent: Agent): { text: str
       codeBlock.push(line);
       continue;
     }
-    const quote = QUOTE_LINE.exec(text);
+    const quote = quoteMatch(text, agent);
     if (quote) {
       close(-1);
       if (paragraph.length || grid.length || codeBlock.length) flush();
-      const content = quote[1] ?? "";
+      const content = quote[2] ?? "";
       const offset = text.length - content.length;
       quoteLines.push({ text: content, styles: styles.slice(offset), links: links.slice(offset) });
       continue;
