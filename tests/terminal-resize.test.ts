@@ -112,9 +112,9 @@ test("wrapped OSC 8 hyperlinks span every row they wrap across without merging s
         // Codex/Antigravity blockquote: reopened OSC 8 (different urlId, same URI) across gutter
         `  ${osc(u2, "https://github.com/ultralytics/lite/")}`,
         `  │ ${osc(u2, "blob/main/src/terminal.tsx#L10-L20")}`,
-        // Separate consecutive identical links must stay distinct
-        `  ${osc(u3, u3)}`,
-        `  ${osc(u3, u3)}`,
+        // Separate consecutive identical links must stay distinct, even when a harness derives the id from the URL
+        `  ${osc(u3, u3, "c1")}`,
+        `  ${osc(u3, u3, "c1")}`,
       ].join("\r\n"),
     );
     const provider = (
@@ -171,6 +171,9 @@ test("rich copy drops blockquote gutters when rejoining wrapped URLs", async () 
     expect(claude.html).toContain(`<a href="${url}">${url}</a>`);
     const escapedQuery = queryUrl.replaceAll("&", "&#38;");
     expect(claude.html).toContain(`<a href="${escapedQuery}">${escapedQuery}</a>`);
+    // A selection that starts inside the cut word still rejoins it
+    terminal.select(61, 1, 36);
+    expect(terminalSelection(terminal, "claude").text).toBe("components/ui/button.tsx#L10-L20");
     terminal.selectLines(6, 7);
     const codex = terminalSelection(terminal, "codex");
     expect(codex.text).toBe(`> Quote: ${url}`);

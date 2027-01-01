@@ -214,7 +214,7 @@ export function continuation(previous: string, row: string, cols: number, end = 
   const tail = previous.match(/\S+$/)?.[0] ?? "";
   const path = /[/\\]/.test(tail);
   // A pane can cut a path or URL at the edge or at its last fitting separator. A new URL starts its own token.
-  const query = path && (/[&=#]$/.test(tail) || (tail.endsWith("?") && /[=&]/.test(word)));
+  const query = (path || /\w=\S*&/.test(tail)) && (/[&=#]$/.test(tail) || (tail.endsWith("?") && /[=&]/.test(word)));
   const component = query || (path && /[-/\\]$/.test(tail)) ? (word.match(/^[^/\\-]+[-/\\]?/)?.[0].length ?? 0) : 0;
   if (
     !/^(?:https?|file):\/\//i.test(word) &&

@@ -251,8 +251,8 @@ const STYLES = [
 ];
 
 // A selected row as the CLI drew it: each character's style, the column the row ends at, the column its wrapped
-// continuation starts at, its indentation, its content offset in `text`, the full drawn row, the columns its
-// first word spans, and whether it belongs to a table.
+// continuation starts at, its indentation, its content offset in `text`, its drawn text even where unselected, the
+// columns its first word spans, and whether it belongs to a table.
 type Line = {
   y: number;
   text: string;
@@ -320,7 +320,7 @@ function selectedLines(terminal: Terminal, selection: string, agent: Agent) {
   for (let y = range?.start.y ?? 0; range && y <= range.end.y; y++) {
     const row = terminal.buffer.active.getLine(y);
     const from = y === range.start.y ? range.start.x : 0;
-    const drawn = row?.translateToString(true) ?? "";
+    const drawn = row?.translateToString(true).trimEnd() ?? "";
     const indent = QUOTE.exec(drawn)?.[0].length ?? drawn.length - drawn.trimStart().length;
     const line: Line = {
       y,
@@ -364,6 +364,7 @@ function selectedLines(terminal: Terminal, selection: string, agent: Agent) {
     if (previous && row?.isWrapped) {
       read += line.text;
       previous.text += line.text;
+      previous.drawn += drawn;
       previous.styles.push(...line.styles);
       previous.end = line.end;
       continue;
@@ -410,10 +411,11 @@ function selectedLines(terminal: Terminal, selection: string, agent: Agent) {
       lines.push(line);
       continue;
     }
-    const space = continuation(previous.text, line.drawn, terminal.cols, previous.end)?.space ?? " ";
+    const space = continuation(previous.drawn, line.drawn, terminal.cols, previous.end)?.space ?? " ";
     const nextStyles = line.styles.slice(line.cut);
     const joinStyle = (previous.styles[previous.styles.length - 1] ?? 0) & (nextStyles[0] ?? 0);
     previous.text += space + body;
+    previous.drawn += space + line.drawn.slice(line.indent);
     previous.styles.push(...(space ? [joinStyle] : []), ...nextStyles);
     previous.end = line.end;
   }

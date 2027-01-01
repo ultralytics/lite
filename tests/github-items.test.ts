@@ -429,6 +429,7 @@ describe("renderedOutput", () => {
         "  expand=1&title=release",
         "",
         "  https://github.com/ultralytics/lite/issues?state=open&label=bug&",
+        "  assignee=octocat&milestone=release&sort=updated&direction=desc&",
         "  p=1",
       ]),
     ).toBe(
@@ -441,7 +442,7 @@ describe("renderedOutput", () => {
         "",
         "  https://github.com/ultralytics/lite/compare/v0.1.39...v0.1.40?expand=1&title=release",
         "",
-        "  https://github.com/ultralytics/lite/issues?state=open&label=bug&p=1",
+        "  https://github.com/ultralytics/lite/issues?state=open&label=bug&assignee=octocat&milestone=release&sort=updated&direction=desc&p=1",
       ].join("\n"),
     );
     expect(
