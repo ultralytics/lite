@@ -105,9 +105,9 @@ test("wrapped OSC 8 hyperlinks span every row they wrap across without merging s
     await write(
       terminal,
       [
-        // Antigravity/Claude: shared id with 3-col margin and a 1-char trailing row
-        `  ${osc(u1, "https://github.com/ultralytics/lite", "a1")}`,
-        `  ${osc(u1, "/pull/362/files#diff-0123456789abcd", "a1")}`,
+        // Antigravity/Claude: shared id with 3-col margin, trailing space padding, and a 1-char trailing row
+        `  ${osc(u1, "https://github.com/ultralytics/lite", "a1")}   `,
+        `  ${osc(u1, "/pull/362/files#diff-0123456789abcd", "a1")}   `,
         `  ${osc(u1, "e", "a1")}`,
         // Codex/Antigravity blockquote: reopened OSC 8 (different urlId, same URI) across gutter
         `  ${osc(u2, "https://github.com/ultralytics/lite/")}`,
@@ -140,6 +140,26 @@ test("wrapped OSC 8 hyperlinks span every row they wrap across without merging s
     expect(linksAt(5)).toEqual(expectedU2);
     expect(linksAt(6)).toEqual([{ text: u3, range: { start: { x: 3, y: 6 }, end: { x: 27, y: 6 } } }]);
     expect(linksAt(7)).toEqual([{ text: u3, range: { start: { x: 3, y: 7 }, end: { x: 27, y: 7 } } }]);
+  } finally {
+    terminal.dispose();
+  }
+});
+
+test("rich copy drops blockquote gutters when rejoining a wrapped Claude URL", async () => {
+  const terminal = new Terminal({ cols: 70 });
+  try {
+    terminal.open(document.createElement("div"));
+    await write(
+      terminal,
+      ["  ▎ Quote: https://github.com/ultralytics/lite/blob/main/src/component", "  ▎ s/ui/button.tsx#L10-L20"].join(
+        "\r\n",
+      ),
+    );
+    terminal.selectLines(0, 1);
+    const copy = terminalSelection(terminal, "claude");
+    const url = "https://github.com/ultralytics/lite/blob/main/src/components/ui/button.tsx#L10-L20";
+    expect(copy.text).toBe(`▎ Quote: ${url}`);
+    expect(copy.html).toContain(`<a href="${url}">${url}</a>`);
   } finally {
     terminal.dispose();
   }
