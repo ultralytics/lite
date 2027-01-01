@@ -215,11 +215,13 @@ export function continuation(previous: string, row: string, cols: number, end = 
   const path = /[/\\]/.test(tail);
   // A pane can cut a path or URL at the edge or at its last fitting separator. A new URL starts its own token.
   const query = (path || /\w=\S*&/.test(tail)) && (/[&=#]$/.test(tail) || (tail.endsWith("?") && /[=&]/.test(word)));
-  const component = query || (path && /[-/\\]$/.test(tail)) ? (word.match(/^[^/\\-]+[-/\\]?/)?.[0].length ?? 0) : 0;
+  const hyphen = /\w-$/.test(tail) && /^\w/.test(word);
+  const component =
+    query || hyphen || (path && /[-/\\]$/.test(tail)) ? (word.match(/^[^/\\-]+[-/\\]?/)?.[0].length ?? 0) : 0;
   if (
     !/^(?:https?|file):\/\//i.test(word) &&
     ((end >= cols - margin && (tail.length + word.length > width - margin || (path && /[/\\]|\.\w|:\d/.test(word)))) ||
-      (component && end + component > cols - (query ? margin : 0)))
+      (component && end + component > cols - (query || hyphen ? margin : 0)))
   )
     return { from, space: "" };
   if (end + word.length > cols - 3 && word.length < width) return { from, space: " " };

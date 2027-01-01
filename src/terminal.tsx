@@ -143,6 +143,15 @@ type OscCore = {
   _oscLinkService?: { getLinkData(id: number): { uri: string } | undefined };
 };
 
+function oscIdAt(
+  line: IBufferLine | undefined,
+  x: number,
+  cell: ReturnType<Terminal["buffer"]["active"]["getNullCell"]>,
+) {
+  const loaded = line?.getCell(x, cell) as OscCell | undefined;
+  return loaded?.hasExtendedAttrs?.() ? (loaded.extended?.urlId ?? 0) : 0;
+}
+
 // Read the same logical link from any of its rows, whether xterm or the program drew the wrap.
 export function terminalLinks(
   terminal: Terminal,
@@ -153,10 +162,7 @@ export function terminalLinks(
   const buffer = terminal.buffer.active;
   const cell = buffer.getNullCell();
   const osc = (terminal as unknown as { _core?: OscCore })._core?._oscLinkService;
-  const oscId = (line: IBufferLine | undefined, x: number) => {
-    const loaded = line?.getCell(x, cell) as OscCell | undefined;
-    return loaded?.hasExtendedAttrs?.() ? (loaded.extended?.urlId ?? 0) : 0;
-  };
+  const oscId = (line: IBufferLine | undefined, x: number) => oscIdAt(line, x, cell);
   // Wrap decisions use columns. A wide glyph occupies two, and a combining sequence occupies one.
   const layout = (row: number) => {
     const line = buffer.getLine(row);
@@ -305,62 +311,87 @@ const GUTTER: Partial<Record<Agent, RegExp>> = {
   codex: /^(?:• | {2})/,
   gemini: /^(?:✦ | {2})/,
 };
-const LIST_ITEM = /^( *)(?:[-*•●◦▪‣]|(\d{1,3})[.)]) +(.*)$/;
+const LIST_ITEM = /^( *)(?:([-*•●◦▪‣])|(\d{1,3})[.)]) +(.*)$/;
 // Where a row's wrapped continuation starts: under its text, past any marker before it.
-const CONTINUATION = /^ *(?:(?:[-*•●◦▪‣⏺✦❯›>▎⎿]|\d{1,3}[.)]) +)*/;
+const CONTINUATION = /^ *(?:(?:[-*•●◦▪‣⏺✦❯›>▎│⎿]|\d{1,3}[.)]) +)*/;
+const QUOTE_LINE = /^ *(?:>|▎|│)(?: (.*)|$)/;
 const HEADING = /^#{1,6} /;
-const TABLE = /[─━│┃┌┐└┘├┤┬┴┼]/;
-// Each style's HTML tag and the Markdown that marks it.
+const TABLE = /[━┌┐└┘├┤┬┴┼]/;
+const SLACK_LINK = /<(https?:\/\/[^|>\s]+)\|([^>]+)>/g;
+const HTML_LINK = new RegExp(`${SLACK_LINK.source}|${LINK.source}`, "gi");
+// Each style's HTML tag and the Markdown that marks it (code is innermost).
 const STYLES = [
+  ["code", "`"],
   ["strong", "**"],
   ["em", "*"],
   ["del", "~~"],
 ];
 
-// A selected row as the CLI drew it: each character's style, the column the row ends at, the column its wrapped
-// continuation starts at, its indentation, its content offset in `text`, its drawn text even where unselected, the
-// columns its first word spans, and whether it belongs to a table.
+// A selected row as the CLI drew it: each character's style and OSC 8 target, the column the row ends at,
+// its continuation and indent columns, its content offset in `text`, its drawn text even where unselected,
+// its first word width, and whether it belongs to a table or fenced code block.
 type Line = {
   y: number;
   text: string;
   drawn: string;
   styles: number[];
+  links: string[];
   end: number;
   lead: number;
   indent: number;
   cut: number;
   word: number;
   table: boolean;
+  code: boolean;
+  codeToken: boolean;
 };
+
+type RichSpan = { text: string; styles: number[]; links: string[] };
 
 function escapeHtml(text: string) {
   return text.replace(/[&<>"]/g, (character) => `&#${character.charCodeAt(0)};`);
 }
 
-// Each run of one style, marked by wrap around its words while leading and trailing spaces stay outside.
-function styledRuns(text: string, styles: number[], wrap: (body: string, style: number) => string) {
+// Each run of one style and link target, wrapped around its words while leading and trailing spaces stay outside.
+function styledRuns(
+  text: string,
+  styles: number[],
+  links: string[] | undefined,
+  wrap: (body: string, style: number, uri: string) => string,
+) {
   let out = "";
   for (let start = 0, end = 1; start < text.length; start = end++) {
-    while (end < text.length && styles[end] === styles[start]) end++;
+    while (end < text.length && styles[end] === styles[start] && (links?.[end] ?? "") === (links?.[start] ?? "")) end++;
     const segment = text.slice(start, end);
     const trimmed = segment.trimStart();
     const body = trimmed.trimEnd();
+    const rawUri = links?.[start] ?? "";
+    // Emit an aliased OSC 8 target only when the URL is not already printed verbatim or immediately after.
+    const uri =
+      rawUri && !LINK.test(body) && !text.slice(end).trimStart().replace(/^\(/, "").startsWith(rawUri) ? rawUri : "";
     out +=
       segment.slice(0, segment.length - trimmed.length) +
-      (body && wrap(body, styles[start])) +
+      (body && wrap(body, styles[start], uri)) +
       trimmed.slice(body.length);
   }
   return out;
 }
 
-function inlineHtml(text: string, styles: number[]) {
-  const html = styledRuns(text, styles, (body, style) => {
-    let run = body
-      .split(LINK)
-      .map((part, index) => (index % 2 ? `<a href="${escapeHtml(part)}">${escapeHtml(part)}</a>` : escapeHtml(part)))
-      .join("");
+function inlineHtml(text: string, styles: number[], links?: string[]) {
+  const html = styledRuns(text, styles, links, (body, style, uri) => {
+    let run = "";
+    if (style & 1) run = escapeHtml(body);
+    else {
+      let at = 0;
+      for (const m of body.matchAll(HTML_LINK)) {
+        run += escapeHtml(body.slice(at, m.index));
+        run += `<a href="${escapeHtml(m[1] ?? m[0])}">${escapeHtml(m[2] ?? m[0])}</a>`;
+        at = m.index + m[0].length;
+      }
+      run += escapeHtml(body.slice(at));
+    }
     for (const [bit, [tag]] of STYLES.entries()) if (style & (1 << bit)) run = `<${tag}>${run}</${tag}>`;
-    return run;
+    return uri ? `<a href="${escapeHtml(uri)}">${run}</a>` : run;
   });
   // HTML collapses a run of spaces, so all but the last are kept as non-breaking ones.
   return html.replace(/ (?= )/g, "&nbsp;");
@@ -368,13 +399,20 @@ function inlineHtml(text: string, styles: number[]) {
 
 // Slack pastes plain text that looks like Markdown, such as a list, as Markdown and ignores the HTML, so the
 // text carries the same emphasis. Codex already marks its styled headings with #.
-function inlineMarkdown(text: string, styles: number[]) {
+function inlineMarkdown(text: string, styles: number[], links?: string[]) {
   const head = text.trimStart();
   const marker = HEADING.exec(head)?.[0].length;
-  if (marker && styles[text.length - head.length + marker]) return text;
-  return styledRuns(text, styles, (body, style) => {
-    for (const [bit, [, mark]] of STYLES.entries()) if (body && style & (1 << bit)) body = mark + body + mark;
-    return body;
+  if (marker && styles[text.length - head.length + marker] & 2) return text;
+  return styledRuns(text, styles, links, (body, style, uri) => {
+    if (!(style & 1)) body = body.replace(SLACK_LINK, "[$2]($1)");
+    for (const [bit, [, mark]] of STYLES.entries()) {
+      if (!(body && style & (1 << bit))) continue;
+      if (bit === 0) {
+        const fence = body.includes("`") ? "``" : "`";
+        body = `${fence}${body.startsWith("`") || body.endsWith("`") ? ` ${body} ` : body}${fence}`;
+      } else body = mark + body + mark;
+    }
+    return uri ? `[${body}](${uri})` : body;
   });
 }
 
@@ -382,10 +420,13 @@ function inlineMarkdown(text: string, styles: number[]) {
 // row rejoins the one above it when that row had no room left for the row's first word.
 function selectedLines(terminal: Terminal, selection: string, agent: Agent) {
   const range = terminal.getSelectionPosition();
+  const buffer = terminal.buffer.active;
+  const scratch = buffer.getNullCell();
+  const osc = (terminal as unknown as { _core?: OscCore })._core?._oscLinkService;
   const rows: Line[] = [];
   let read = "";
   for (let y = range?.start.y ?? 0; range && y <= range.end.y; y++) {
-    const row = terminal.buffer.active.getLine(y);
+    const row = buffer.getLine(y);
     const from = y === range.start.y ? range.start.x : 0;
     const drawn = row?.translateToString(true).trimEnd() ?? "";
     const indent = CONTINUATION_GUTTER.exec(drawn)?.[0].length ?? 0;
@@ -394,13 +435,21 @@ function selectedLines(terminal: Terminal, selection: string, agent: Agent) {
       text: "",
       drawn,
       styles: [],
+      links: [],
       end: from,
       lead: CONTINUATION.exec(drawn)?.[0].length ?? 0,
       indent,
       cut: indent,
       word: 0,
       table: false,
+      code: false,
+      codeToken: false,
     };
+    // Codex styles every cell in a blockquote with a single foreground color; exclude it from inline code.
+    const quoteMarkerX = /^(?:• | +)>(?: |$)/.test(drawn) ? drawn.indexOf(">") : -1;
+    const quoteCell = quoteMarkerX >= 0 ? row?.getCell(quoteMarkerX) : undefined;
+    const quoteFg = quoteCell && quoteCell.getFgColorMode() >> 24 === 2 ? quoteCell.getFgColor() : -1;
+    const claudeQuote = agent === "claude" && /^ *(?:⏺ )?▎(?: |$)/.test(drawn);
     // The columns the row's first word spans, which wide characters make wider than its length.
     let word = -1;
     let gap = -1;
@@ -408,7 +457,8 @@ function selectedLines(terminal: Terminal, selection: string, agent: Agent) {
     for (let x = 0; x < terminal.cols; x++) {
       const cell = row?.getCell(x);
       if (!cell?.getWidth()) continue;
-      const chars = cell.getChars() || " ";
+      const rawChars = cell.getChars();
+      const chars = rawChars || " ";
       const normalized = chars === "\u00a0" ? " " : chars;
       if (normalized !== " ") {
         line.end = x + cell.getWidth();
@@ -416,15 +466,40 @@ function selectedLines(terminal: Terminal, selection: string, agent: Agent) {
       } else if (word >= 0 && gap < 0) gap = x;
       if (x < from || x >= (y === range.end.y ? range.end.x : terminal.cols)) continue;
       line.text += normalized;
+      const urlId = osc ? oscIdAt(row, x, scratch) : 0;
+      const uri = urlId ? (osc?.getLinkData(urlId)?.uri ?? "") : "";
+      const fgMode = cell.getFgColorMode() >> 24;
+      const fg = cell.getFgColor();
+      const hasBg = cell.getBgColorMode() !== 0;
+      const unstyled = !cell.isBold() && !cell.isItalic() && !cell.isStrikethrough() && !cell.isDim() && !uri && !hasBg;
+      const inlineCode = unstyled && (agent === "gemini" ? fgMode === 1 : fgMode === 2 && fg < 231 && fg !== quoteFg);
+      if (
+        normalized !== " " &&
+        !hasBg &&
+        ((agent === "claude" && unstyled && fgMode === 1) ||
+          (agent === "gemini" && fgMode === 2) ||
+          (agent === "codex" && fgMode === 3))
+      )
+        line.codeToken = true;
       // Claude moves the cursor over a gap instead of drawing it, so a gap takes the style before it.
+      const prevStyle = line.styles[line.styles.length - 1] ?? 0;
       const style =
         normalized === " "
-          ? (line.styles[line.styles.length - 1] ?? 0)
-          : (cell.isBold() ? 1 : 0) | (cell.isItalic() ? 2 : 0) | (cell.isStrikethrough() ? 4 : 0);
-      for (let unit = 0; unit < normalized.length; unit++) line.styles.push(style);
+          ? rawChars
+            ? (prevStyle & ~1) | (inlineCode ? 1 : 0)
+            : prevStyle
+          : (inlineCode ? 1 : 0) |
+            (cell.isBold() ? 2 : 0) |
+            (cell.isItalic() && !claudeQuote ? 4 : 0) |
+            (cell.isStrikethrough() ? 8 : 0);
+      for (let unit = 0; unit < normalized.length; unit++) {
+        line.styles.push(style);
+        line.links.push(uri);
+      }
     }
     line.text = line.text.trimEnd();
     line.styles.length = line.text.length;
+    line.links.length = line.text.length;
     line.word = word < 0 ? 0 : (gap < 0 ? line.end : gap) - word;
     const previous = rows[rows.length - 1];
     // A row the terminal wrapped itself continues the one above it exactly.
@@ -433,6 +508,8 @@ function selectedLines(terminal: Terminal, selection: string, agent: Agent) {
       previous.text += line.text;
       previous.drawn += drawn;
       previous.styles.push(...line.styles);
+      previous.links.push(...line.links);
+      previous.codeToken ||= line.codeToken;
       previous.end = line.end;
       continue;
     }
@@ -440,6 +517,7 @@ function selectedLines(terminal: Terminal, selection: string, agent: Agent) {
     if (from === 0 && (GUTTER[agent] ?? /^ {2}/).test(line.text)) {
       line.text = line.text.slice(2);
       line.styles = line.styles.slice(2);
+      line.links = line.links.slice(2);
       line.cut = Math.max(0, line.cut - 2);
     }
     rows.push(line);
@@ -447,30 +525,43 @@ function selectedLines(terminal: Terminal, selection: string, agent: Agent) {
   // A column selection reads differently, and xterm's own copy keeps its shape. xterm keeps the spaces a
   // CLI drew at the end of a row, so trailing space is not compared.
   if (read !== selection.replace(/\u00a0/g, " ").replace(/[^\S\n]+$/gm, "")) return [];
-  // A table is every row of its run indented at least as far as its borders, including Codex's rows that
-  // draw none, while a list item that introduces a nested table sits to its left.
+  // Classify contiguous blocks as tables or fenced code blocks before joining wrapped prose rows.
   const indentOf = (row: Line) => row.text.length - row.text.trimStart().length;
   for (let start = 0, end = 0; end <= rows.length; end++)
     if (end === rows.length || !rows[end].text) {
       const block = rows.slice(start, end);
       const border = Math.min(...block.filter((row) => TABLE.test(row.text)).map(indentOf));
       for (const row of block) row.table = indentOf(row) >= border;
+      if (
+        block.length &&
+        border === Infinity &&
+        block.some((row) => row.codeToken) &&
+        block.every(
+          (row) =>
+            !LIST_ITEM.test(row.text) && !QUOTE_LINE.test(row.text) && (agent !== "gemini" || indentOf(row) >= 2),
+        )
+      )
+        for (const row of block) row.code = true;
       start = end + 1;
     }
   const lines: Line[] = [];
   for (const line of rows) {
     const previous = lines[lines.length - 1];
     const body = line.text.slice(line.cut);
+    const matchesIndent =
+      line.indent === previous?.lead || (previous && LIST_ITEM.test(previous.text) && line.indent === previous.indent);
     if (
       !previous?.text ||
       !previous.word ||
       !body ||
       line.table ||
       previous.table ||
+      line.code ||
+      previous.code ||
       // Two Markdown rows can meet at the right margin even when neither wraps.
       (previous.text.endsWith("|") && body.startsWith("|")) ||
       LIST_ITEM.test(body) ||
-      line.indent !== previous.lead ||
+      !matchesIndent ||
       // Codex, Claude, and Antigravity wrap 1–3 columns short of the edge, so a word that would barely fit
       // still marks a wrap.
       previous.end + 1 + line.word < terminal.cols - 2
@@ -480,69 +571,127 @@ function selectedLines(terminal: Terminal, selection: string, agent: Agent) {
     }
     const space = continuation(previous.drawn, line.drawn, terminal.cols, previous.end)?.space ?? " ";
     const nextStyles = line.styles.slice(line.cut);
+    const nextLinks = line.links.slice(line.cut);
     const joinStyle = (previous.styles[previous.styles.length - 1] ?? 0) & (nextStyles[0] ?? 0);
+    const joinLink =
+      previous.links[previous.links.length - 1] && previous.links[previous.links.length - 1] === nextLinks[0]
+        ? nextLinks[0]
+        : "";
     previous.text += space + body;
     previous.drawn += space + line.drawn.slice(line.indent);
     previous.styles.push(...(space ? [joinStyle] : []), ...nextStyles);
+    previous.links.push(...(space ? [joinLink] : []), ...nextLinks);
     previous.end = line.end;
   }
   return lines;
 }
 
-// Codex draws a heavy rule under the header and matching light rules between logical rows.
-// Read their spans in terminal columns so wide characters and empty cells keep their places.
-function codexTable(terminal: Terminal, grid: Line[]) {
-  const header = grid.findIndex(({ text }) => /^ *━{3,}(?: +━{3,})+$/.test(text));
-  const range = terminal.getSelectionPosition();
-  if (!range || header < 1 || header === grid.length - 1) return;
-  const { text, end } = grid[header];
-  const divider = text.replace(/━/g, "─");
-  const columns = Array.from(text.matchAll(/━+/g), ({ index, 0: rule }) => ({
-    start: end - text.length + index,
-    width: rule.length,
-  }));
-  const newRow = () => columns.map(() => ({ text: "", styles: [] as number[] }));
-  const rows = [newRow()];
-  for (const line of grid) {
-    if (line === grid[header] || line.text === divider) {
-      if (line !== grid[grid.length - 1]) rows.push(newRow());
-      continue;
-    }
-    const source = terminal.buffer.active.getLine(line.y);
-    if (!source) return;
-    const from = line.y === range.start.y ? range.start.x : 0;
-    const to = line.y === range.end.y ? range.end.x : terminal.cols;
-    const row = rows[rows.length - 1];
-    let offset = 0;
-    for (const [i, { start, width }] of columns.entries()) {
-      const part = source.translateToString(false, Math.max(start, from), Math.min(start + width, to)).trim();
-      if (!part) continue;
-      // A clipped grid or adjoining prose may not fit the rules. Never discard selected text.
-      const at = line.text.indexOf(part, offset);
-      if (at < 0 || line.text.slice(offset, at).trim()) return;
-      offset = at + part.length;
-      const cell = row[i];
-      const space = cell.text ? (continuation(cell.text, part, width)?.space ?? " ") : "";
-      const partStyles = line.styles.slice(at, offset);
-      cell.text += space + part;
-      if (space) cell.styles.push((cell.styles[cell.styles.length - 1] ?? 0) & (partStyles[0] ?? 0));
-      cell.styles.push(...partStyles);
-    }
-    if (line.text.slice(offset).trim()) return;
-  }
+function formatTable(rows: RichSpan[][]) {
   const markdown = rows.map((row, i) => {
-    const cells = row.map(({ text, styles }) => (i ? inlineMarkdown(text, styles) : text).replace(/[\\|]/g, "\\$&"));
+    const cells = row.map(({ text, styles, links }) =>
+      (i ? inlineMarkdown(text, styles, links) : text).replace(/[\\|]/g, "\\$&"),
+    );
     return `| ${cells.join(" | ")} |`;
   });
-  markdown.splice(1, 0, `|${" --- |".repeat(columns.length)}`);
+  markdown.splice(1, 0, `|${" --- |".repeat(rows[0].length)}`);
   const html = rows.map((row, i) => {
     const tag = i ? "td" : "th";
-    return `<tr>${row.map(({ text, styles }) => `<${tag}>${inlineHtml(text, styles)}</${tag}>`).join("")}</tr>`;
+    return `<tr>${row.map(({ text, styles, links }) => `<${tag}>${inlineHtml(text, styles, links)}</${tag}>`).join("")}</tr>`;
   });
   return { text: markdown.join("\n"), html: `<table>${html.join("")}</table>\n` };
 }
 
-// Paragraphs, nested lists, tables and links in the HTML that Slack and other rich editors paste.
+function appendTableCell(cell: RichSpan, line: Line, start: number, end: number, width: number) {
+  const part = line.text.slice(start, end);
+  const space = cell.text ? (continuation(cell.text, part, width)?.space ?? " ") : "";
+  const partStyles = line.styles.slice(start, end);
+  const partLinks = line.links.slice(start, end);
+  cell.text += space + part;
+  if (space) {
+    cell.styles.push((cell.styles[cell.styles.length - 1] ?? 0) & (partStyles[0] ?? 0));
+    cell.links.push("");
+  }
+  cell.styles.push(...partStyles);
+  cell.links.push(...partLinks);
+}
+
+// Reconstruct Markdown and HTML tables from Codex (`━━━`), Claude (`┌─┬─┐`), and Antigravity (`───┼───`) grids.
+function parsedTable(terminal: Terminal, agent: Agent, grid: Line[]) {
+  if (agent === "codex") {
+    const header = grid.findIndex(({ text }) => /^ *━{3,}(?: +━{3,})+$/.test(text));
+    const range = terminal.getSelectionPosition();
+    if (!range || header < 1 || header === grid.length - 1) return;
+    const { text, end } = grid[header];
+    const divider = text.replace(/━/g, "─");
+    const columns = Array.from(text.matchAll(/━+/g), ({ index, 0: rule }) => ({
+      start: end - text.length + index,
+      width: rule.length,
+    }));
+    const newRow = (): RichSpan[] => columns.map(() => ({ text: "", styles: [], links: [] }));
+    const rows = [newRow()];
+    for (const line of grid) {
+      if (line === grid[header] || line.text === divider) {
+        if (line !== grid[grid.length - 1]) rows.push(newRow());
+        continue;
+      }
+      const source = terminal.buffer.active.getLine(line.y);
+      if (!source) return;
+      const from = line.y === range.start.y ? range.start.x : 0;
+      const to = line.y === range.end.y ? range.end.x : terminal.cols;
+      const row = rows[rows.length - 1];
+      let offset = 0;
+      for (const [i, { start, width }] of columns.entries()) {
+        const part = source.translateToString(false, Math.max(start, from), Math.min(start + width, to)).trim();
+        if (!part) continue;
+        // A clipped grid or adjoining prose may not fit the rules. Never discard selected text.
+        const at = line.text.indexOf(part, offset);
+        if (at < 0 || line.text.slice(offset, at).trim()) return;
+        offset = at + part.length;
+        appendTableCell(row[i], line, at, offset, width);
+      }
+      if (line.text.slice(offset).trim()) return;
+    }
+    return formatTable(rows);
+  }
+  const divider = /^ *[┌├└─┬┼┴┐┤┘]+$/;
+  const splits = grid.filter(({ text }) => divider.test(text) && /[├┼]/.test(text)).length;
+  const sample = grid.find(({ text }) => !divider.test(text))?.text.trim() ?? "";
+  const boxed = sample.startsWith("│") && sample.endsWith("│");
+  const rows: RichSpan[][] = [];
+  let row: RichSpan[] | undefined;
+  let cols = 0;
+  for (const line of grid) {
+    if (divider.test(line.text)) {
+      if (/[├┼]/.test(line.text) && row) {
+        rows.push(row);
+        row = undefined;
+      }
+      continue;
+    }
+    const raw = line.text.split("│");
+    const startIdx = boxed ? 1 : 0;
+    const endIdx = boxed ? raw.length - 1 : raw.length;
+    if (endIdx - startIdx < 2 || (boxed && (raw[0].trim() || raw[raw.length - 1].trim()))) return;
+    if (!cols) cols = endIdx - startIdx;
+    else if (endIdx - startIdx !== cols) return;
+    if (!row || (!boxed && splits <= 1)) {
+      if (row) rows.push(row);
+      row = Array.from({ length: cols }, () => ({ text: "", styles: [], links: [] }));
+    }
+    let pos = boxed ? raw[0].length + 1 : 0;
+    for (let i = 0; i < cols; i++) {
+      const seg = raw[startIdx + i];
+      const lead = seg.length - seg.trimStart().length;
+      const part = seg.trim();
+      if (part) appendTableCell(row[i], line, pos + lead, pos + lead + part.length, seg.length);
+      pos += seg.length + 1;
+    }
+  }
+  if (row) rows.push(row);
+  return rows.length >= 2 ? formatTable(rows) : undefined;
+}
+
+// Paragraphs, nested lists, blockquotes, code blocks, tables and links for Slack and other rich editors.
 export function terminalSelection(terminal: Terminal, agent: Agent): { text: string; html?: string } {
   const text = terminal.getSelection();
   if (!text || agent === "shell") return { text };
@@ -552,66 +701,107 @@ export function terminalSelection(terminal: Terminal, agent: Agent): { text: str
   let paragraph: string[] = [];
   const markdown: string[] = [];
   let grid: Line[] = [];
+  let codeBlock: Line[] = [];
+  let quoteLines: RichSpan[] = [];
   const lists: { indent: number; tag: string }[] = [];
+  const blank = () => {
+    if (markdown.length && markdown[markdown.length - 1] !== "") markdown.push("");
+  };
   const flush = () => {
     if (paragraph.length) html += `<p>${paragraph.join("<br>")}</p>\n`;
     if (grid.length) {
-      const table = agent === "codex" ? codexTable(terminal, grid) : undefined;
-      const text = table?.text ?? grid.map((line) => line.text).join("\n");
-      markdown.push(text);
-      html += table?.html ?? `<pre>${escapeHtml(text)}</pre>\n`;
+      blank();
+      const table = parsedTable(terminal, agent, grid);
+      const body = table?.text ?? grid.map((line) => line.text).join("\n");
+      markdown.push(body);
+      html += table?.html ?? `<pre>${escapeHtml(body)}</pre>\n`;
+    }
+    if (codeBlock.length) {
+      blank();
+      const margin = Math.min(...codeBlock.map((line) => line.text.length - line.text.trimStart().length));
+      const body = codeBlock.map((line) => line.text.slice(margin)).join("\n");
+      const fence = body.includes("```") ? "````" : "```";
+      markdown.push(fence, body, fence);
+      html += `<pre><code>${escapeHtml(body)}</code></pre>\n`;
+    }
+    if (quoteLines.length) {
+      blank();
+      for (const q of quoteLines) markdown.push(q.text ? `> ${inlineMarkdown(q.text, q.styles, q.links)}` : ">");
+      html += `<blockquote>${quoteLines.map((q) => inlineHtml(q.text, q.styles, q.links)).join("<br>")}</blockquote>\n`;
     }
     paragraph = [];
     grid = [];
+    codeBlock = [];
+    quoteLines = [];
   };
   const close = (indent: number) => {
     for (let list = lists[lists.length - 1]; list && list.indent > indent; list = lists[lists.length - 1])
       html += `</li></${lists.pop()?.tag}>${lists.length ? "" : "\n"}`;
   };
   for (const line of lines) {
-    const { text, styles, table } = line;
+    const { text, styles, links, table, code } = line;
     const indent = text.length - text.trimStart().length;
     if (table) {
       close(indent - 1);
-      if (paragraph.length) flush();
+      if (paragraph.length || codeBlock.length || quoteLines.length) flush();
       grid.push(line);
       continue;
     }
-    if (grid.length) flush();
+    if (code) {
+      close(-1);
+      if (paragraph.length || grid.length || quoteLines.length) flush();
+      codeBlock.push(line);
+      continue;
+    }
+    const quote = QUOTE_LINE.exec(text);
+    if (quote) {
+      close(-1);
+      if (paragraph.length || grid.length || codeBlock.length) flush();
+      const content = quote[1] ?? "";
+      const offset = text.length - content.length;
+      quoteLines.push({ text: content, styles: styles.slice(offset), links: links.slice(offset) });
+      continue;
+    }
+    const hadBlock = grid.length > 0 || codeBlock.length > 0 || quoteLines.length > 0;
+    if (hadBlock) flush();
     const item = LIST_ITEM.exec(text);
     if (item) {
       // A blank line before a list keeps Slack's Markdown paste parser from merging the first bullet into
       // the preceding paragraph; normalizing bullet glyphs and nesting keeps all harnesses consistent.
-      if (!lists.length && markdown.length && markdown[markdown.length - 1] !== "") markdown.push("");
-      const itemStyles = styles.slice(text.length - item[3].length);
+      if (!lists.length) blank();
+      const depth = item[1].length + (item[2] === "◦" ? 2 : item[2] === "▪" || item[2] === "‣" ? 4 : 0);
+      const offset = text.length - item[4].length;
+      const itemStyles = styles.slice(offset);
+      const itemLinks = links.slice(offset);
       flush();
-      close(item[1].length);
-      const tag = item[2] ? "ol" : "ul";
+      close(depth);
+      const tag = item[3] ? "ol" : "ul";
       const list = lists[lists.length - 1];
-      if (list?.indent === item[1].length && list.tag === tag) html += "</li><li>";
+      if (list?.indent === depth && list.tag === tag) html += "</li><li>";
       else {
-        if (list?.indent === item[1].length) html += `</li></${lists.pop()?.tag}>`;
-        html += `${item[2] ? (item[2] === "1" ? "<ol>" : `<ol start="${item[2]}">`) : "<ul>"}<li>`;
-        lists.push({ indent: item[1].length, tag });
+        if (list?.indent === depth) html += `</li></${lists.pop()?.tag}>`;
+        html += `${item[3] ? (item[3] === "1" ? "<ol>" : `<ol start="${item[3]}">`) : "<ul>"}<li>`;
+        lists.push({ indent: depth, tag });
       }
       const prefix = "  ".repeat(lists.length - 1);
-      markdown.push(`${prefix}${item[2] ? `${item[2]}. ` : "- "}${inlineMarkdown(item[3], itemStyles)}`);
-      html += inlineHtml(item[3], itemStyles);
+      markdown.push(`${prefix}${item[3] ? `${item[3]}. ` : "- "}${inlineMarkdown(item[4], itemStyles, itemLinks)}`);
+      html += inlineHtml(item[4], itemStyles, itemLinks);
     } else if (!text) {
       markdown.push("");
       flush();
     } else {
       const wasInList = lists.length > 0;
       close(indent - 1);
-      if (wasInList && !lists.length && markdown.length && markdown[markdown.length - 1] !== "") markdown.push("");
-      markdown.push(inlineMarkdown(text, styles));
-      if (lists.length) html += `<br>${inlineHtml(text.slice(indent), styles.slice(indent))}`;
+      if ((wasInList && !lists.length) || hadBlock) blank();
+      markdown.push(inlineMarkdown(text, styles, links));
+      if (lists.length) html += `<br>${inlineHtml(text.slice(indent), styles.slice(indent), links.slice(indent))}`;
       else {
         // Codex draws a heading bold behind its # markers; a comment in code is not bold.
         const marker = HEADING.exec(text.slice(indent))?.[0].length ?? 0;
-        const heading = styles[indent + marker] & 1 ? marker : 0;
+        const heading = styles[indent + marker] & 2 ? marker : 0;
         paragraph.push(
-          "&nbsp;".repeat(indent) + inlineHtml(text.slice(indent + heading), styles.slice(indent + heading)),
+          "&nbsp;".repeat(indent) +
+            inlineHtml(text.slice(indent + heading), styles.slice(indent + heading), links.slice(indent + heading)),
         );
       }
     }

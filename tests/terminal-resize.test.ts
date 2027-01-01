@@ -127,28 +127,127 @@ test("wrapped OSC 8 links span all rows without merging separate links", async (
   }
 });
 
-test("rich copy drops blockquote gutters when rejoining wrapped URLs", async () => {
-  const terminal = new Terminal({ cols: 70 });
+test("rich copy formats Slack Markdown and HTML across Claude, Gemini, and Codex", async () => {
+  const terminal = new Terminal({ cols: 70, allowProposedApi: true });
   try {
     terminal.open(document.createElement("div"));
+    const url = "https://github.com/ultralytics/lite/blob/main/src/components/ui/button.tsx#L10-L20";
+    // Claude: inline code, dim+italic wrapped blockquote URL + empty gutter, box table, highlighted code block
     await write(
       terminal,
       [
-        "  ▎",
-        "  ▎ Quote: https://github.com/ultralytics/lite/blob/main/src/component",
-        "  ▎ s/ui/button.tsx#L10-L20",
-        "  ▎",
-        "  > Quote: https://github.com/ultralytics/lite/blob/main/src/component",
-        "  > s/ui/button.tsx#L10-L20",
+        "⏺ Run \x1b[38;5;153mbun run check\x1b[0m before merging.",
+        "",
+        "  \x1b[2m▎\x1b[0m",
+        "  \x1b[2m▎ \x1b[22;3mQuote: https://github.com/ultralytics/lite/blob/main/src/component\x1b[0m",
+        "  \x1b[2m▎ \x1b[22;3ms/ui/button.tsx#L10-L20\x1b[0m",
+        "  \x1b[2m▎\x1b[0m",
+        "",
+        "  ┌────────┬─────────┐",
+        "  │ Suite  │ Status  │",
+        "  ├────────┼─────────┤",
+        "  │ Bun    │ Pass    │",
+        "  └────────┴─────────┘",
+        "",
+        "  bun run check",
+        "  bun \x1b[36mtest\x1b[0m",
       ].join("\r\n"),
     );
-    const url = "https://github.com/ultralytics/lite/blob/main/src/components/ui/button.tsx#L10-L20";
-    terminal.selectLines(0, 3);
-    expect(terminalSelection(terminal, "claude").text).toBe(`▎\n▎ Quote: ${url}\n▎`);
-    terminal.select(61, 1, 36);
+    terminal.selectLines(0, 14);
+    const claude = terminalSelection(terminal, "claude");
+    expect(claude.text).toBe(
+      [
+        "Run `bun run check` before merging.",
+        "",
+        ">",
+        `> Quote: ${url}`,
+        ">",
+        "",
+        "| Suite | Status |",
+        "| --- | --- |",
+        "| Bun | Pass |",
+        "",
+        "```",
+        "bun run check",
+        "bun test",
+        "```",
+      ].join("\n"),
+    );
+    expect(claude.html).toContain("<code>bun run check</code>");
+    expect(claude.html).toContain(`<blockquote><br>Quote: <a href="${url}">${url}</a><br></blockquote>`);
+    expect(claude.html).toContain("<table><tr><th>Suite</th><th>Status</th></tr>");
+    expect(claude.html).toContain("<pre><code>bun run check\nbun test</code></pre>");
+    terminal.select(61, 3, 36);
     expect(terminalSelection(terminal, "claude").text).toBe("components/ui/button.tsx#L10-L20");
-    terminal.selectLines(4, 5);
-    expect(terminalSelection(terminal, "codex").text).toBe(`> Quote: ${url}`);
+
+    // Gemini: wrapped bullet under marker, hyphen wrap, │ blockquote, ───┼─── table, 16-color inline code, indented 256-color code block
+    terminal.reset();
+    await write(
+      terminal,
+      [
+        "  • Check \x1b[94mselectedLines()\x1b[0m so narrow terminal panes keep every rich-",
+        "  copy line intact.",
+        "",
+        "  │ Quoted from Antigravity",
+        "",
+        "   Tool   │ Result",
+        "  ────────┼────────",
+        "   Gemini │ Pass",
+        "",
+        "    \x1b[38;5;252mcargo \x1b[38;5;31mtest\x1b[0m",
+      ].join("\r\n"),
+    );
+    terminal.selectLines(0, 9);
+    expect(terminalSelection(terminal, "gemini").text).toBe(
+      [
+        "- Check `selectedLines()` so narrow terminal panes keep every rich-copy line intact.",
+        "",
+        "> Quoted from Antigravity",
+        "",
+        "| Tool | Result |",
+        "| --- | --- |",
+        "| Gemini | Pass |",
+        "",
+        "```",
+        "cargo test",
+        "```",
+      ].join("\n"),
+    );
+
+    // Codex: nested ◦ sub-bullets, wrapped lavender quote URL, <url|label>, OSC 8 aliased link, RGB code block
+    terminal.reset();
+    await write(
+      terminal,
+      [
+        "• • Parent item",
+        "  ◦ Nested child",
+        "",
+        "  \x1b[38;5;225m> Quote: https://github.com/ultralytics/lite/blob/main/src/component\x1b[0m",
+        "  \x1b[38;5;225m> s/ui/button.tsx#L10-L20\x1b[0m",
+        "",
+        "  See <https://example.com/a|Link A> and \x1b]8;;https://example.com/b\x07Link B\x1b]8;;\x07.",
+        "",
+        "  \x1b[38;2;137;180;250mbun\x1b[0m test",
+      ].join("\r\n"),
+    );
+    terminal.selectLines(0, 8);
+    const codex = terminalSelection(terminal, "codex");
+    expect(codex.text).toBe(
+      [
+        "- Parent item",
+        "  - Nested child",
+        "",
+        `> Quote: ${url}`,
+        "",
+        "See [Link A](https://example.com/a) and [Link B](https://example.com/b).",
+        "",
+        "```",
+        "bun test",
+        "```",
+      ].join("\n"),
+    );
+    expect(codex.html).toContain('<a href="https://example.com/a">Link A</a>');
+    expect(codex.html).toContain('<a href="https://example.com/b">Link B</a>');
   } finally {
     terminal.dispose();
   }
