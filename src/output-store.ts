@@ -191,39 +191,30 @@ export function connectTerminalOutput(sessionId: string, read: () => string) {
 
 // Agent interfaces wrap their own text, so a terminal holds separate lines where a person reads one.
 // A row continues the previous one when the wrapper cut a token too long for a row, or had no room for the
-// row's first word; the continuation drops its indentation and a blockquote or command gutter. Output markers
+// row's first word; the continuation drops its indentation and a command or blockquote gutter. Output markers
 // and table rows begin lines of their own.
-export const CONTINUATION_GUTTER = /^(?:\s+>(?:\s+|$)|\s*(?:[│▎┃](?:\s+|$))?)/;
+const CONTINUATION_GUTTER = /^\s*(?:(?:[│▎]|(?<=\s)>)(?:\s+|$))?/;
 const LINE_START = /^[\u2500-\u257f•⏺❯›⎿]/;
 const BORDER = /[\u2500-\u257f]$/;
 
 export function continuation(previous: string, row: string, cols: number, end = previous.length) {
   const from = CONTINUATION_GUTTER.exec(row)?.[0].length ?? 0;
   const word = row.slice(from).match(/^\S+/)?.[0];
-  if (
-    !previous.replace(CONTINUATION_GUTTER, "") ||
-    !word ||
-    LINE_START.test(word) ||
-    BORDER.test(previous) ||
-    BORDER.test(row.trimEnd())
-  )
-    return;
-  // Indented agent panes (notably Antigravity) wrap up to 3 columns short of the edge.
+  if (end <= from || !word || LINE_START.test(word) || BORDER.test(previous) || BORDER.test(row.trimEnd())) return;
   const width = cols - from;
+  // Antigravity wraps its indented rows up to 3 columns short of the edge.
   const margin = from ? 3 : 1;
   const tail = previous.match(/\S+$/)?.[0] ?? "";
-  const path = /[/\\]/.test(tail);
-  // A pane can cut a path or URL at the edge or at its last fitting separator. A new URL starts its own token.
-  const query = (path || /\w=\S*&/.test(tail)) && (/[&=#]$/.test(tail) || (tail.endsWith("?") && /[=&]/.test(word)));
-  const hyphen = /\w-$/.test(tail) && /^\w/.test(word);
-  const component =
-    query || hyphen || (path && /[-/\\]$/.test(tail)) ? (word.match(/^[^/\\-]+[-/\\]?/)?.[0].length ?? 0) : 0;
+  const path = /[/\\]|\w[&=]/.test(tail);
+  // A pane can cut a path at the edge or at its last fitting separator, and any word at a hyphen. A question mark
+  // may end a sentence instead, other punctuation ends its token, and a new URL starts its own.
+  const cut = /\w-$/.test(tail) || (path && (/[-/\\&=#]$/.test(tail) || (tail.endsWith("?") && word.includes("="))));
+  const component = cut ? (word.match(/^[^/\\-]+[-/\\]?/)?.[0].length ?? 0) : 0;
   if (
+    !/[.,;:!]$/.test(tail) &&
     !/^(?:https?|file):\/\//i.test(word) &&
-    ((end >= cols - margin &&
-      (((path || width >= 30) && tail.length + word.length > width - (from ? margin : 0)) ||
-        (path && /[/\\]|\.\w|:\d/.test(word)))) ||
-      (component && end + component > cols - (query || hyphen ? margin : 0)))
+    ((end >= cols - margin && (tail.length + word.length > width - margin || (path && /[/\\]|\.\w|:\d/.test(word)))) ||
+      (component && end + component > cols - margin))
   )
     return { from, space: "" };
   if (end + word.length > cols - 3 && word.length < width) return { from, space: " " };
