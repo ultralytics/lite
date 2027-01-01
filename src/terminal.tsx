@@ -544,7 +544,7 @@ function selectedLines(terminal: Terminal, selection: string, agent: Agent) {
       continue;
     }
     read += (previous ? "\n" : "") + line.text;
-    if (from === 0 && (GUTTER[agent] ?? /^ {2}/).test(line.text)) {
+    if (stripGutter && line.text.length >= 2) {
       line.text = line.text.slice(2);
       line.styles = line.styles.slice(2);
       line.links = line.links.slice(2);
