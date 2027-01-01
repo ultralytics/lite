@@ -1,7 +1,7 @@
 // Ultralytics 🚀 AGPL-3.0 License - https://ultralytics.com/license
 
 import { expect, test } from "bun:test";
-import { Terminal } from "@xterm/xterm";
+import { type ILink, Terminal } from "@xterm/xterm";
 import { terminalSelection } from "../src/terminal";
 
 const history = Array.from({ length: 100 }, (_, index) => `history ${index}\r\n`).join("");
@@ -89,6 +89,57 @@ test("a narrow Codex table copies wide and wrapped cells into the correct Markdo
     const copy = terminalSelection(terminal, "codex");
     expect(copy.text).toBe("| City | Notes |\n| --- | --- |\n| 東京 | a\\\\b \\| two |\n|  | <three> |");
     expect(copy.html).toContain("<tr><td></td><td>&#60;three&#62;</td></tr>");
+  } finally {
+    terminal.dispose();
+  }
+});
+
+test("wrapped OSC 8 hyperlinks span every row they wrap across without merging separate links", async () => {
+  const terminal = new Terminal({ cols: 40, rows: 20, allowProposedApi: true });
+  try {
+    const osc = (uri: string, label: string, id = "") =>
+      `\x1b]8;${id ? `id=${id}` : ""};${uri}\x07${label}\x1b]8;;\x07`;
+    const u1 = "https://github.com/ultralytics/lite/pull/362/files#diff-0123456789abcdef";
+    const u2 = "https://github.com/ultralytics/lite/blob/main/src/terminal.tsx#L10-L20";
+    const u3 = "https://example.com/short";
+    await write(
+      terminal,
+      [
+        // Antigravity/Claude: shared id with 3-col margin and a 1-char trailing row
+        `  ${osc(u1, "https://github.com/ultralytics/lite", "a1")}`,
+        `  ${osc(u1, "/pull/362/files#diff-0123456789abcd", "a1")}`,
+        `  ${osc(u1, "e", "a1")}`,
+        // Codex/Antigravity blockquote: reopened OSC 8 (different urlId, same URI) across gutter
+        `  ${osc(u2, "https://github.com/ultralytics/lite/")}`,
+        `  │ ${osc(u2, "blob/main/src/terminal.tsx#L10-L20")}`,
+        // Separate consecutive identical links must stay distinct
+        `  ${osc(u3, u3)}`,
+        `  ${osc(u3, u3)}`,
+      ].join("\r\n"),
+    );
+    const provider = (
+      terminal as unknown as {
+        _core: {
+          _linkProviderService: { linkProviders: { provideLinks: (y: number, cb: (l?: ILink[]) => void) => void }[] };
+        };
+      }
+    )._core._linkProviderService.linkProviders[0];
+    const linksAt = (y: number) => {
+      let found: ILink[] = [];
+      provider.provideLinks(y, (links) => {
+        found = links ?? [];
+      });
+      return found.map(({ text, range }) => ({ text, range }));
+    };
+    const expectedU1 = [{ text: u1, range: { start: { x: 3, y: 1 }, end: { x: 3, y: 3 } } }];
+    expect(linksAt(1)).toEqual(expectedU1);
+    expect(linksAt(2)).toEqual(expectedU1);
+    expect(linksAt(3)).toEqual(expectedU1);
+    const expectedU2 = [{ text: u2, range: { start: { x: 3, y: 4 }, end: { x: 38, y: 5 } } }];
+    expect(linksAt(4)).toEqual(expectedU2);
+    expect(linksAt(5)).toEqual(expectedU2);
+    expect(linksAt(6)).toEqual([{ text: u3, range: { start: { x: 3, y: 6 }, end: { x: 27, y: 6 } } }]);
+    expect(linksAt(7)).toEqual([{ text: u3, range: { start: { x: 3, y: 7 }, end: { x: 27, y: 7 } } }]);
   } finally {
     terminal.dispose();
   }

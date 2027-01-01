@@ -401,7 +401,8 @@ function selectedLines(terminal: Terminal, selection: string, agent: Agent) {
       lines.push(line);
       continue;
     }
-    const space = continuation(previous.text, line.text, terminal.cols, previous.end)?.space ?? " ";
+    const space =
+      continuation(previous.text, " ".repeat(line.indent) + head, terminal.cols, previous.end)?.space ?? " ";
     const nextStyles = line.styles.slice(line.text.length - head.length);
     const joinStyle = (previous.styles[previous.styles.length - 1] ?? 0) & (nextStyles[0] ?? 0);
     previous.text += space + head;
@@ -684,14 +685,13 @@ export function TerminalView({
       provideLinks: (y, callback) => callback(terminalLinks(terminal, y, openLink, hoverLink)),
     });
     terminal.open(container);
-    // xterm activates links on the screen, then reports the same click to Codex or Antigravity at the root.
+    // xterm activates links on the screen, then reports the same click to mouse-tracking TUIs at the root.
     const screen = terminal.element?.querySelector<HTMLElement>(".xterm-screen");
     screen?.addEventListener("mousedown", (event) => {
       if (
-        (agentRef.current === "codex" || agentRef.current === "gemini") &&
         terminal.modes.mouseTrackingMode !== "none" &&
         event.button === 0 &&
-        (IS_MAC || !event.shiftKey) &&
+        !(IS_MAC ? event.altKey : event.shiftKey) &&
         screen.classList.contains("xterm-cursor-pointer")
       ) {
         event.preventDefault();
