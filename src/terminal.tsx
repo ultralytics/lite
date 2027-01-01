@@ -398,12 +398,17 @@ function inlineHtml(text: string, styles: number[], links?: string[]) {
   return html.replace(/ (?= )/g, "&nbsp;");
 }
 
+// Codex draws a heading bold behind its # markers; a # comment in code is not bold.
+function headingMarker(text: string, styles: number[]) {
+  const head = text.trimStart();
+  const marker = HEADING.exec(head)?.[0].length ?? 0;
+  return marker && styles[text.length - head.length + marker] & 2 ? marker : 0;
+}
+
 // Slack pastes plain text that looks like Markdown, such as a list, as Markdown and ignores the HTML, so the
 // text carries the same emphasis. Codex already marks its styled headings with #.
 function inlineMarkdown(text: string, styles: number[], links?: string[]) {
-  const head = text.trimStart();
-  const marker = HEADING.exec(head)?.[0].length;
-  if (marker && styles[text.length - head.length + marker] & 2) return text;
+  if (headingMarker(text, styles)) return text;
   return styledRuns(text, styles, links, (body, style, uri) => {
     if (!(style & 1)) body = body.replace(SLACK_LINK, "[$2]($1)");
     for (const [bit, [, mark]] of STYLES.entries()) {
@@ -557,7 +562,7 @@ function selectedLines(terminal: Terminal, selection: string, agent: Agent) {
           (row) =>
             !LIST_ITEM.test(row.text) &&
             !QUOTE_LINE.test(row.text) &&
-            !HEADING.test(row.text.trimStart()) &&
+            !headingMarker(row.text, row.styles) &&
             !row.links.some(Boolean) &&
             !row.styles.some((style) => (agent === "claude" ? style !== 0 : (style & 1) !== 0)) &&
             (agent !== "gemini" || indentOf(row) >= 2),
@@ -682,6 +687,15 @@ function parsedTable(terminal: Terminal, grid: Line[]) {
   const splits = grid.filter(({ text }) => divider.test(text) && /[├┼]/.test(text)).length;
   const sample = grid.find(({ text }) => !divider.test(text))?.text.trim() ?? "";
   const boxed = sample.startsWith("│") && sample.endsWith("│");
+  const widths: number[] = [];
+  for (const line of grid)
+    if (divider.test(line.text))
+      for (const [i, seg] of line.text
+        .trim()
+        .replace(/^[┌├└]|[┐┤┘]$/g, "")
+        .split(/[┬┼┴]/)
+        .entries())
+        widths[i] = Math.max(widths[i] ?? 0, seg.length);
   const rows: TableCell[][] = [];
   let row: TableCell[] | undefined;
   let cols = 0;
@@ -711,9 +725,17 @@ function parsedTable(terminal: Terminal, grid: Line[]) {
     let pos = boxed ? raw[0].length + 1 : 0;
     for (let i = 0; i < cols; i++) {
       const seg = segs[i];
+      widths[i] = Math.max(widths[i] ?? 0, seg.length);
       const lead = seg.length - seg.trimStart().length;
       const part = seg.trim();
-      if (part && row) appendTableCell(row[i], line, pos + lead, pos + lead + part.length, seg.length);
+      if (part && row)
+        appendTableCell(
+          row[i],
+          line,
+          pos + lead,
+          pos + lead + part.length,
+          Math.max(part.length, widths[i] - (boxed ? 2 : 0)),
+        );
       pos += seg.length + 1;
     }
   }
@@ -826,9 +848,7 @@ export function terminalSelection(terminal: Terminal, agent: Agent): { text: str
       markdown.push(inlineMarkdown(text, styles, links));
       if (lists.length) html += `<br>${inlineHtml(text.slice(indent), styles.slice(indent), links.slice(indent))}`;
       else {
-        // Codex draws a heading bold behind its # markers; a comment in code is not bold.
-        const marker = HEADING.exec(text.slice(indent))?.[0].length ?? 0;
-        const heading = styles[indent + marker] & 2 ? marker : 0;
+        const heading = headingMarker(text, styles);
         paragraph.push(
           "&nbsp;".repeat(indent) +
             inlineHtml(text.slice(indent + heading), styles.slice(indent + heading), links.slice(indent + heading)),
