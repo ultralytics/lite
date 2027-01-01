@@ -145,21 +145,36 @@ test("wrapped OSC 8 hyperlinks span every row they wrap across without merging s
   }
 });
 
-test("rich copy drops blockquote gutters when rejoining a wrapped Claude URL", async () => {
+test("rich copy drops blockquote gutters when rejoining wrapped URLs", async () => {
   const terminal = new Terminal({ cols: 70 });
   try {
     terminal.open(document.createElement("div"));
     await write(
       terminal,
-      ["  ▎ Quote: https://github.com/ultralytics/lite/blob/main/src/component", "  ▎ s/ui/button.tsx#L10-L20"].join(
-        "\r\n",
-      ),
+      [
+        "  ▎",
+        "  ▎ Quote: https://github.com/ultralytics/lite/blob/main/src/component",
+        "  ▎ s/ui/button.tsx#L10-L20",
+        "  ▎ Query: https://github.com/ultralytics/lite/issues/new?",
+        "  ▎ expand=1&title=release-notes-with-long-suffix-filling-line-to-edge",
+        "  ▎",
+        "  > Quote: https://github.com/ultralytics/lite/blob/main/src/component",
+        "  > s/ui/button.tsx#L10-L20",
+      ].join("\r\n"),
     );
-    terminal.selectLines(0, 1);
-    const copy = terminalSelection(terminal, "claude");
     const url = "https://github.com/ultralytics/lite/blob/main/src/components/ui/button.tsx#L10-L20";
-    expect(copy.text).toBe(`▎ Quote: ${url}`);
-    expect(copy.html).toContain(`<a href="${url}">${url}</a>`);
+    const queryUrl =
+      "https://github.com/ultralytics/lite/issues/new?expand=1&title=release-notes-with-long-suffix-filling-line-to-edge";
+    terminal.selectLines(0, 5);
+    const claude = terminalSelection(terminal, "claude");
+    expect(claude.text).toBe(["▎", `▎ Quote: ${url}`, `▎ Query: ${queryUrl}`, "▎"].join("\n"));
+    expect(claude.html).toContain(`<a href="${url}">${url}</a>`);
+    const escapedQuery = queryUrl.replace("&", "&#38;");
+    expect(claude.html).toContain(`<a href="${escapedQuery}">${escapedQuery}</a>`);
+    terminal.selectLines(6, 7);
+    const codex = terminalSelection(terminal, "codex");
+    expect(codex.text).toBe(`> Quote: ${url}`);
+    expect(codex.html).toContain(`<a href="${url}">${url}</a>`);
   } finally {
     terminal.dispose();
   }

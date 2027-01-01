@@ -239,7 +239,8 @@ const GUTTER: Partial<Record<Agent, RegExp>> = {
 };
 const LIST_ITEM = /^( *)(?:[-*•●◦▪‣]|(\d{1,3})[.)]) +(.*)$/;
 // Where a row's wrapped continuation starts: under its text, past any marker before it.
-const CONTINUATION = /^ *(?:(?:[-*•●◦▪‣⏺✦❯›>⎿]|\d{1,3}[.)]) +)*/;
+const CONTINUATION = /^ *(?:(?:[-*•●◦▪‣⏺✦❯›>▎⎿]|\d{1,3}[.)]) +)*/;
+const QUOTE = /^(?: +>(?: +|$)| *▎(?: +|$))/;
 const HEADING = /^#{1,6} /;
 const TABLE = /[─━│┃┌┐└┘├┤┬┴┼]/;
 // Each style's HTML tag and the Markdown that marks it.
@@ -250,14 +251,17 @@ const STYLES = [
 ];
 
 // A selected row as the CLI drew it: each character's style, the column the row ends at, the column its wrapped
-// continuation starts at, its indentation, the columns its first word spans, and whether it belongs to a table.
+// continuation starts at, its indentation, its content offset in `text`, the full drawn row, the columns its
+// first word spans, and whether it belongs to a table.
 type Line = {
   y: number;
   text: string;
+  drawn: string;
   styles: number[];
   end: number;
   lead: number;
   indent: number;
+  cut: number;
   word: number;
   table: boolean;
 };
@@ -317,13 +321,16 @@ function selectedLines(terminal: Terminal, selection: string, agent: Agent) {
     const row = terminal.buffer.active.getLine(y);
     const from = y === range.start.y ? range.start.x : 0;
     const drawn = row?.translateToString(true) ?? "";
+    const indent = QUOTE.exec(drawn)?.[0].length ?? drawn.length - drawn.trimStart().length;
     const line: Line = {
       y,
       text: "",
+      drawn,
       styles: [],
       end: from,
       lead: CONTINUATION.exec(drawn)?.[0].length ?? 0,
-      indent: drawn.length - drawn.trimStart().length,
+      indent,
+      cut: indent,
       word: 0,
       table: false,
     };
@@ -338,7 +345,7 @@ function selectedLines(terminal: Terminal, selection: string, agent: Agent) {
       const normalized = chars === "\u00a0" ? " " : chars;
       if (normalized !== " ") {
         line.end = x + cell.getWidth();
-        if (word < 0) word = x;
+        if (x >= line.indent && word < 0) word = x;
       } else if (word >= 0 && gap < 0) gap = x;
       if (x < from || x >= (y === range.end.y ? range.end.x : terminal.cols)) continue;
       line.text += normalized;
@@ -365,6 +372,7 @@ function selectedLines(terminal: Terminal, selection: string, agent: Agent) {
     if (from === 0 && (GUTTER[agent] ?? /^ {2}/).test(line.text)) {
       line.text = line.text.slice(2);
       line.styles = line.styles.slice(2);
+      line.cut = Math.max(0, line.cut - 2);
     }
     rows.push(line);
   }
@@ -384,15 +392,17 @@ function selectedLines(terminal: Terminal, selection: string, agent: Agent) {
   const lines: Line[] = [];
   for (const line of rows) {
     const previous = lines[lines.length - 1];
-    const head = line.text.trimStart();
+    const body = line.text.slice(line.cut);
     if (
       !previous?.text ||
-      !head ||
+      !previous.word ||
+      !body ||
+      !line.word ||
       line.table ||
       previous.table ||
       // Two Markdown rows can meet at the right margin even when neither wraps.
-      (previous.text.endsWith("|") && head.startsWith("|")) ||
-      LIST_ITEM.test(line.text) ||
+      (previous.text.endsWith("|") && body.startsWith("|")) ||
+      LIST_ITEM.test(body) ||
       line.indent !== previous.lead ||
       // Codex, Claude, and Antigravity wrap 1–3 columns short of the edge, so a word that would barely fit
       // still marks a wrap.
@@ -401,13 +411,10 @@ function selectedLines(terminal: Terminal, selection: string, agent: Agent) {
       lines.push(line);
       continue;
     }
-    const row = " ".repeat(line.indent) + head;
-    const join = continuation(previous.text, row, terminal.cols, previous.end);
-    const space = join?.space ?? " ";
-    const cut = Math.max(0, (join?.from ?? line.indent) - line.indent);
-    const nextStyles = line.styles.slice(line.text.length - head.length + cut);
+    const space = continuation(previous.text, line.drawn, terminal.cols, previous.end)?.space ?? " ";
+    const nextStyles = line.styles.slice(line.cut);
     const joinStyle = (previous.styles[previous.styles.length - 1] ?? 0) & (nextStyles[0] ?? 0);
-    previous.text += space + head.slice(cut);
+    previous.text += space + body;
     previous.styles.push(...(space ? [joinStyle] : []), ...nextStyles);
     previous.end = line.end;
   }
