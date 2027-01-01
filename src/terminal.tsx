@@ -230,11 +230,7 @@ export function terminalLinks(
     };
     for (const [i, row] of rows.entries()) {
       const rowY = first + i + 1;
-      let startX = i ? row.from : 0;
-      if (i && !oscId(row.line, startX)) {
-        const gutter = CONTINUATION_GUTTER.exec(row.line.translateToString(false))?.[0].length ?? 0;
-        if (gutter > startX && oscId(row.line, gutter)) startX = gutter;
-      }
+      const startX = i ? row.from : 0;
       const startsUrl = /^(?:https?|file):\/\//i.test(row.line.translateToString(true, startX).trimStart());
       let endX = Math.min(terminal.cols, row.line.length);
       while (endX > startX && !oscId(row.line, endX - 1) && !cell.getChars().trim()) endX--;
@@ -341,12 +337,14 @@ type Line = {
   indent: number;
   cut: number;
   word: number;
+  quote: string;
   table: boolean;
   code: boolean;
   codeToken: boolean;
 };
 
 type RichSpan = { text: string; styles: number[]; links: string[] };
+type TableCell = RichSpan & { end: number };
 
 function escapeHtml(text: string) {
   return text.replace(/[&<>"]/g, (character) => `&#${character.charCodeAt(0)};`);
@@ -366,13 +364,16 @@ function styledRuns(
     const trimmed = segment.trimStart();
     const body = trimmed.trimEnd();
     const rawUri = links?.[start] ?? "";
-    // Emit an aliased OSC 8 target only when the URL is not already printed verbatim or immediately after.
+    // Emit an aliased http(s) OSC 8 target only when the URL is not already printed verbatim or immediately after.
     const uri =
-      rawUri && !LINK.test(body) && !text.slice(end).trimStart().replace(/^\(/, "").startsWith(rawUri) ? rawUri : "";
+      /^https?:\/\//i.test(rawUri) &&
+      !LINK.test(body) &&
+      !text.slice(end).trimStart().replace(/^\(/, "").startsWith(rawUri)
+        ? rawUri
+        : "";
+    const style = styles[start] & 1 && body.match(LINK)?.[0] === body ? styles[start] & ~1 : styles[start];
     out +=
-      segment.slice(0, segment.length - trimmed.length) +
-      (body && wrap(body, styles[start], uri)) +
-      trimmed.slice(body.length);
+      segment.slice(0, segment.length - trimmed.length) + (body && wrap(body, style, uri)) + trimmed.slice(body.length);
   }
   return out;
 }
@@ -430,6 +431,9 @@ function selectedLines(terminal: Terminal, selection: string, agent: Agent) {
     const from = y === range.start.y ? range.start.x : 0;
     const drawn = row?.translateToString(true).trimEnd() ?? "";
     const indent = CONTINUATION_GUTTER.exec(drawn)?.[0].length ?? 0;
+    const quoteMatch = /^(?:(?:[⏺•✦] | +)(>)|(?:[⏺•✦] | *)([▎│]))(?: |$)/.exec(drawn);
+    const quote = quoteMatch?.[1] ?? quoteMatch?.[2] ?? "";
+    const stripGutter = from === 0 && (GUTTER[agent] ?? /^ {2}/).test(drawn);
     const line: Line = {
       y,
       text: "",
@@ -441,15 +445,16 @@ function selectedLines(terminal: Terminal, selection: string, agent: Agent) {
       indent,
       cut: indent,
       word: 0,
+      quote,
       table: false,
       code: false,
       codeToken: false,
     };
     // Codex styles every cell in a blockquote with a single foreground color; exclude it from inline code.
-    const quoteMarkerX = /^(?:• | +)>(?: |$)/.test(drawn) ? drawn.indexOf(">") : -1;
+    const quoteMarkerX = quote === ">" ? drawn.indexOf(">") : -1;
     const quoteCell = quoteMarkerX >= 0 ? row?.getCell(quoteMarkerX) : undefined;
     const quoteFg = quoteCell && quoteCell.getFgColorMode() >> 24 === 2 ? quoteCell.getFgColor() : -1;
-    const claudeQuote = agent === "claude" && /^ *(?:⏺ )?▎(?: |$)/.test(drawn);
+    const claudeQuote = agent === "claude" && quote === "▎";
     // The columns the row's first word spans, which wide characters make wider than its length.
     let word = -1;
     let gap = -1;
@@ -472,11 +477,17 @@ function selectedLines(terminal: Terminal, selection: string, agent: Agent) {
       const fg = cell.getFgColor();
       const hasBg = cell.getBgColorMode() !== 0;
       const unstyled = !cell.isBold() && !cell.isItalic() && !cell.isStrikethrough() && !cell.isDim() && !uri && !hasBg;
-      const inlineCode = unstyled && (agent === "gemini" ? fgMode === 1 : fgMode === 2 && fg < 231 && fg !== quoteFg);
+      const inlineCode =
+        unstyled &&
+        (agent === "gemini"
+          ? fgMode === 1 && !cell.isUnderline() && (fg === 4 || fg === 6 || fg === 12 || fg === 14)
+          : fgMode === 2 && (agent === "codex" || !cell.isUnderline()) && fg > 16 && fg < 231 && fg !== quoteFg);
       if (
         normalized !== " " &&
+        x >= (stripGutter ? 2 : 0) &&
+        !uri &&
         !hasBg &&
-        ((agent === "claude" && unstyled && fgMode === 1) ||
+        ((agent === "claude" && unstyled && !cell.isUnderline() && fgMode === 1) ||
           (agent === "gemini" && fgMode === 2) ||
           (agent === "codex" && fgMode === 3))
       )
@@ -532,13 +543,24 @@ function selectedLines(terminal: Terminal, selection: string, agent: Agent) {
       const block = rows.slice(start, end);
       const border = Math.min(...block.filter((row) => TABLE.test(row.text)).map(indentOf));
       for (const row of block) row.table = indentOf(row) >= border;
+      const partialSingle =
+        block.length === 1 &&
+        range &&
+        ((block[0].y === range.start.y && range.start.x > block[0].indent) ||
+          (block[0].y === range.end.y && range.end.x < block[0].end));
       if (
         block.length &&
         border === Infinity &&
+        !partialSingle &&
         block.some((row) => row.codeToken) &&
         block.every(
           (row) =>
-            !LIST_ITEM.test(row.text) && !QUOTE_LINE.test(row.text) && (agent !== "gemini" || indentOf(row) >= 2),
+            !LIST_ITEM.test(row.text) &&
+            !QUOTE_LINE.test(row.text) &&
+            !HEADING.test(row.text.trimStart()) &&
+            !row.links.some(Boolean) &&
+            !row.styles.some((style) => (agent === "claude" ? style !== 0 : (style & 1) !== 0)) &&
+            (agent !== "gemini" || indentOf(row) >= 2),
         )
       )
         for (const row of block) row.code = true;
@@ -558,6 +580,7 @@ function selectedLines(terminal: Terminal, selection: string, agent: Agent) {
       previous.table ||
       line.code ||
       previous.code ||
+      line.quote !== previous.quote ||
       // Two Markdown rows can meet at the right margin even when neither wraps.
       (previous.text.endsWith("|") && body.startsWith("|")) ||
       LIST_ITEM.test(body) ||
@@ -601,33 +624,35 @@ function formatTable(rows: RichSpan[][]) {
   return { text: markdown.join("\n"), html: `<table>${html.join("")}</table>\n` };
 }
 
-function appendTableCell(cell: RichSpan, line: Line, start: number, end: number, width: number) {
+function appendTableCell(cell: TableCell, line: Line, start: number, end: number, width: number) {
   const part = line.text.slice(start, end);
-  const space = cell.text ? (continuation(cell.text, part, width)?.space ?? " ") : "";
+  const space = cell.text ? (continuation(cell.text, part, width, cell.end)?.space ?? " ") : "";
   const partStyles = line.styles.slice(start, end);
   const partLinks = line.links.slice(start, end);
   cell.text += space + part;
   if (space) {
     cell.styles.push((cell.styles[cell.styles.length - 1] ?? 0) & (partStyles[0] ?? 0));
-    cell.links.push("");
+    const prevLink = cell.links[cell.links.length - 1] ?? "";
+    cell.links.push(prevLink && prevLink === partLinks[0] ? prevLink : "");
   }
   cell.styles.push(...partStyles);
   cell.links.push(...partLinks);
+  cell.end = part.length;
 }
 
 // Reconstruct Markdown and HTML tables from Codex (`━━━`), Claude (`┌─┬─┐`), and Antigravity (`───┼───`) grids.
-function parsedTable(terminal: Terminal, agent: Agent, grid: Line[]) {
-  if (agent === "codex") {
-    const header = grid.findIndex(({ text }) => /^ *━{3,}(?: +━{3,})+$/.test(text));
+function parsedTable(terminal: Terminal, grid: Line[]) {
+  const header = grid.findIndex(({ text }) => /^ *━{3,}(?: +━{3,})+$/.test(text));
+  if (header >= 1) {
     const range = terminal.getSelectionPosition();
-    if (!range || header < 1 || header === grid.length - 1) return;
+    if (!range || header === grid.length - 1) return;
     const { text, end } = grid[header];
     const divider = text.replace(/━/g, "─");
     const columns = Array.from(text.matchAll(/━+/g), ({ index, 0: rule }) => ({
       start: end - text.length + index,
       width: rule.length,
     }));
-    const newRow = (): RichSpan[] => columns.map(() => ({ text: "", styles: [], links: [] }));
+    const newRow = (): TableCell[] => columns.map(() => ({ text: "", styles: [], links: [], end: 0 }));
     const rows = [newRow()];
     for (const line of grid) {
       if (line === grid[header] || line.text === divider) {
@@ -657,8 +682,8 @@ function parsedTable(terminal: Terminal, agent: Agent, grid: Line[]) {
   const splits = grid.filter(({ text }) => divider.test(text) && /[├┼]/.test(text)).length;
   const sample = grid.find(({ text }) => !divider.test(text))?.text.trim() ?? "";
   const boxed = sample.startsWith("│") && sample.endsWith("│");
-  const rows: RichSpan[][] = [];
-  let row: RichSpan[] | undefined;
+  const rows: TableCell[][] = [];
+  let row: TableCell[] | undefined;
   let cols = 0;
   for (const line of grid) {
     if (divider.test(line.text)) {
@@ -674,16 +699,21 @@ function parsedTable(terminal: Terminal, agent: Agent, grid: Line[]) {
     if (endIdx - startIdx < 2 || (boxed && (raw[0].trim() || raw[raw.length - 1].trim()))) return;
     if (!cols) cols = endIdx - startIdx;
     else if (endIdx - startIdx !== cols) return;
-    if (!row || (!boxed && splits <= 1)) {
+    const segs = raw.slice(startIdx, endIdx);
+    const continues =
+      row &&
+      (splits > 1 ||
+        (row.some((c, i) => c.text && !segs[i].trim()) && segs.every((s, i) => !s.trim() || row?.[i].text)));
+    if (!continues) {
       if (row) rows.push(row);
-      row = Array.from({ length: cols }, () => ({ text: "", styles: [], links: [] }));
+      row = Array.from({ length: cols }, () => ({ text: "", styles: [], links: [], end: 0 }));
     }
     let pos = boxed ? raw[0].length + 1 : 0;
     for (let i = 0; i < cols; i++) {
-      const seg = raw[startIdx + i];
+      const seg = segs[i];
       const lead = seg.length - seg.trimStart().length;
       const part = seg.trim();
-      if (part) appendTableCell(row[i], line, pos + lead, pos + lead + part.length, seg.length);
+      if (part && row) appendTableCell(row[i], line, pos + lead, pos + lead + part.length, seg.length);
       pos += seg.length + 1;
     }
   }
@@ -711,7 +741,7 @@ export function terminalSelection(terminal: Terminal, agent: Agent): { text: str
     if (paragraph.length) html += `<p>${paragraph.join("<br>")}</p>\n`;
     if (grid.length) {
       blank();
-      const table = parsedTable(terminal, agent, grid);
+      const table = parsedTable(terminal, grid);
       const body = table?.text ?? grid.map((line) => line.text).join("\n");
       markdown.push(body);
       html += table?.html ?? `<pre>${escapeHtml(body)}</pre>\n`;
