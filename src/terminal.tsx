@@ -230,7 +230,7 @@ export function terminalLinks(
     };
     for (const [i, row] of rows.entries()) {
       const rowY = first + i + 1;
-      const startX = i ? row.from : 0;
+      const startX = row.from;
       const startsUrl = /^(?:https?|file):\/\//i.test(row.line.translateToString(true, startX).trimStart());
       let endX = Math.min(terminal.cols, row.line.length);
       while (endX > startX && !oscId(row.line, endX - 1) && !cell.getChars().trim()) endX--;
@@ -414,7 +414,8 @@ function inlineMarkdown(text: string, styles: number[], links?: string[]) {
     for (const [bit, [, mark]] of STYLES.entries()) {
       if (!(body && style & (1 << bit))) continue;
       if (bit === 0) {
-        const fence = body.includes("`") ? "``" : "`";
+        let fence = "`";
+        while (body.includes(fence)) fence += "`";
         body = `${fence}${body.startsWith("`") || body.endsWith("`") ? ` ${body} ` : body}${fence}`;
       } else body = mark + body + mark;
     }
@@ -565,8 +566,7 @@ function selectedLines(terminal: Terminal, selection: string, agent: Agent) {
       const partialSingle =
         block.length === 1 &&
         range &&
-        ((block[0].y === range.start.y && range.start.x > block[0].indent) ||
-          (block[0].y === range.end.y && range.end.x < block[0].end));
+        ((start === 0 && range.start.x > block[0].indent) || (end === rows.length && range.end.x < block[0].end));
       if (
         block.length &&
         border === Infinity &&
@@ -754,7 +754,6 @@ function parsedTable(terminal: Terminal, grid: Line[]) {
     let pos = boxed ? raw[0].length + 1 : 0;
     for (let i = 0; i < cols; i++) {
       const seg = segs[i];
-      widths[i] = Math.max(widths[i] ?? 0, seg.length);
       const lead = seg.length - seg.trimStart().length;
       const part = seg.trim();
       if (part && row) appendTableCell(row[i], line, pos + lead, pos + lead + part.length, innerWidth(i, part));
