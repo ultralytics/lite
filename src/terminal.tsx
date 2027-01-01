@@ -431,14 +431,32 @@ function selectedLines(terminal: Terminal, selection: string, agent: Agent) {
   const osc = (terminal as unknown as { _core?: OscCore })._core?._oscLinkService;
   const rows: Line[] = [];
   let read = "";
+  let lastQuote = "";
+  let lastQuoteFg = -1;
+  const rowQuote = (target: IBufferLine | undefined, text: string) => {
+    const quote = /^(?:[⏺•✦] | *)([>▎│])(?: |$)/.exec(text)?.[1] ?? "";
+    const markerX = quote === ">" ? text.indexOf(">") : -1;
+    const cell = markerX >= 0 ? target?.getCell(markerX) : undefined;
+    const quoteFg = cell && cell.getFgColorMode() >> 24 === 2 ? cell.getFgColor() : -1;
+    return { quote, quoteFg };
+  };
   for (let y = range?.start.y ?? 0; range && y <= range.end.y; y++) {
     const row = buffer.getLine(y);
     const from = y === range.start.y ? range.start.x : 0;
+    const wrapped = Boolean(row?.isWrapped);
     const drawn = row?.translateToString(true).trimEnd() ?? "";
-    const indent = CONTINUATION_GUTTER.exec(drawn)?.[0].length ?? 0;
-    const quoteMatch = /^(?:(?:[⏺•✦] | +)(>)|(?:[⏺•✦] | *)([▎│]))(?: |$)/.exec(drawn);
-    const quote = quoteMatch?.[1] ?? quoteMatch?.[2] ?? "";
-    const stripGutter = from === 0 && (GUTTER[agent] ?? /^ {2}/).test(drawn);
+    const hasGutter = !wrapped && (GUTTER[agent] ?? /^ {2}/).test(drawn);
+    const indent = CONTINUATION_GUTTER.exec(hasGutter ? `  ${drawn.slice(2)}` : drawn)?.[0].length ?? 0;
+    const stripGutter = from === 0 && hasGutter;
+    if (!wrapped || !rows.length) {
+      let head = y;
+      while (head > 0 && buffer.getLine(head)?.isWrapped) head--;
+      const headRow = buffer.getLine(head);
+      ({ quote: lastQuote, quoteFg: lastQuoteFg } = rowQuote(
+        headRow,
+        head === y ? drawn : (headRow?.translateToString(true).trimEnd() ?? ""),
+      ));
+    }
     const line: Line = {
       y,
       text: "",
@@ -450,16 +468,12 @@ function selectedLines(terminal: Terminal, selection: string, agent: Agent) {
       indent,
       cut: indent,
       word: 0,
-      quote,
+      quote: lastQuote,
       table: false,
       code: false,
       codeToken: false,
     };
-    // Codex styles every cell in a blockquote with a single foreground color; exclude it from inline code.
-    const quoteMarkerX = quote === ">" ? drawn.indexOf(">") : -1;
-    const quoteCell = quoteMarkerX >= 0 ? row?.getCell(quoteMarkerX) : undefined;
-    const quoteFg = quoteCell && quoteCell.getFgColorMode() >> 24 === 2 ? quoteCell.getFgColor() : -1;
-    const claudeQuote = agent === "claude" && quote === "▎";
+    const claudeQuote = agent === "claude" && lastQuote === "▎";
     // The columns the row's first word spans, which wide characters make wider than its length.
     let word = -1;
     let gap = -1;
@@ -486,7 +500,7 @@ function selectedLines(terminal: Terminal, selection: string, agent: Agent) {
         unstyled &&
         (agent === "gemini"
           ? fgMode === 1 && !cell.isUnderline() && (fg === 4 || fg === 6 || fg === 12 || fg === 14)
-          : fgMode === 2 && (agent === "codex" || !cell.isUnderline()) && fg > 16 && fg < 231 && fg !== quoteFg);
+          : fgMode === 2 && (agent === "codex" || !cell.isUnderline()) && fg > 16 && fg < 231 && fg !== lastQuoteFg);
       if (
         normalized !== " " &&
         x >= (stripGutter ? 2 : 0) &&
@@ -685,6 +699,7 @@ function parsedTable(terminal: Terminal, grid: Line[]) {
   }
   const divider = /^ *[┌├└─┬┼┴┐┤┘]+$/;
   const splits = grid.filter(({ text }) => divider.test(text) && /[├┼]/.test(text)).length;
+  if (!splits) return;
   const sample = grid.find(({ text }) => !divider.test(text))?.text.trim() ?? "";
   const boxed = sample.startsWith("│") && sample.endsWith("│");
   const widths: number[] = [];
@@ -699,11 +714,15 @@ function parsedTable(terminal: Terminal, grid: Line[]) {
   const rows: TableCell[][] = [];
   let row: TableCell[] | undefined;
   let cols = 0;
+  const innerWidth = (i: number, part: string) => Math.max(part.length, (widths[i] ?? 0) - 2);
   for (const line of grid) {
     if (divider.test(line.text)) {
-      if (/[├┼]/.test(line.text) && row) {
-        rows.push(row);
-        row = undefined;
+      if (/[├┼]/.test(line.text)) {
+        if (!row && !rows.length) return;
+        if (row) {
+          rows.push(row);
+          row = undefined;
+        }
       }
       continue;
     }
@@ -714,10 +733,20 @@ function parsedTable(terminal: Terminal, grid: Line[]) {
     if (!cols) cols = endIdx - startIdx;
     else if (endIdx - startIdx !== cols) return;
     const segs = raw.slice(startIdx, endIdx);
+    const col0 = segs[0].trim();
     const continues =
       row &&
-      (splits > 1 ||
-        (row.some((c, i) => c.text && !segs[i].trim()) && segs.every((s, i) => !s.trim() || row?.[i].text)));
+      (!rows.length ||
+        splits > 1 ||
+        (row.some((c, i) => c.text && !segs[i].trim()) &&
+          (!col0 || continuation(row[0].text, col0, innerWidth(0, col0), row[0].end)?.space === "") &&
+          segs.every((s, i) => {
+            const part = s.trim();
+            if (!part) return true;
+            const end = row?.[i].end ?? 0;
+            const word = part.match(/^\S+/)?.[0].length ?? 0;
+            return end > 0 && end + 1 + word > innerWidth(i, part);
+          })));
     if (!continues) {
       if (row) rows.push(row);
       row = Array.from({ length: cols }, () => ({ text: "", styles: [], links: [], end: 0 }));
@@ -728,14 +757,8 @@ function parsedTable(terminal: Terminal, grid: Line[]) {
       widths[i] = Math.max(widths[i] ?? 0, seg.length);
       const lead = seg.length - seg.trimStart().length;
       const part = seg.trim();
-      if (part && row)
-        appendTableCell(
-          row[i],
-          line,
-          pos + lead,
-          pos + lead + part.length,
-          Math.max(part.length, widths[i] - (boxed ? 2 : 0)),
-        );
+      if (part && row) appendTableCell(row[i], line, pos + lead, pos + lead + part.length, innerWidth(i, part));
+      else if (row) row[i].end = 0;
       pos += seg.length + 1;
     }
   }

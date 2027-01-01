@@ -180,33 +180,36 @@ test("rich copy formats Slack Markdown and HTML across Claude, Gemini, and Codex
     terminal.select(61, 3, 36);
     expect(terminalSelection(terminal, "claude").text).toBe("components/ui/button.tsx#L10-L20");
 
-    // Gemini: wrapped bullet under marker, hyphen wrap, │ blockquote, ───┼─── table, 16-color inline code, indented 256-color code block
+    // Gemini: first-line gutter bullet, hyphen wrap, │ blockquote, ───┼─── table (wrapped URL + empty cell), inline code, code block
     terminal.reset();
     await write(
       terminal,
       [
-        "  • Check \x1b[94mselectedLines()\x1b[0m so narrow terminal panes keep every rich-",
+        "✦ • Check \x1b[94mselectedLines()\x1b[0m so narrow terminal panes keep every rich-",
         "  copy line intact.",
         "",
         "  │ Quoted from Antigravity",
         "",
-        "   Tool   │ Result",
-        "  ────────┼────────",
-        "   Gemini │ Pass",
+        "   Tool   │ URL                    │ Notes",
+        "  ────────┼────────────────────────┼───────",
+        "   Gemini │ https://github.com/ult │ Pass",
+        "          │ ralytics/lite/pull/363 │",
+        "   Codex  │ https://example.com    │",
         "",
         "    \x1b[38;5;252mcargo \x1b[38;5;31mtest\x1b[0m",
       ].join("\r\n"),
     );
-    terminal.selectLines(0, 9);
+    terminal.selectLines(0, 11);
     expect(terminalSelection(terminal, "gemini").text).toBe(
       [
         "- Check `selectedLines()` so narrow terminal panes keep every rich-copy line intact.",
         "",
         "> Quoted from Antigravity",
         "",
-        "| Tool | Result |",
-        "| --- | --- |",
-        "| Gemini | Pass |",
+        "| Tool | URL | Notes |",
+        "| --- | --- | --- |",
+        "| Gemini | https://github.com/ultralytics/lite/pull/363 | Pass |",
+        "| Codex | https://example.com |  |",
         "",
         "```",
         "cargo test",
@@ -214,7 +217,7 @@ test("rich copy formats Slack Markdown and HTML across Claude, Gemini, and Codex
       ].join("\n"),
     );
 
-    // Codex: nested ◦ sub-bullets, wrapped lavender quote URL, <url|label>, OSC 8 aliased link, RGB code block
+    // Codex: nested ◦ sub-bullets, soft-wrapped lavender quote, <url|label>, OSC 8 aliased link, RGB code block
     terminal.reset();
     await write(
       terminal,
@@ -222,8 +225,7 @@ test("rich copy formats Slack Markdown and HTML across Claude, Gemini, and Codex
         "• • Parent item",
         "  ◦ Nested child",
         "",
-        "  \x1b[38;5;225m> Quote: https://github.com/ultralytics/lite/blob/main/src/component\x1b[0m",
-        "  \x1b[38;5;225m> s/ui/button.tsx#L10-L20\x1b[0m",
+        `  \x1b[38;5;225m> Quote: ${url}\x1b[0m`,
         "",
         "  See <https://example.com/a|Link A> and \x1b]8;;https://example.com/b\x07Link B\x1b]8;;\x07.",
         "",
@@ -248,6 +250,8 @@ test("rich copy formats Slack Markdown and HTML across Claude, Gemini, and Codex
     );
     expect(codex.html).toContain('<a href="https://example.com/a">Link A</a>');
     expect(codex.html).toContain('<a href="https://example.com/b">Link B</a>');
+    terminal.selectLines(4, 4);
+    expect(terminalSelection(terminal, "codex").text).toBe("s/ui/button.tsx#L10-L20");
   } finally {
     terminal.dispose();
   }

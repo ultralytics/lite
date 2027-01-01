@@ -220,7 +220,9 @@ export function continuation(previous: string, row: string, cols: number, end = 
     query || hyphen || (path && /[-/\\]$/.test(tail)) ? (word.match(/^[^/\\-]+[-/\\]?/)?.[0].length ?? 0) : 0;
   if (
     !/^(?:https?|file):\/\//i.test(word) &&
-    ((end >= cols - margin && (tail.length + word.length > width - margin || (path && /[/\\]|\.\w|:\d/.test(word)))) ||
+    ((end >= cols - margin &&
+      (((path || width >= 30) && tail.length + word.length > width - (from ? margin : 0)) ||
+        (path && /[/\\]|\.\w|:\d/.test(word)))) ||
       (component && end + component > cols - (query || hyphen ? margin : 0)))
   )
     return { from, space: "" };
