@@ -21,8 +21,11 @@ export interface Session {
   // Provider model chosen when the session was created; absent for providers that own model choice.
   model?: string;
   reasoningEffort?: string;
+  permissionMode?: string;
   // CLI flags typed when the session was created, passed again on every launch so a resume keeps them.
   flags?: string;
+  // Optional structured chat UI view instead of the default PTY terminal.
+  uiMode?: "terminal" | "chat";
   // Sign-in and rebuild commands are temporary sessions; neither is stored or resumed.
   mode?: "login" | "rebuild";
   name: string;
@@ -82,6 +85,15 @@ export function sessionLabel({
   if (agent === "codex" && provider && provider !== "openai") return `Codex · ${providerLabels[provider]}`;
   const label = accountLabel || account;
   return label ? `${agentLabels[agent]} · ${label}` : agentLabels[agent];
+}
+
+export function canUseChat({ agent, mode, host, flags }: Pick<Session, "agent" | "mode" | "host" | "flags">): boolean {
+  // The others accept typed flags before the subcommand that serves a chat, and ignore them there
+  return agent !== "shell" && !mode && !host && (!flags || agent === "claude" || agent === "qwen");
+}
+
+export function isChatSession(session: Pick<Session, "agent" | "mode" | "host" | "flags" | "uiMode">): boolean {
+  return canUseChat(session) && session.uiMode === "chat";
 }
 
 // The last real segment of a path, on either separator; empty when the path has none.

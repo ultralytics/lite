@@ -5,7 +5,7 @@ import type { Terminal } from "@xterm/xterm";
 
 import type { Theme } from "@/theme";
 
-const MAX_OUTPUT_BYTES = 1_000_000;
+export const MAX_OUTPUT_BYTES = 1_000_000;
 
 interface Buffer {
   chunks: Uint8Array[];
@@ -143,7 +143,7 @@ export function appendOutput(sessionId: string, bytes: Uint8Array) {
   const previousActivity = buffer.backgroundActivity;
   const activityChanged = activity !== undefined && activity !== previousActivity;
   if (activity !== undefined) buffer.backgroundActivity = activity;
-  if (notification) for (const listener of notificationListeners.get(sessionId) ?? []) listener();
+  if (notification) notifySession(sessionId);
   const tail = text.match(UNTERMINATED)?.[0] ?? "";
   if (activity === undefined && tail.startsWith("\x1b]6973;lite-")) activity = false;
   buffer.tail = tail.length > MAX_TAIL ? "" : tail;
@@ -176,6 +176,17 @@ export function readTerminalStream(sessionId: string) {
   if (!buffer) return "";
   const decoder = new TextDecoder();
   return buffer.chunks.map((chunk) => decoder.decode(chunk, { stream: true })).join("") + decoder.decode();
+}
+
+// Acknowledge consumed bytes in batches below the native reader's backlog limit.
+export function outputAcknowledgment(sessionId: string) {
+  let bytes = 0;
+  return (data: Uint8Array) => {
+    bytes += data.byteLength;
+    if (bytes < 64 * 1024) return;
+    void invoke("acknowledge_output", { sessionId, bytes }).catch(() => {});
+    bytes = 0;
+  };
 }
 
 // The terminal owns what its control stream means. Consumers that need what a person can actually
@@ -296,6 +307,10 @@ export function subscribeTerminalOutput(sessionId: string, listener: () => void)
 }
 
 // A harness notifies when a turn ends or it needs the user, whether or not its terminal is visible.
+export function notifySession(sessionId: string) {
+  for (const listener of notificationListeners.get(sessionId) ?? []) listener();
+}
+
 export function subscribeNotifications(sessionId: string, listener: () => void) {
   const sessionListeners = notificationListeners.get(sessionId) ?? new Set();
   sessionListeners.add(listener);
@@ -337,8 +352,7 @@ export function holdSessionWrites(sessionId: string, wait: Promise<unknown>) {
   );
 }
 
-export function writeSession(sessionId: string, text: string, delay = 0) {
-  const data = Array.from(new TextEncoder().encode(text));
+export function writeSession(sessionId: string, data: string, delay = 0) {
   writes.set(
     sessionId,
     (writes.get(sessionId) ?? Promise.resolve())

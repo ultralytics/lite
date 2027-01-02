@@ -228,6 +228,8 @@ export function SettingsDialog({
   onKeepAwakeChange,
   remoteSsh,
   onRemoteSshChange,
+  defaultChatUi,
+  onDefaultChatUiChange,
   theme,
   onThemeChange,
   terminalFont,
@@ -251,6 +253,8 @@ export function SettingsDialog({
   onKeepAwakeChange: (enabled: boolean) => void;
   remoteSsh: boolean;
   onRemoteSshChange: (enabled: boolean) => void;
+  defaultChatUi: boolean;
+  onDefaultChatUiChange: (enabled: boolean) => void;
   theme: Theme;
   onThemeChange: (theme: Theme) => void;
   terminalFont: string;
@@ -332,6 +336,7 @@ export function SettingsDialog({
     onResetAppearance();
     onKeepAwakeChange(false);
     onRemoteSshChange(false);
+    onDefaultChatUiChange(false);
     saveShortcuts({});
     if (notificationsSupported && !notifications) await onNotificationsChange(true);
   }
@@ -462,6 +467,12 @@ export function SettingsDialog({
                 </Setting>
                 <Setting title="SSH hosts" description="Offer an SSH tab when starting a session.">
                   <Switch aria-label="SSH hosts" checked={remoteSsh} onCheckedChange={onRemoteSshChange} />
+                </Setting>
+                <Setting
+                  title="Chat view"
+                  description="Open new local agent sessions in chat view. Codex, Antigravity and Kimi sessions with CLI flags stay in the terminal."
+                >
+                  <Switch aria-label="Chat view" checked={defaultChatUi} onCheckedChange={onDefaultChatUiChange} />
                 </Setting>
                 <Setting title="Keep computer awake" description="Prevent sleep while any session is working.">
                   <Switch aria-label="Keep computer awake" checked={keepAwake} onCheckedChange={onKeepAwakeChange} />

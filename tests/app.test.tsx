@@ -95,7 +95,7 @@ const written = (from: number) =>
   calls
     .slice(from)
     .filter(([cmd]) => cmd === "write_session")
-    .map(([, args]) => new TextDecoder().decode(new Uint8Array(args.data as number[])))
+    .map(([, args]) => args.data)
     .join("");
 // The terminal of the session in view; the others stay mounted, hidden
 const pane = () => document.querySelector('[aria-hidden="false"] > [data-context-zoom]') as HTMLElement;
@@ -661,6 +661,14 @@ describe("app", () => {
     const fork = ((await recorded("spawn_session", from)) as Spawn).launch.sessionId;
     expect(fork).not.toBe(claudeId);
     await waitFor(() => row(fork)?.textContent?.includes("(fork)"), "the fork's row");
+
+    // Switching an existing terminal to chat must ask before the CLI can run folder hooks.
+    const switching = calls.length;
+    await click(await enabled("Switch to chat view"));
+    const trust = await waitFor(() => byText("Trust and start"), "folder trust");
+    expect(calls.slice(switching).map(([cmd]) => cmd)).not.toContain("spawn_session");
+    await click(trust);
+    expect(await recorded("spawn_session", switching)).toMatchObject({ launch: { sessionId: fork, chat: true } });
   });
 
   test("closing a worktree session asks first, restores the tab when removal fails, and keeps the folder on request", async () => {

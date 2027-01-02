@@ -22,8 +22,8 @@ import sql from "highlight.js/lib/languages/sql";
 import typescript from "highlight.js/lib/languages/typescript";
 import xml from "highlight.js/lib/languages/xml";
 import yaml from "highlight.js/lib/languages/yaml";
-import { type ImgHTMLAttributes, useEffect, useMemo, useRef, useState } from "react";
-import ReactMarkdown from "react-markdown";
+import { type ImgHTMLAttributes, type MouseEvent, useEffect, useMemo, useRef, useState } from "react";
+import ReactMarkdown, { type Components } from "react-markdown";
 import rehypeRaw from "rehype-raw";
 import rehypeSanitize from "rehype-sanitize";
 import remarkGfm from "remark-gfm";
@@ -90,14 +90,26 @@ function HighlightedCode({ source, language, className }: { source: string; lang
   return <code className={`hljs ${className ?? ""}`} dangerouslySetInnerHTML={{ __html: html }} />;
 }
 
-function PreviewImage({
+const EXTERNAL = /^(?:https?:|\/\/)/i;
+
+function openExternal(event: MouseEvent, href: string) {
+  event.preventDefault();
+  // An image can be the content of a link
+  event.stopPropagation();
+  const url = href.replace(/^(?:(https?):)?[\\/\s]*/i, (_, scheme = "https") => `${scheme.toLowerCase()}://`);
+  void invoke("open_url", { url });
+}
+
+// Loading a web image sends its address out, so fromChat leaves that to a click.
+export function PreviewImage({
   src,
   alt = "",
   path,
   rootId,
+  fromChat,
   ...props
-}: ImgHTMLAttributes<HTMLImageElement> & { path: string; rootId?: string }) {
-  const local = Boolean(src && rootId && path && !/^(?:[a-z][a-z\d+.-]*:|\/\/|#)/i.test(src));
+}: ImgHTMLAttributes<HTMLImageElement> & { path: string; rootId?: string; fromChat?: boolean }) {
+  const local = Boolean(src && rootId && path && !/^(?:(?!file:)[a-z][a-z\d+.-]*:|\/\/|#)/i.test(src));
   const image = useRef<HTMLImageElement>(null);
   const [resolved, setResolved] = useState<string>();
   useEffect(() => {
@@ -108,7 +120,7 @@ function PreviewImage({
     const observer = new IntersectionObserver((entries) => {
       if (!entries[0]?.isIntersecting) return;
       observer.disconnect();
-      void invoke<ArrayBuffer | number[]>("read_image_file", { rootId, path: linkedFilePath(path, src) })
+      void invoke<ArrayBuffer | number[]>("read_image_file", { rootId, path: linkedFilePath(path, src), fromChat })
         .then((bytes) => {
           if (!active) return;
           objectUrl = URL.createObjectURL(
@@ -126,7 +138,13 @@ function PreviewImage({
       observer.disconnect();
       if (objectUrl) URL.revokeObjectURL(objectUrl);
     };
-  }, [local, path, rootId, src]);
+  }, [fromChat, local, path, rootId, src]);
+  if (fromChat && src && !local && !/^data:/i.test(src))
+    return (
+      <a href={src} onClick={(event) => openExternal(event, src)}>
+        {alt || src}
+      </a>
+    );
   return <img ref={image} src={local ? resolved : src} alt={alt} loading="lazy" decoding="async" {...props} />;
 }
 
@@ -152,61 +170,55 @@ export function MarkdownPreview({
   path = "",
   onOpenPath,
   rootId,
+  fromChat,
 }: {
   source: string;
   className?: string;
   path?: string;
   onOpenPath?: (path: string) => void;
   rootId?: string;
+  fromChat?: boolean;
 }) {
+  // Each entry is a component type, so a new one would mount every code block and image again
+  const components = useMemo<Components>(
+    () => ({
+      a({ href, children }) {
+        if (!href) return <span>{children}</span>;
+        const external = EXTERNAL.test(href);
+        const local = !/^(?:[a-z][a-z\d+.-]*:|[?#])/i.test(href) && !external;
+        if (local && !onOpenPath) return <span className="text-[var(--syntax-constant)] underline">{children}</span>;
+        return (
+          <a
+            href={href}
+            onClick={(event) => {
+              if (href.startsWith("?")) event.preventDefault();
+              if (external) return openExternal(event, href);
+              if (!local) return;
+              event.preventDefault();
+              const target = linkedFilePath(path, href);
+              if (target) onOpenPath?.(target);
+            }}
+          >
+            {children}
+          </a>
+        );
+      },
+      code({ className, children, ...props }) {
+        const language = /language-([\w-]+)/.exec(className ?? "")?.[1];
+        const source = String(children ?? "").replace(/\n$/, "");
+        return language ? <HighlightedCode source={source} language={language} /> : <code {...props}>{children}</code>;
+      },
+      img({ node: _node, alt = "", ...props }) {
+        return <PreviewImage alt={alt} rootId={rootId} path={path} fromChat={fromChat} {...props} />;
+      },
+      // The other way a <picture> names a web image
+      ...(fromChat && { source: () => null }),
+    }),
+    [fromChat, onOpenPath, path, rootId],
+  );
   return (
     <article className={`markdown-viewer max-w-none ${className}`}>
-      <ReactMarkdown
-        remarkPlugins={[remarkGfm]}
-        rehypePlugins={[rehypeRaw, rehypeSanitize]}
-        components={{
-          a({ href, children }) {
-            if (!href) return <span>{children}</span>;
-            const external = /^(?:https?:)?\/\//i.test(href);
-            const local = !/^(?:[a-z][a-z\d+.-]*:|[?#])/i.test(href) && !external;
-            if (local && !onOpenPath)
-              return <span className="text-[var(--syntax-constant)] underline">{children}</span>;
-            return (
-              <a
-                href={href}
-                onClick={(event) => {
-                  if (href.startsWith("?")) event.preventDefault();
-                  if (!external && !local) return;
-                  event.preventDefault();
-                  if (external) {
-                    const url = href.startsWith("//")
-                      ? `https:${href}`
-                      : href.replace(/^https?:/i, (scheme) => scheme.toLowerCase());
-                    void invoke("open_url", { url });
-                  } else {
-                    const target = linkedFilePath(path, href);
-                    if (target) onOpenPath?.(target);
-                  }
-                }}
-              >
-                {children}
-              </a>
-            );
-          },
-          code({ className, children, ...props }) {
-            const language = /language-([\w-]+)/.exec(className ?? "")?.[1];
-            const source = String(children).replace(/\n$/, "");
-            return language ? (
-              <HighlightedCode source={source} language={language} />
-            ) : (
-              <code {...props}>{children}</code>
-            );
-          },
-          img({ node: _node, alt = "", ...props }) {
-            return <PreviewImage alt={alt} rootId={rootId} path={path} {...props} />;
-          },
-        }}
-      >
+      <ReactMarkdown remarkPlugins={[remarkGfm]} rehypePlugins={[rehypeRaw, rehypeSanitize]} components={components}>
         {source}
       </ReactMarkdown>
     </article>

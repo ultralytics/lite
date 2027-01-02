@@ -20,6 +20,7 @@ fn antigravity_restores_the_recorded_conversation() {
         provider_session_id: None,
         fork: None,
         pick: false,
+        chat: false,
     };
     assert!(session_arguments(&launch).unwrap().is_empty());
     launch.resume = true;
@@ -100,6 +101,25 @@ fn codex_flags_preserve_lites_server_and_workspace() {
     assert!(check_session_flags("gemini".into(), "--settings {}".into()).is_err());
     assert!(check_session_flags("gemini".into(), "--gemini_dir /tmp/g".into()).is_err());
     assert!(check_session_flags("gemini".into(), "--mode auto --effort high".into()).is_ok());
+}
+
+#[cfg(windows)]
+#[test]
+fn a_path_on_another_share_is_refused_before_it_is_resolved() {
+    let root = fs::canonicalize(std::env::temp_dir()).unwrap();
+    assert_eq!(
+        scoped_path(&root, Path::new(&path_text(&root))),
+        Ok(root.clone())
+    );
+    for path in [
+        r"\\127.0.0.1\lite-missing\x.png",
+        r"/\127.0.0.1\lite-missing\x.png",
+    ] {
+        assert_eq!(
+            scoped_path(&root, Path::new(path)),
+            Err("Path is outside the selected folder".into())
+        );
+    }
 }
 
 #[test]
@@ -669,6 +689,7 @@ impl Workspace {
             roots(),
             id.into(),
             self.path("tracked.txt"),
+            Some(true),
         ))
         .unwrap();
         assert!(
@@ -704,6 +725,7 @@ impl Workspace {
             resume: false,
             fork: None,
             pick: false,
+            chat: false,
             cols: 80,
             rows: 24,
         }
@@ -721,8 +743,12 @@ impl Workspace {
     }
 
     fn type_text(&self, session_id: &str, text: &str) {
-        let data = text.as_bytes().to_vec();
-        block_on(write_session(self.sessions(), session_id.into(), data)).unwrap();
+        block_on(write_session(
+            self.sessions(),
+            session_id.into(),
+            text.into(),
+        ))
+        .unwrap();
     }
 
     fn events(&self, name: &str) -> std::sync::mpsc::Receiver<serde_json::Value> {
@@ -1076,7 +1102,7 @@ fn terminal_sessions_run_reattach_watch_agents_and_exit() {
     let conversation = uuid::Uuid::new_v4().to_string();
     for run in ["run-1", "run-2"] {
         let provider_sessions = workspace.app.state::<ProviderSessions>();
-        record_antigravity_session(
+        record_provider_session(
             workspace.handle(),
             sessions(),
             provider_sessions,
@@ -1114,9 +1140,9 @@ fn terminal_sessions_run_reattach_watch_agents_and_exit() {
     workspace.type_text(&id, "exit 3\r");
     assert_eq!(
         next(&exits),
-        serde_json::json!({ "sessionId": id, "runId": "run-2" })
+        serde_json::json!({ "sessionId": id, "runId": "run-2", "error": null })
     );
-    assert!(block_on(write_session(sessions(), id.clone(), b"x".to_vec())).is_err());
+    assert!(block_on(write_session(sessions(), id.clone(), "x".into())).is_err());
 
     // The rebuild mode reports completion through the private OSC 6973 marker. The folder is no Git
     // checkout, so its pull fails at once. A stopped session reports its exit like one that ended.
@@ -1693,6 +1719,7 @@ fn every_agent_starts_resumes_and_forks_its_own_conversation() {
         provider_session_id,
         fork,
         pick: false,
+        chat: false,
     };
     let cases: [(SessionCommand, &[&str]); 10] = [
         (
@@ -1808,7 +1835,7 @@ fn agents_sign_in_launch_and_report_through_their_own_cli() {
     // A CLI is found on the user's PATH and updated by whoever installed it: npm, or Antigravity itself
     for agent in ["codex", "gemini"] {
         assert!(
-            block_on(agent_availability(app(), agent.into(), None))
+            block_on(agent_availability(app(), agent.into(), None, None))
                 .unwrap()
                 .available
         );

@@ -12,6 +12,7 @@ use std::{
     sync::{
         Arc, Condvar, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
+        mpsc,
     },
     thread,
     time::{Duration, Instant, SystemTime},
@@ -109,15 +110,29 @@ fn spawn_group(command: &mut Command) -> std::io::Result<std::process::Child> {
     command.spawn()
 }
 
-fn stop_group(mut child: std::process::Child) {
+fn kill_group(id: u32) {
     #[cfg(unix)]
     let _ = Command::new("kill")
-        .args(["-KILL", "--", &format!("-{}", child.id())])
+        .args(["-KILL", "--", &format!("-{id}")])
         .status();
     #[cfg(windows)]
     let _ = Command::new("taskkill")
-        .args(["/T", "/F", "/PID", &child.id().to_string()])
+        .args(["/T", "/F", "/PID", &id.to_string()])
         .status();
+}
+
+// Reads to the end and keeps the last of it, which is where a program says why it stopped.
+fn read_tail(mut reader: impl Read, limit: usize) -> Vec<u8> {
+    let (mut tail, mut buffer) = (Vec::new(), [0_u8; 4096]);
+    while let Ok(count @ 1..) = reader.read(&mut buffer) {
+        tail.extend_from_slice(&buffer[..count]);
+        tail.drain(..tail.len().saturating_sub(limit));
+    }
+    tail
+}
+
+fn stop_group(mut child: std::process::Child) {
+    kill_group(child.id());
     let _ = child.kill();
     // A child running as root through pkexec ignores Lite's kill, so its end is awaited off this thread.
     thread::spawn(move || {
@@ -444,7 +459,8 @@ const CODEX_PROVIDERS: [CodexProvider; 4] = [
 
 struct PtySession {
     child: Box<dyn Child + Send + Sync>,
-    master: Box<dyn MasterPty + Send>,
+    // Absent for a chat session, which runs over pipes.
+    master: Option<Box<dyn MasterPty + Send>>,
     // Shared so a write takes only this session's lock: a paste into a busy child blocks on the tty,
     // and holding the whole session table for that would stall every other tab's resize and stop.
     writer: Arc<Mutex<Box<dyn Write + Send>>>,
@@ -541,6 +557,13 @@ fn stop_pty(session: &mut PtySession) -> Result<(), String> {
         .try_wait()
         .map_err(|error| error.to_string())?
         .is_none();
+    // Closing a PTY hangs up its process group, which pipes do not.
+    if running
+        && session.master.is_none()
+        && let Some(id) = session.child.process_id()
+    {
+        kill_group(id);
+    }
     let kill_error = running
         .then(|| session.child.kill().err().map(|error| error.to_string()))
         .flatten();
@@ -792,6 +815,8 @@ struct CodexServerState {
 struct PtyExit {
     session_id: String,
     run_id: String,
+    // The last a chat session's CLI wrote to stderr, which no terminal shows.
+    error: Option<String>,
 }
 
 #[derive(Clone, Serialize)]
@@ -1138,7 +1163,7 @@ fn ssh_stream(
         thread::spawn(move || stdin.write_all(&input).map_err(|error| error.to_string()))
     });
     let mut stdout = child.stdout.take().ok_or("Could not read SSH output")?;
-    let mut stderr = child.stderr.take().ok_or("Could not read SSH errors")?;
+    let stderr = child.stderr.take().ok_or("Could not read SSH errors")?;
     let (sender, receiver) = std::sync::mpsc::sync_channel(1);
     let output = thread::spawn(move || {
         let mut buffer = [0_u8; 8192];
@@ -1157,20 +1182,7 @@ fn ssh_stream(
             }
         }
     });
-    let errors = thread::spawn(move || {
-        let mut output = Vec::new();
-        let mut buffer = [0_u8; 4096];
-        while let Ok(count) = stderr.read(&mut buffer) {
-            if count == 0 {
-                break;
-            }
-            output.extend_from_slice(&buffer[..count]);
-            if output.len() > 16_384 {
-                output.drain(..output.len() - 16_384);
-            }
-        }
-        output
-    });
+    let errors = thread::spawn(move || read_tail(stderr, 16_384));
     let started = Instant::now();
     let mut status = None;
     let mut output_open = true;
@@ -1298,6 +1310,18 @@ fn scoped_ssh_script(root: &SshRoot, path: &str, command: &str) -> Result<String
     Ok(ssh_file_script(&path, &format!("{scope}{command}")))
 }
 
+fn scoped_path(root: &Path, path: &Path) -> Result<PathBuf, String> {
+    // Resolving a Windows path on another share would already contact that machine.
+    if path.components().next() != Path::new(&path_text(root)).components().next() {
+        return Err("Path is outside the selected folder".into());
+    }
+    let path = fs::canonicalize(path).map_err(|error| error.to_string())?;
+    if !path.starts_with(root) {
+        return Err("Path is outside the selected folder".into());
+    }
+    Ok(path)
+}
+
 // Deletion scopes the selected entry through its canonical parent rather than canonicalizing the
 // entry itself: following a symlink here would delete its target instead of the link the user chose.
 fn scoped_entry(root: &Path, path: &str) -> Result<PathBuf, String> {
@@ -1306,11 +1330,7 @@ fn scoped_entry(root: &Path, path: &str) -> Result<PathBuf, String> {
         return Err("Path is outside the selected folder".into());
     };
     let parent = path.parent().ok_or("Path is outside the selected folder")?;
-    let parent = fs::canonicalize(parent).map_err(|error| error.to_string())?;
-    if !parent.starts_with(root) {
-        return Err("Path is outside the selected folder".into());
-    }
-    Ok(parent.join(name))
+    Ok(scoped_path(root, parent)?.join(name))
 }
 
 fn remove_entry(path: &Path) -> Result<(), String> {
@@ -2849,6 +2869,22 @@ pub fn antigravity_title() -> Result<(), String> {
     })
 }
 
+// A chat has no status line or title command, so the page passes on the same fields from its protocol.
+#[tauri::command]
+async fn record_usage<R: Runtime>(
+    app: AppHandle<R>,
+    session_id: String,
+    agent: String,
+    account: Option<String>,
+    status: serde_json::Value,
+) -> Result<(), String> {
+    uuid::Uuid::parse_str(&session_id).map_err(|_| "Invalid session ID")?;
+    let directory = usage_directory(&app, &agent, account.as_deref())?;
+    fs::create_dir_all(&directory).map_err(|error| error.to_string())?;
+    let path = directory.join(format!("usage-{session_id}.json"));
+    write_usage_snapshot(&status, &path_text(&path), agent == "claude").map(drop)
+}
+
 #[tauri::command]
 fn default_directory<R: Runtime>(
     app: AppHandle<R>,
@@ -4115,8 +4151,9 @@ async fn record_codex_session(
     .map_err(|error| error.to_string())?
 }
 
+// The conversation a running session reports, from Antigravity's title or a chat's own protocol.
 #[tauri::command]
-fn record_antigravity_session<R: Runtime>(
+fn record_provider_session<R: Runtime>(
     app: AppHandle<R>,
     sessions: State<'_, Sessions>,
     provider_sessions: State<'_, ProviderSessions>,
@@ -4124,7 +4161,6 @@ fn record_antigravity_session<R: Runtime>(
     run_id: String,
     provider_session_id: String,
 ) -> Result<(), String> {
-    uuid::Uuid::parse_str(&provider_session_id).map_err(|_| "Invalid conversation ID")?;
     let running = sessions.0.lock().map_err(|error| error.to_string())?;
     if running
         .get(&session_id)
@@ -5288,8 +5324,13 @@ fn session_arguments(launch: &SessionCommand<'_>) -> Result<Vec<String>, String>
         provider_session_id,
         fork,
         pick,
+        chat,
         ..
     } = *launch;
+    // The page opens every other chat's conversation through the CLI's own protocol.
+    if chat && agent != "claude" {
+        return Ok(Vec::new());
+    }
     // A fork copies a saved conversation and then starts as a new one would.
     let fork = match (agent, fork) {
         ("claude", Some(parent)) => vec!["--resume".into(), parent.into(), "--fork-session".into()],
@@ -5307,7 +5348,7 @@ fn session_arguments(launch: &SessionCommand<'_>) -> Result<Vec<String>, String>
         .collect()),
         "qwen" => Ok(vec![
             if resume { "--resume" } else { "--session-id" }.into(),
-            session_id.into(),
+            provider_session_id.unwrap_or(session_id).into(),
         ]),
         "gemini" => Ok(provider_session_id
             .map(|id| vec!["--conversation".into(), id.into()])
@@ -5325,6 +5366,54 @@ fn session_arguments(launch: &SessionCommand<'_>) -> Result<Vec<String>, String>
         _ => Err("Unknown session type".into()),
     }
     .map(|arguments| [fork, arguments].concat())
+}
+
+// What makes a CLI speak its JSON protocol over pipes. Codex, Antigravity and Kimi reject their own flags
+// after the subcommand, so this ends the command line.
+fn chat_arguments(agent: &str) -> &'static [&'static str] {
+    match agent {
+        "claude" => &[
+            "--print",
+            "--verbose",
+            "--input-format=stream-json",
+            "--output-format=stream-json",
+            "--include-partial-messages",
+            "--thinking-display=summarized",
+            "--permission-prompt-tool=stdio",
+            // The chat shows no question form, and without this tool Claude asks in its reply.
+            "--disallowedTools=AskUserQuestion",
+            "--allow-dangerously-skip-permissions",
+        ],
+        "codex" => &["app-server", "--listen", "stdio://"],
+        "gemini" => &["acp", "--stdio"],
+        "kimi" => &["acp"],
+        _ => &["--acp"],
+    }
+}
+
+// `codex app-server` refuses a profile, so its settings are handed to the page, which opens the
+// conversation with them. The command line would show any key among them to other users.
+fn take_codex_profile<R: Runtime>(
+    app: &AppHandle<R>,
+    command: &mut CommandBuilder,
+    account: Option<&str>,
+) -> Result<Option<String>, String> {
+    let argv = command.get_argv_mut();
+    let Some(at) = argv.iter().position(|item| item == "--profile") else {
+        return Ok(None);
+    };
+    argv.remove(at);
+    let name = argv.remove(at).to_string_lossy().into_owned();
+    let path = provider_home(app, "codex", account)?.join(format!("{name}.config.toml"));
+    let settings = match fs::read_to_string(&path) {
+        // An account shares a default configuration that does not have to exist.
+        Err(_) if name == ACCOUNT_PROFILE => return Ok(None),
+        contents => contents.map_err(|error| format!("{}: {error}", path.display()))?,
+    };
+    let params: serde_json::Value = toml_edit::de::from_str(&settings)
+        .map_err(|error| format!("{}: {error}", path.display()))?;
+    let message = serde_json::json!({ "method": "lite/profile", "params": params });
+    Ok(Some(format!("{message}\n")))
 }
 
 // Flags the user typed for a session, split as a shell would. A flag that takes control of which
@@ -5614,7 +5703,12 @@ struct SessionCommand<'a> {
     fork: Option<&'a str>,
     // The new session opens on the CLI's own list of saved conversations.
     pick: bool,
+    chat: bool,
 }
+
+// Antigravity ignores the settings that select a key ahead of the subcommand that serves a chat.
+const GEMINI_KEY_IN_CHAT: &str =
+    "Chat view cannot use the Gemini key saved in Lite. Use Antigravity in a terminal session.";
 
 fn antigravity_settings(title: &str, api_key: bool) -> String {
     let mut settings = serde_json::json!({
@@ -5801,6 +5895,9 @@ fn agent_command<R: Runtime>(
         .filter(|_| launch.account.is_none())
         .and_then(|(_, variable)| saved_api_key(app, agent, provider).map(|key| (variable, key)));
     if agent == "gemini" {
+        if launch.chat && key.is_some() {
+            return Err(GEMINI_KEY_IN_CHAT.into());
+        }
         let executable = std::env::current_exe().map_err(|error| error.to_string())?;
         let title = format!(
             "{} --antigravity-title",
@@ -5862,6 +5959,7 @@ async fn agent_availability<R: Runtime>(
     app: AppHandle<R>,
     agent: String,
     provider: Option<String>,
+    chat: Option<bool>,
 ) -> Result<Availability, String> {
     let status = |available, installable, detail: String| {
         Ok(Availability {
@@ -5881,6 +5979,9 @@ async fn agent_availability<R: Runtime>(
     };
     if !agent_executable(&agent).is_some_and(executable_exists) {
         return status(false, true, missing.into());
+    }
+    if chat == Some(true) && agent == "gemini" && saved_api_key(&app, &agent, None).is_some() {
+        return status(false, false, GEMINI_KEY_IN_CHAT.into());
     }
     if agent == "codex"
         && let Some(codex_provider) = codex_provider(provider.as_deref())
@@ -6144,7 +6245,7 @@ fn run_installer<R: Runtime>(
         .stderr(Stdio::piped());
     let mut child = spawn_group(&mut command)
         .map_err(|error| format!("Could not run the {name} installer: {error}"))?;
-    let mut stderr = child
+    let stderr = child
         .stderr
         .take()
         .ok_or("Could not read installer errors")?;
@@ -6156,17 +6257,7 @@ fn run_installer<R: Runtime>(
     }
     *slot = InstallSlot::Running(child);
     drop(slot);
-    let mut detail = Vec::with_capacity(16_384);
-    let mut buffer = [0_u8; 4096];
-    while let Ok(count) = stderr.read(&mut buffer) {
-        if count == 0 {
-            break;
-        }
-        detail.extend_from_slice(&buffer[..count]);
-        if detail.len() > 16_384 {
-            detail.drain(..detail.len() - 16_384);
-        }
-    }
+    let detail = read_tail(stderr, 16_384);
     let mut slot = installer.0.lock().map_err(|error| error.to_string())?;
     let InstallSlot::Running(mut child) = std::mem::take(&mut *slot) else {
         return Ok(false);
@@ -6702,8 +6793,81 @@ struct SessionLaunch {
     // The conversation `fork_source` found for this new session to copy.
     fork: Option<String>,
     pick: bool,
+    // Runs the CLI's JSON protocol over pipes for the chat view instead of its terminal interface.
+    chat: bool,
     cols: u16,
     rows: u16,
+}
+
+type SessionStreams = (
+    Box<dyn Child + Send + Sync>,
+    Box<dyn Read + Send>,
+    Box<dyn Write + Send>,
+    Option<Box<dyn MasterPty + Send>>,
+);
+
+fn open_pty(command: CommandBuilder, cols: u16, rows: u16) -> Result<SessionStreams, String> {
+    let pair = native_pty_system()
+        .openpty(PtySize {
+            rows,
+            cols,
+            pixel_width: 0,
+            pixel_height: 0,
+        })
+        .map_err(|error| error.to_string())?;
+    let mut child = pair
+        .slave
+        .spawn_command(command)
+        .map_err(|error| error.to_string())?;
+    drop(pair.slave);
+    match (pair.master.try_clone_reader(), pair.master.take_writer()) {
+        (Ok(reader), Ok(writer)) => Ok((child, reader, writer, Some(pair.master))),
+        (Err(error), _) | (_, Err(error)) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            Err(error.to_string())
+        }
+    }
+}
+
+// A PTY would echo and wrap a chat's JSON. The receiver gets the end of stderr once the CLI closes it.
+fn open_pipes(
+    command: &CommandBuilder,
+) -> Result<(SessionStreams, mpsc::Receiver<String>), String> {
+    let argv = command.get_argv();
+    let mut piped = Command::new(&argv[0]);
+    piped
+        .args(&argv[1..])
+        .env_clear()
+        .envs(command.iter_full_env_as_str())
+        // The page shows what stderr ends with as plain text.
+        .env("NO_COLOR", "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    if let Some(cwd) = command.get_cwd() {
+        piped.current_dir(cwd);
+    }
+    // A console program started by a windowed app opens a console of its own.
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        piped.creation_flags(windows::Win32::System::Threading::CREATE_NO_WINDOW.0);
+    }
+    let mut child = spawn_group(&mut piped).map_err(|error| error.to_string())?;
+    let (Some(stdin), Some(stdout), Some(stderr)) =
+        (child.stdin.take(), child.stdout.take(), child.stderr.take())
+    else {
+        stop_group(child);
+        return Err("Could not open the session's pipes".into());
+    };
+    let (sender, errors) = mpsc::channel();
+    thread::spawn(move || {
+        let tail = read_tail(stderr, 4096);
+        let _ = sender.send(String::from_utf8_lossy(&tail).trim().to_owned());
+    });
+    let streams: SessionStreams = (Box::new(child), Box::new(stdout), Box::new(stdin), None);
+    Ok((streams, errors))
 }
 
 #[tauri::command]
@@ -6734,6 +6898,7 @@ async fn spawn_session<R: Runtime>(
         resume,
         fork,
         pick,
+        chat,
         cols,
         rows,
     } = launch;
@@ -6779,12 +6944,23 @@ async fn spawn_session<R: Runtime>(
         if ssh.as_ref().map(|root| &root.host) != host.as_ref() {
             return Err("The remote workspace permission is no longer available".into());
         }
-        let cwd = match &ssh {
+        let folder = match &ssh {
             Some(root) => PathBuf::from(&root.path),
             None => root_path(&roots, &root_id)?,
         };
-        (ssh, cwd)
+        if chat && path_text(&folder) != cwd {
+            return Err(
+                "Chat requires trust for this folder. Open it again to review the path.".into(),
+            );
+        }
+        (ssh, folder)
     };
+    if !signing_in
+        && matches!(agent.as_str(), "codex" | "gemini" | "kimi" | "qwen")
+        && let Some(saved_provider_session_id) = provider_sessions.get(&session_id)?
+    {
+        provider_session_id = Some(saved_provider_session_id);
+    }
     // A tab whose provider history was removed starts again instead of becoming permanently unusable.
     let claude_launch = (resume && !signing_in && agent == "claude" && ssh.is_none()).then(|| {
         let held = provider_sessions.0.lock();
@@ -6804,9 +6980,17 @@ async fn spawn_session<R: Runtime>(
     let mut resume = resume
         && match agent.as_str() {
             "claude" if ssh.is_none() => claude_launch.as_ref().is_some_and(|(_, resume)| *resume),
-            "qwen" if ssh.is_none() => qwen_session_path(&app, &session_id).is_some(),
+            "qwen" if ssh.is_none() => {
+                qwen_session_path(&app, provider_session_id.as_deref().unwrap_or(&session_id))
+                    .is_some()
+            }
             _ => true,
         };
+    // The page opens a chat's conversation itself, so it is told the id a terminal's goes by.
+    if chat && agent == "qwen" {
+        provider_session_id =
+            resume.then(|| provider_session_id.unwrap_or_else(|| session_id.clone()));
+    }
     if resume
         && let Some(root) = ssh.clone()
         && matches!(agent.as_str(), "claude" | "qwen")
@@ -6858,12 +7042,6 @@ async fn spawn_session<R: Runtime>(
             uuid::Uuid::new_v4().to_string()
         });
     }
-    if !signing_in
-        && matches!(agent.as_str(), "codex" | "gemini" | "kimi")
-        && let Some(saved_provider_session_id) = provider_sessions.get(&session_id)?
-    {
-        provider_session_id = Some(saved_provider_session_id);
-    }
     // An id the tab already holds is recorded here too, so no other tab claims that same session.
     if let Some(known) = provider_session_id.as_deref() {
         let _ = update_provider_session(
@@ -6876,11 +7054,13 @@ async fn spawn_session<R: Runtime>(
     let stale = {
         let mut running = sessions.0.lock().map_err(|error| error.to_string())?;
         if let Some(session) = running.get_mut(&session_id) {
-            if session
-                .child
-                .try_wait()
-                .map_err(|error| error.to_string())?
-                .is_none()
+            // A reloaded page lost the state of a chat's protocol, so a chat resumes in a new process.
+            if session.master.is_some()
+                && session
+                    .child
+                    .try_wait()
+                    .map_err(|error| error.to_string())?
+                    .is_none()
             {
                 // Its run id names the events that follow, the exit included.
                 reattach_output(&session.output, &session.backlog, output)?;
@@ -6900,6 +7080,7 @@ async fn spawn_session<R: Runtime>(
     // session that never stopped. One it lists without a process has stopped, and resumes as any other.
     let id = provider_session_id.as_deref().unwrap_or(&session_id);
     let background = resume
+        && !chat
         && agent == "claude"
         && ssh.is_none()
         && agent_cli(&app, "claude", account.as_deref())
@@ -6968,14 +7149,6 @@ async fn spawn_session<R: Runtime>(
     let output = Arc::new(Mutex::new(output));
     let alive = Arc::new(AtomicBool::new(true));
     let backlog = Arc::new(Backlog::default());
-    let pair = native_pty_system()
-        .openpty(PtySize {
-            rows,
-            cols,
-            pixel_width: 0,
-            pixel_height: 0,
-        })
-        .map_err(|error| error.to_string())?;
     let launch = SessionCommand {
         agent: &agent,
         provider: provider.as_deref(),
@@ -6988,6 +7161,7 @@ async fn spawn_session<R: Runtime>(
         provider_session_id: provider_session_id.as_deref(),
         fork: fork.as_deref(),
         pick,
+        chat,
     };
     let mut command = if let Some(root) = ssh.as_ref() {
         ssh_session_command(root, &launch, initial_prompt.as_deref())?
@@ -7040,41 +7214,62 @@ async fn spawn_session<R: Runtime>(
     if ssh.is_none() && !background {
         command.args(&flags);
     }
+    // What the page reads before anything the CLI writes.
+    let mut preface = Vec::new();
+    if chat {
+        if agent == "codex"
+            && let Some(profile) = take_codex_profile(&app, &mut command, account.as_deref())?
+        {
+            preface = profile.into_bytes();
+        }
+        let id = provider_session_id.as_deref().unwrap_or(&session_id);
+        if agent == "claude"
+            && resume
+            && let Some(path) = project_transcript(
+                &provider_home(&app, "claude", account.as_deref())?,
+                &format!("{id}.jsonl"),
+            )
+        {
+            // Bound replay before sending it over the bridge, including messages with inline images.
+            let history = file_tail(&path, 20_000_000).unwrap_or_default();
+            let messages = history
+                .lines()
+                .rev()
+                .filter(|line| {
+                    line.starts_with('{')
+                        && line.contains(r#""isSidechain":false"#)
+                        && (line.contains(r#""type":"user""#)
+                            || line.contains(r#""type":"assistant""#))
+                })
+                .take(400)
+                .collect::<Vec<_>>();
+            for line in messages.into_iter().rev() {
+                preface.extend_from_slice(line.as_bytes());
+                preface.push(b'\n');
+            }
+        }
+        command.args(chat_arguments(&agent));
+    }
     configure_session_command(
         &mut command,
         ssh.is_none().then_some(cwd.as_path()),
         theme.as_deref(),
     );
-    let mut child = match pair.slave.spawn_command(command) {
-        Ok(child) => child,
-        Err(error) => {
-            return Err(if agent == "shell" {
-                error.to_string()
-            } else {
-                let executable = agent_executable(&agent).unwrap_or(&agent);
-                format!(
-                    "Could not start {executable}. Install its CLI and make sure it is available in your PATH. {error}"
-                )
-            });
-        }
+    let opened = if chat {
+        open_pipes(&command).map(|(streams, errors)| (streams, Some(errors)))
+    } else {
+        open_pty(command, cols, rows).map(|streams| (streams, None))
     };
-    drop(pair.slave);
-    let reader = match pair.master.try_clone_reader() {
-        Ok(reader) => reader,
-        Err(error) => {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(error.to_string());
+    let ((mut child, reader, writer, master), errors) = opened.map_err(|error| {
+        if agent == "shell" {
+            error
+        } else {
+            let executable = agent_executable(&agent).unwrap_or(&agent);
+            format!(
+                "Could not start {executable}. Install its CLI and make sure it is available in your PATH. {error}"
+            )
         }
-    };
-    let writer = match pair.master.take_writer() {
-        Ok(writer) => writer,
-        Err(error) => {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(error.to_string());
-        }
-    };
+    })?;
     let mut running = match sessions.0.lock() {
         Ok(running) => running,
         Err(error) => {
@@ -7087,7 +7282,7 @@ async fn spawn_session<R: Runtime>(
         session_id.clone(),
         PtySession {
             child,
-            master: pair.master,
+            master,
             writer: Arc::new(Mutex::new(writer)),
             output: output.clone(),
             run_id: run_id.clone(),
@@ -7106,13 +7301,16 @@ async fn spawn_session<R: Runtime>(
     thread::spawn(move || {
         // Bytes go to the page as bytes over the session's channel; an event would spell each one
         // out as a JSON number.
-        forward_output(reader, &backlog, &event_alive, |bytes| {
+        let mut send = |bytes: &[u8]| {
             if let Ok(channel) = output.lock().map(|channel| channel.clone()) {
                 // A page reload drops its callback before the next page reattaches. Losing output
                 // during that gap must not turn into a process stop; spawn_session replaces this channel.
                 let _ = channel.send(InvokeResponseBody::Raw(bytes.to_vec()));
             }
-        });
+        };
+        forward_output(preface.as_slice(), &backlog, &event_alive, &mut send);
+        drop(preface);
+        forward_output(reader, &backlog, &event_alive, &mut send);
         let completed = output_app
             .state::<Sessions>()
             .0
@@ -7141,11 +7339,15 @@ async fn spawn_session<R: Runtime>(
             PtyExit {
                 session_id: event_session_id,
                 run_id,
+                // A daemon the CLI left behind can hold stderr open, so this does not wait for long.
+                error: errors
+                    .and_then(|errors| errors.recv_timeout(Duration::from_millis(500)).ok())
+                    .filter(|error| !error.is_empty()),
             },
         );
     });
 
-    if !signing_in && provider_session_id.is_none() && agent == "kimi" {
+    if !signing_in && !chat && provider_session_id.is_none() && agent == "kimi" {
         let discovery_app = app.clone();
         let discovery_session_id = session_id.clone();
         let discovery_ssh = ssh.clone();
@@ -7395,7 +7597,7 @@ fn watch_shell_agent<R: Runtime>(
 async fn write_session(
     sessions: State<'_, Sessions>,
     session_id: String,
-    data: Vec<u8>,
+    data: String,
 ) -> Result<(), String> {
     let writer = {
         let sessions = sessions.0.lock().map_err(|error| error.to_string())?;
@@ -7408,7 +7610,9 @@ async fn write_session(
     // A full tty blocks the write until the child reads, so it runs off the async workers.
     tauri::async_runtime::spawn_blocking(move || {
         let mut writer = writer.lock().map_err(|error| error.to_string())?;
-        writer.write_all(&data).map_err(|error| error.to_string())?;
+        writer
+            .write_all(data.as_bytes())
+            .map_err(|error| error.to_string())?;
         writer.flush().map_err(|error| error.to_string())
     })
     .await
@@ -7424,8 +7628,10 @@ fn resize_session(
 ) -> Result<(), String> {
     let sessions = sessions.0.lock().map_err(|error| error.to_string())?;
     let session = sessions.get(&session_id).ok_or("Session is not running")?;
-    session
-        .master
+    let Some(master) = &session.master else {
+        return Ok(());
+    };
+    master
         .resize(PtySize {
             rows,
             cols,
@@ -7550,10 +7756,7 @@ async fn list_directory(
     let root = root_path(&roots, &root_id)?;
     let hide_hidden = settings.hide_hidden.load(Ordering::Relaxed);
     tauri::async_runtime::spawn_blocking(move || {
-        let path = fs::canonicalize(path).map_err(|error| error.to_string())?;
-        if !path.starts_with(&root) {
-            return Err("Path is outside the selected folder".into());
-        }
+        let path = scoped_path(&root, Path::new(&path))?;
         let after =
             after.map(|cursor| directory_key(&cursor.name, &cursor.path, cursor.is_directory));
         let mut page = BTreeMap::new();
@@ -7725,6 +7928,7 @@ async fn read_image_file(
     roots: State<'_, Roots>,
     root_id: String,
     path: String,
+    from_chat: Option<bool>,
 ) -> Result<tauri::ipc::Response, String> {
     let bytes = if let Some(root) = ssh_root(&roots, &root_id)? {
         tauri::async_runtime::spawn_blocking(move || {
@@ -7742,7 +7946,16 @@ async fn read_image_file(
         .await
         .map_err(|error| error.to_string())??
     } else {
+        // Only a chat can supply an image path without the user opening or dropping a file.
+        let root = from_chat
+            .unwrap_or(false)
+            .then(|| root_path(&roots, &root_id))
+            .transpose()?;
         tauri::async_runtime::spawn_blocking(move || {
+            let path = match root {
+                Some(root) => scoped_path(&root, Path::new(&path))?,
+                None => PathBuf::from(path),
+            };
             let mut bytes = Vec::new();
             fs::File::open(path)
                 .and_then(|file| file.take(MAX_IMAGE_BYTES + 1).read_to_end(&mut bytes))
@@ -9320,7 +9533,7 @@ async fn read_usage<R: Runtime>(
         return Ok(None);
     }
     let fresh = fresh.unwrap_or(false);
-    let provider_session_id = if agent == "codex" || agent == "kimi" {
+    let provider_session_id = if matches!(agent.as_str(), "codex" | "kimi" | "qwen") {
         provider_sessions.get(&session_id)?
     } else {
         None
@@ -9413,7 +9626,10 @@ async fn read_usage<R: Runtime>(
                 )?;
                 Ok(usage.has_data().then_some(usage))
             }
-            "qwen" => Ok(qwen_session_path(&app, &session_id).and_then(|path| qwen_context(&path))),
+            "qwen" => {
+                let id = provider_session_id.as_deref().unwrap_or(&session_id);
+                Ok(qwen_session_path(&app, id).and_then(|path| qwen_context(&path)))
+            }
             "kimi" => {
                 let mut usage = provider_session_id
                     .as_deref()
@@ -10262,6 +10478,31 @@ async fn paste_clipboard(window: tauri::WebviewWindow) -> Result<bool, String> {
         .ok_or("The webview closed before pasting")?
 }
 
+#[cfg(target_os = "linux")]
+#[tauri::command]
+async fn read_clipboard_image(
+    window: tauri::WebviewWindow,
+) -> Result<tauri::ipc::Response, String> {
+    let (sender, mut receiver) = tauri::async_runtime::channel(1);
+    window
+        .with_webview(move |webview| {
+            use gtk::prelude::WidgetExt;
+            let clipboard = webview.inner().clipboard(&gtk::gdk::SELECTION_CLIPBOARD);
+            let result = clipboard.wait_for_image().map_or(Ok(Vec::new()), |image| {
+                image
+                    .save_to_bufferv("png", &[])
+                    .map_err(|error| error.to_string())
+            });
+            let _ = sender.try_send(result);
+        })
+        .map_err(|error| error.to_string())?;
+    let bytes = receiver
+        .recv()
+        .await
+        .ok_or("The webview closed before pasting")??;
+    Ok(tauri::ipc::Response::new(bytes))
+}
+
 // Tauri fills the About panel from the bundle config, which reaches it with only a name and version,
 // so the panel read as bare. macOS only: it is the one platform Tauri gives an application menu, and
 // setting one on Windows or Linux would put a native menu bar on a window that draws its own chrome.
@@ -10339,6 +10580,8 @@ pub fn run() {
             #[cfg(target_os = "macos")]
             write_clipboard,
             paste_clipboard,
+            #[cfg(target_os = "linux")]
+            read_clipboard_image,
             set_attention_badge,
             quote_dropped_paths,
             check_session_flags,
@@ -10353,7 +10596,8 @@ pub fn run() {
             spawn_session,
             codex_pickers,
             record_codex_session,
-            record_antigravity_session,
+            record_provider_session,
+            record_usage,
             fork_source,
             carry_conversation,
             write_session,
