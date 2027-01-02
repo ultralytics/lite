@@ -578,6 +578,9 @@ impl Workspace {
             "origin",
             "git@github.com:ultralytics/lite.git",
         ]);
+        // An upstream that is gone from the remote counts as not pushed
+        self.git(&["config", "branch.main.remote", "origin"]);
+        self.git(&["config", "branch.main.merge", "refs/heads/main"]);
         self.write("tracked.txt", "one\nthree\nfour\n");
         self.write("dir/a -> b.txt", "fresh\n");
         self.write("ignored.txt", "hidden");
