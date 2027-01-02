@@ -5,7 +5,10 @@
 
 import { describe, expect, spyOn, test } from "bun:test";
 import { Terminal } from "@xterm/xterm";
+import { createRoot } from "react-dom/client";
+import App from "../src/App";
 import { IS_MAC } from "../src/shortcuts";
+import type { Permissions } from "../src/types";
 import { calls, ipc } from "./setup";
 
 const settle = (ms = 0) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -106,19 +109,30 @@ const terminalFind = async () => {
 };
 const matches = () => pane().querySelector("[aria-live]")?.textContent ?? "";
 
+const permit = (fullDiskAccess: boolean, notifications: Permissions["notifications"]): Permissions => {
+  const value = { fullDiskAccess, notifications };
+  ipc.permissions = () => value;
+  return value;
+};
+const refocus = async () => {
+  window.dispatchEvent(new Event("focus"));
+  await settle();
+};
+const onboarding = () => (dialog()?.textContent?.includes("Set up Lite") ? dialog() : null);
+
 let shellId = "";
 let claude: Spawn;
 let worktreeId = "";
 
 describe("app", () => {
   test("starts up, switches theme, and opens settings, a new session and the palette", async () => {
-    for (const cmd of ["startup_ready", "local_repo", "notifications_supported"]) await recorded(cmd, 0);
+    for (const cmd of ["startup_ready", "local_repo", "permissions"]) await recorded(cmd, 0);
     const dark = document.documentElement.classList.contains("dark");
     await click(button(dark ? "Switch to light mode" : "Switch to dark mode"));
     expect(document.documentElement.classList.contains("dark")).toBe(!dark);
     expect(localStorage.getItem("lite.theme")).toBe(dark ? "light" : "dark");
     await press(",", "Comma", mod);
-    expect(dialog()?.textContent).toContain("Repositories folder");
+    await waitFor(() => dialog()?.textContent?.includes("Repositories folder"), "Settings dialog");
     await press("Escape", "Escape");
     await click(button("New session"));
     for (const agent of ["Codex", "Claude Code", "Shell"]) expect(dialog()?.textContent).toContain(agent);
@@ -760,7 +774,7 @@ describe("app", () => {
     };
     const settings = () => dialog()?.textContent ?? "";
     // Read each time Settings opens
-    ipc.notifications_supported = () => true;
+    permit(false, "authorized");
     ipc.hide_hidden_files = () => true;
     let keys: Record<string, string> = { codex: "sk-pr" };
     ipc.provider_auth = () => [
@@ -849,9 +863,30 @@ describe("app", () => {
     // On by default: turning it off is remembered, and turning it on asks the system, which can refuse
     await toggle("Notifications");
     expect(localStorage.getItem("lite.notifications")).toBe("false");
-    ipc.request_notification_permission = () => false;
+    ipc.request_permission = () => permit(false, "authorized");
     await toggle("Notifications");
-    await waitFor(() => settings().includes("Allow notifications for Lite"), "the refusal");
+    await waitFor(() => localStorage.getItem("lite.notifications") === "true", "notifications to turn back on");
+    await toggle("Notifications");
+    // Lite regaining focus while macOS is still asking must not lose the answer
+    ipc.request_permission = async () => {
+      await refocus();
+      permit(false, "denied");
+    };
+    await toggle("Notifications");
+    await waitFor(() => settings().includes("Blocked in macOS System Settings."), "the refusal");
+    from = calls.length;
+    await click(byText("Open Settings"));
+    expect(await recorded("request_permission", from)).toEqual({ kind: "notifications" });
+    permit(false, "authorized");
+    await refocus();
+    await waitFor(() => dialog()?.querySelector('[aria-label="Notifications"][aria-checked="true"]'), "the grant");
+    ipc.request_permission = () => permit(false, "authorized");
+    from = calls.length;
+    await click(byText("Enable Full Disk Access"));
+    expect(await recorded("request_permission", from)).toEqual({ kind: "fullDiskAccess" });
+    permit(true, "authorized");
+    await refocus();
+    await waitFor(() => settings().includes("Allowed"), "both permissions");
 
     let finish: (error: Error) => void = () => {};
     ipc.check_update = () => ({
@@ -1033,5 +1068,43 @@ describe("app", () => {
     const stopped = calls.slice(from).filter(([cmd]) => cmd === "stop_session").length;
     expect(stopped).toBeGreaterThan(1);
     expect(calls.slice(from).filter(([cmd]) => cmd === "delete_session_data").length).toBe(stopped);
+  });
+
+  test("onboarding opens on a new install only, and Escape or both grants finish it", async () => {
+    const saved = { ...localStorage };
+    const host = document.createElement("div");
+    document.body.appendChild(host);
+    try {
+      for (const [stored, grant] of [[null], [null, true], ["true"]] as const) {
+        permit(false, "notDetermined");
+        localStorage.clear();
+        if (stored) localStorage.setItem("lite.notifications", stored);
+        const from = calls.length;
+        const root = createRoot(host);
+        root.render(<App />);
+        await recorded("startup_ready", from);
+        if (stored) await settle(50);
+        else await waitFor(onboarding, "onboarding to open");
+        if (grant) {
+          ipc.request_permission = () => null;
+          await click(byText("Enable Full Disk Access"));
+          await waitFor(() => onboarding()?.textContent?.includes("turn on Lite"), "the Settings hint");
+          permit(true, "notDetermined");
+          await refocus();
+          await waitFor(() => byText("Continue"), "Full Disk Access grant on refocus");
+          ipc.request_permission = () => permit(true, "authorized");
+          await click(byText("Allow"));
+          await click(await waitFor(() => byText("Get Started"), "Get Started"));
+        } else if (!stored) await press("Escape", "Escape");
+        expect(onboarding()).toBeNull();
+        expect(localStorage.getItem("lite.notifications")).toBe("true");
+        root.unmount();
+      }
+    } finally {
+      host.remove();
+      ipc.permissions = () => null;
+      localStorage.clear();
+      for (const [key, value] of Object.entries(saved)) localStorage.setItem(key, value);
+    }
   });
 });

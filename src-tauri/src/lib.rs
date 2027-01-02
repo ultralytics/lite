@@ -179,7 +179,7 @@ static NOTIFICATION_DELEGATE: std::sync::OnceLock<objc2::rc::Retained<Notificati
 fn install_notification_delegate(app: &AppHandle) {
     use objc2::runtime::ProtocolObject;
 
-    if !notifications_supported() {
+    if !macos_app_bundle() {
         return;
     }
 
@@ -188,18 +188,21 @@ fn install_notification_delegate(app: &AppHandle) {
         .setDelegate(Some(ProtocolObject::from_ref(&**delegate)));
 }
 
-#[tauri::command]
-fn notifications_supported() -> bool {
-    macos_app_bundle()
+#[cfg(target_os = "macos")]
+fn macos_app_bundle() -> bool {
+    std::env::current_exe().is_ok_and(|executable| {
+        executable
+            .ancestors()
+            .any(|path| path.extension().is_some_and(|extension| extension == "app"))
+    })
 }
 
-fn macos_app_bundle() -> bool {
-    cfg!(target_os = "macos")
-        && std::env::current_exe().is_ok_and(|executable| {
-            executable
-                .ancestors()
-                .any(|path| path.extension().is_some_and(|extension| extension == "app"))
-        })
+#[cfg(target_os = "macos")]
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Permissions {
+    full_disk_access: bool,
+    notifications: &'static str,
 }
 
 #[tauri::command]
@@ -209,28 +212,89 @@ fn notification_session(pending: State<'_, PendingNotification>) -> Option<Strin
 
 #[cfg(target_os = "macos")]
 #[tauri::command]
-async fn request_notification_permission() -> Result<bool, String> {
-    use objc2_user_notifications::{UNAuthorizationOptions, UNUserNotificationCenter};
+async fn permissions() -> Result<Option<Permissions>, String> {
+    use objc2_user_notifications::{
+        UNAuthorizationStatus, UNNotificationSettings, UNUserNotificationCenter,
+    };
 
+    if !macos_app_bundle() {
+        return Ok(None);
+    }
     let (sender, receiver) = std::sync::mpsc::channel();
     UNUserNotificationCenter::currentNotificationCenter()
-        .requestAuthorizationWithOptions_completionHandler(
-            UNAuthorizationOptions::Alert | UNAuthorizationOptions::Sound,
-            &block2::RcBlock::new(move |granted: objc2::runtime::Bool, _| {
-                let _ = sender.send(granted.as_bool());
-            }),
+        .getNotificationSettingsWithCompletionHandler(&block2::RcBlock::new(
+            move |settings: std::ptr::NonNull<UNNotificationSettings>| {
+                // SAFETY: UserNotifications passes a valid settings object for the callback lifetime.
+                let state = match unsafe { settings.as_ref() }.authorizationStatus() {
+                    UNAuthorizationStatus::Authorized
+                    | UNAuthorizationStatus::Provisional
+                    | UNAuthorizationStatus::Ephemeral => "authorized",
+                    UNAuthorizationStatus::Denied => "denied",
+                    _ => "notDetermined",
+                };
+                let _ = sender.send(state);
+            },
+        ));
+    tauri::async_runtime::spawn_blocking(move || {
+        Ok(Some(Permissions {
+            full_disk_access: fs::File::open("/Library/Application Support/com.apple.TCC/TCC.db")
+                .is_ok(),
+            notifications: receiver
+                .recv_timeout(Duration::from_secs(5))
+                .map_err(|error| error.to_string())?,
+        }))
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+// Only macOS has permissions to ask for, so elsewhere the interface gets null.
+#[cfg(not(target_os = "macos"))]
+#[tauri::command]
+fn permissions() {}
+
+#[cfg(target_os = "macos")]
+#[tauri::command]
+async fn request_permission(kind: String) -> Result<(), String> {
+    use objc2_user_notifications::{UNAuthorizationOptions, UNUserNotificationCenter};
+
+    if kind == "fullDiskAccess" {
+        return open_external(
+            "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension?Privacy_AllFiles",
         );
-    tauri::async_runtime::spawn_blocking(move || receiver.recv())
-        .await
-        .map_err(|error| error.to_string())?
-        .map_err(|error| error.to_string())
+    }
+    let Some(before) = permissions().await? else {
+        return Ok(());
+    };
+    if before.notifications == "notDetermined" {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        UNUserNotificationCenter::currentNotificationCenter()
+            .requestAuthorizationWithOptions_completionHandler(
+                UNAuthorizationOptions::Alert | UNAuthorizationOptions::Sound,
+                &block2::RcBlock::new(move |_, _| {
+                    let _ = sender.send(());
+                }),
+            );
+        tauri::async_runtime::spawn_blocking(move || receiver.recv())
+            .await
+            .map_err(|error| error.to_string())?
+            .map_err(|error| error.to_string())?;
+        if permissions()
+            .await?
+            .is_some_and(|after| after.notifications != "notDetermined")
+        {
+            return Ok(());
+        }
+    } else if before.notifications == "authorized" {
+        return Ok(());
+    }
+    // macOS asks once, so an earlier refusal or a prompt it never showed can only change here.
+    open_external("x-apple.systempreferences:com.apple.Notifications-Settings.extension")
 }
 
 #[cfg(not(target_os = "macos"))]
 #[tauri::command]
-fn request_notification_permission() -> bool {
-    false
-}
+fn request_permission() {}
 
 #[cfg(target_os = "macos")]
 #[tauri::command]
@@ -240,7 +304,7 @@ fn send_notification(session_name: String, session_id: String) {
         UNMutableNotificationContent, UNNotificationRequest, UNUserNotificationCenter,
     };
 
-    if !notifications_supported() {
+    if !macos_app_bundle() {
         return;
     }
     let content = UNMutableNotificationContent::new();
@@ -6488,13 +6552,17 @@ fn open_external(url: &str) -> Result<(), String> {
     };
     #[cfg(all(unix, not(target_os = "macos")))]
     let mut command = Command::new("xdg-open");
-    command
+    let status = command
         .arg(url)
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status()
-        .map(|_| ())
-        .map_err(|error| format!("Could not open the link: {error}"))
+        .map_err(|error| format!("Could not open the link: {error}"))?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(format!("Could not open the link: {status}"))
+    }
 }
 
 fn configure_session_command(
@@ -10400,9 +10468,9 @@ pub fn run() {
             provider_auth,
             save_api_key,
             delete_api_key,
-            notifications_supported,
+            permissions,
+            request_permission,
             notification_session,
-            request_notification_permission,
             send_notification,
             check_update,
             install_update,

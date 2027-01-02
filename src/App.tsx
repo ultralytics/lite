@@ -152,6 +152,8 @@ import {
   agentLabel,
   defaultSessionName,
   folderName,
+  type PermissionKind,
+  type Permissions,
   repoName,
   type Session,
   type SignInTarget,
@@ -319,6 +321,9 @@ const SIDES = {
 } as const;
 const TerminalView = lazy(() => import("@/terminal").then((module) => ({ default: module.TerminalView })));
 const ReleaseNotes = lazy(() => import("@/code-preview").then((module) => ({ default: module.MarkdownPreview })));
+const PermissionOnboarding = lazy(() =>
+  import("@/permission-onboarding").then((module) => ({ default: module.PermissionOnboarding })),
+);
 // The version is known from the start, so the badge shows it throughout and only its color waits on
 // the answer: grey while asking, which is quieter than a spinner that would resize a chip this small.
 const BADGE_VARIANT = {
@@ -1800,6 +1805,9 @@ function App() {
   const [fileRequest, setFileRequest] = useState<{ path: string; line?: number }>();
   const clearFileRequest = useCallback(() => setFileRequest(undefined), []);
   const [notifications, setNotifications] = useState(() => localStorage.getItem(NOTIFICATIONS_KEY) !== "false");
+  // What macOS allows Lite, null where there is nothing to ask for.
+  const [permissions, setPermissions] = useState<Permissions | null>(null);
+  const [onboarding, setOnboarding] = useState(false);
   const [keepAwake, setKeepAwake] = useState(() => localStorage.getItem(KEEP_AWAKE_KEY) === "true");
   const [remoteSsh, setRemoteSsh] = useState(() => localStorage.getItem(REMOTE_SSH_KEY) === "true");
   const [closeWarningCount, setCloseWarningCount] = useState(0);
@@ -1899,6 +1907,7 @@ function App() {
   const visibleRef = useRef<Session[]>([]);
   const selectedRef = useRef<Session>(undefined);
   const notificationsRef = useRef(notifications);
+  const permissionSeq = useRef(0);
   const closeRef = useRef<(session: Session) => void>(() => {});
   const signInRef = useRef<(target: SignInTarget) => void>(() => {});
   // The inspector is memoized, so it gets a stable sign-in that reaches the current one.
@@ -2564,28 +2573,53 @@ function App() {
     };
   }, [clearAttention, endRun, markAttention, markDirectory, markWorking, markTitle, removeLogin]);
 
-  const changeNotifications = useCallback(async (enabled: boolean) => {
-    const stored = localStorage.getItem(NOTIFICATIONS_KEY);
-    if (enabled && !(await invoke<boolean>("request_notification_permission")))
-      throw new Error("Allow notifications for Lite in macOS System Settings.");
-    if (localStorage.getItem(NOTIFICATIONS_KEY) !== stored) return;
+  const saveNotifications = useCallback((enabled: boolean) => {
     localStorage.setItem(NOTIFICATIONS_KEY, String(enabled));
     notificationsRef.current = enabled;
     setNotifications(enabled);
   }, []);
 
+  // The latest read wins, whichever order macOS answers in.
+  const refreshPermissions = useCallback(async () => {
+    const seq = ++permissionSeq.current;
+    const next = await invoke<Permissions | null>("permissions");
+    if (seq === permissionSeq.current) setPermissions(next);
+    return next;
+  }, []);
+  const requestPermission = useCallback(
+    async (kind: PermissionKind) => {
+      await invoke("request_permission", { kind });
+      // The setting is what the user wants. What macOS allows is read apart from it.
+      if (kind === "notifications") saveNotifications(true);
+      await refreshPermissions();
+    },
+    [refreshPermissions, saveNotifications],
+  );
+  const finishOnboarding = useCallback(() => {
+    saveNotifications(notificationsRef.current);
+    setOnboarding(false);
+  }, [saveNotifications]);
+  // Onboarding opens on installs that have never settled notifications. One with sessions to interrupt gets only the
+  // macOS notification prompt.
   useEffect(() => {
     if (localStorage.getItem(NOTIFICATIONS_KEY) !== null) return;
-    void invoke<boolean>("notifications_supported")
-      .then((supported) =>
-        supported && localStorage.getItem(NOTIFICATIONS_KEY) === null ? changeNotifications(true) : undefined,
-      )
-      .catch(() => {
-        localStorage.setItem(NOTIFICATIONS_KEY, "false");
-        notificationsRef.current = false;
-        setNotifications(false);
-      });
-  }, [changeNotifications]);
+    void refreshPermissions()
+      .then((next) => {
+        if (!next) return;
+        if (sessionsRef.current.length && next.notifications === "notDetermined")
+          return requestPermission("notifications");
+        if (sessionsRef.current.length || (next.fullDiskAccess && next.notifications === "authorized"))
+          finishOnboarding();
+        else setOnboarding(true);
+      })
+      .catch(() => {});
+  }, [refreshPermissions, requestPermission, finishOnboarding]);
+  useEffect(() => {
+    if (!onboarding && settingsOpen !== true) return;
+    const read = () => void refreshPermissions().catch(() => {});
+    window.addEventListener("focus", read);
+    return () => window.removeEventListener("focus", read);
+  }, [onboarding, settingsOpen, refreshPermissions]);
 
   const changeKeepAwake = useCallback((enabled: boolean) => {
     localStorage.setItem(KEEP_AWAKE_KEY, String(enabled));
@@ -4437,6 +4471,15 @@ function App() {
               openRef.current(session);
             }}
           />
+          {onboarding && permissions ? (
+            <Suspense fallback={null}>
+              <PermissionOnboarding
+                permissions={permissions}
+                onRequest={requestPermission}
+                onFinish={finishOnboarding}
+              />
+            </Suspense>
+          ) : null}
           <SettingsDialog
             open={settingsOpen === true}
             tab={settingsTab}
@@ -4446,7 +4489,12 @@ function App() {
             }}
             onSignIn={signIn}
             notifications={notifications}
-            onNotificationsChange={changeNotifications}
+            onNotificationsChange={async (enabled) =>
+              enabled ? requestPermission("notifications") : saveNotifications(false)
+            }
+            permissions={permissions}
+            onRequestPermission={requestPermission}
+            onRefreshPermissions={refreshPermissions}
             keepAwake={keepAwake}
             onKeepAwakeChange={changeKeepAwake}
             remoteSsh={remoteSsh}
