@@ -10276,7 +10276,7 @@ fn describe_app(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
     let about = AboutMetadata {
         name: Some("Lite".into()),
         version: Some(app.package_info().version.to_string()),
-        copyright: Some("© 2026 Ultralytics Inc.".into()),
+        copyright: Some("© 2027 Ultralytics Inc.".into()),
         // Credits are a plain NSAttributedString in a short scroll view: no link attributes, so a URL
         // is dead text, and more than a line or two becomes a wall behind a scrollbar. The panel
         // already states the name, version and copyright, so this only says what Lite is. The

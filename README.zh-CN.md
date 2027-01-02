@@ -4,7 +4,6 @@
 
 # ⚡ Ultralytics Lite
 
-[![Ultralytics Actions](https://github.com/ultralytics/lite/actions/workflows/format.yml/badge.svg)](https://github.com/ultralytics/lite/actions/workflows/format.yml)
 [![CI](https://github.com/ultralytics/lite/actions/workflows/ci.yml/badge.svg)](https://github.com/ultralytics/lite/actions/workflows/ci.yml)
 [![Codecov](https://codecov.io/gh/ultralytics/lite/branch/main/graph/badge.svg)](https://codecov.io/gh/ultralytics/lite)
 

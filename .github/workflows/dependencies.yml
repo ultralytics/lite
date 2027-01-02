@@ -76,6 +76,6 @@ jobs:
             --label dependencies)
           echo "PR opened: $pr_url"
 
-          sleep 60 # Let format.yml + CI register their checks before --watch
+          sleep 60 # Let the checks register before --watch
           gh pr checks "$pr_url" --watch --fail-fast
           gh pr merge "$pr_url" --squash --delete-branch --admin
