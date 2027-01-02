@@ -1,72 +1,72 @@
 # AGENTS.md
 
-## Core Principles (CRITICAL)
+## Core Principles
 
-**Less is more. The simplest solution is the best solution.** The action hierarchy for every change: **Delete > Replace > Add**.
+**Delete > Replace > Add.** The best change removes code, the next best edits what exists, and new code is the last resort, because every line kept costs review, maintenance and runtime. Duplicated code, and work spent improving code that should not exist, are our most common failures. Apply these to code you write and to code you review:
 
-1. **Solve at the owner**: Put behavior in the code path that owns or observes it. For fixes, never guard a symptom with a staleness check, initialization flag, skip-first-call branch, or `try/except` around broken logic; relocate the trigger and delete the wrong path. For features, extend the existing owner rather than creating a parallel abstraction.
-2. **Search and reuse first**: Search the whole repository before creating a feature, component, helper, workflow, or utility. Reuse or adapt what exists, consolidate in-scope duplication in the shared owner, and delete duplicate paths. Three similar lines beat a helper nobody else calls.
-3. **Delete and modify existing code before creating new code**: Bugfixes are net-negative by default unless deletion and relocation are demonstrably impossible. A new file must first prove it cannot fit cleanly in an existing owner.
-4. **Keep scope minimal**: Implement only the simplest complete solution. Avoid impossible-state handling, speculative flags, compatibility shims, policy scaffolding, and unrelated cleanup. Tests are out of scope by default — rely on existing coverage and focused validation; only an uncovered, high-risk regression path justifies minimal new test code.
-5. **Ship zero-regression, production-ready changes**: Understand what you remove instead of retaining broken code as insurance. Remove unused imports, functions, types, files, and comments; run relevant cleanup checks; and thoroughly debug and validate the changed owner. Do not break existing features or workflows unless the PR intentionally removes them with evidence.
+1. **Question it first.** Reason from first principles, not from the code or request as given: what real problem does this solve, and what breaks without it? Never optimize, extend or fix something that should not exist. When it solves no real problem for anyone, outside users included, delete it if it is in scope, otherwise say so before building on it.
+2. **Deduplicate: modify existing code before adding new code.** Most duplication is new code written where existing code should have changed. Before adding a function, component, route, setting, workflow or file, search the whole repository for code that already does the job or nearly does it. Search for what the code does (the calls, constants, messages and strings it would contain), because a copy rarely has the same name. Then change that code to cover the new case: add a parameter or hook, or extract the shared part and call it from both places. Never copy a function, parent method or component to change one step, and never paste the same block into several places. When you add a shared owner, move every existing copy to it and delete the old code in the same PR. When the same change belongs in two copies, merge them first. Before opening a PR, compare every addition with the rest of the diff and with existing code outside it, and merge any copies. Keep two similar pieces only when they must behave differently, cannot share code, or merging them would leave more code, never because merging them is more work.
+3. **Fix causes, not symptoms, without growing the code.** Change the code that causes the problem instead of hiding it behind a guard, flag, retry or `try/except`, or keeping two copies of state in sync. A bug fix should add no net lines of code, not counting docs and comments: correct the faulty lines, or delete what made the bug possible. If it cannot, add the fewest lines that solve it, and be able to say what breaks without each one.
+4. **Keep it small: every line must earn its place.** Build the simplest complete solution to the problem at hand: no speculative options, compatibility shims, helpers with one caller, handling for states that cannot occur, or unrelated cleanup. There is no fixed line limit, but the more code a PR adds, not counting docs and comments, the stronger its reason must be for why it cannot be smaller. Add a test only for a high-risk path that existing tests miss.
+5. **Keep it fast.** Do not add latency, memory, network calls, bundle size or cost that the result does not need. Look for repeated work, extra requests and queries, and sequential calls that could be batched. When you touch a hot path or claim a speedup, measure the complete operation before and after, and drop an optimization that does not earn its code.
+6. **Ship it working.** Keep existing behavior unless removing it is the point of the change and the evidence shows nobody needs it. Run the real changed path, but never against production, remove everything the change leaves unused, and say what you did not verify.
 
-**Review gate:** for every addition, the reviewer decides whether deleting or changing existing code would have fixed the problem instead — if it would, that is a blocking finding. A missing or thin PR description is never itself a finding.
+**Review gate: duplication comes first, before looking for bugs.** Take each function, method, component, route, script and block of several lines the diff under review adds, one by one but with the searches batched, and search for its twin as principle 2 describes: in the rest of its file and parent class, elsewhere in the diff, and in the rest of the repository. Report every twin as a blocking finding, with the other copy's `file:line` and the change that leaves one owner, unless the code shows that a principle 2 exception applies. Then ask whether each addition should exist at all, whether deleting or modifying existing code would have been enough, and whether it makes anything measurably slower than the result needs. Those are blocking findings too, never suggestions. Judge the code, not the PR's title or description: they may be missing, outdated or wrong, and that is never a finding.
 
-NEVER push to `main`. NEVER force push. Always start work in a new git worktree (`git worktree add`) on a feature branch and open a PR — never edit the primary checkout directly, it may hold in-flight work.
-
-Repo-specific rules that sharpen these principles here:
-
-- **Stay quiet**: no indexing, file watchers, telemetry, cloud service, or idle background work beyond the single release check a release build makes after launch. Read files, Git state, and provider usage only on explicit user interaction, sample Activity only while the sidebar Activity view, Activity dialog, or Usage tab is visible, and bound file and terminal memory.
-- **Providers own their sign-in**: never read, copy, or proxy a CLI's credential store. A key the user hands to Lite is Lite's to keep — owner-only in the app data folder, handed to a session through the provider's environment variable, never written into provider configuration.
-- **Launch through the user's PATH**: a launched app inherits a bare PATH and the PATH given to a child does not locate the program, so resolve provider CLIs against the login shell's PATH and run them by full path.
-- **Platform behavior lives in Rust** and the interface stays platform-neutral, so macOS, Windows, and Linux share one codebase.
-- **Use the generated components in `src/components/ui/`** rather than local lookalikes, and verify their Tailwind variants against the attributes Base UI actually emits — `data-orientation` is not `data-vertical`, and a wrong variant fails silently and reads as a styling mistake.
-- **Preserve Lite’s visual defaults** unless explicitly asked to change them. Keep the 0.1.14 green, orange and red palette, the compact translucent toolbar floating inside the terminal, the Git and Usage selector colors and subtle borderless panels, and matching one-pixel sidebar dividers. Keep session search and its controls on one row whenever they fit.
-- **Lazy-load terminal and file-rendering dependencies**, and measure startup bundle changes before accepting new UI libraries.
-- **Keep the React contract camel-cased through Serde**, and remember every `Option` field arrives as `null` rather than as a missing key.
+**Follow-up reviews finish a review, they do not start it over.** Check that earlier findings are settled, then review everything that changed since the last review as strictly as the first time, including fixes the reviewer asked for. On code that was already reviewed, raise something new only if it is HIGH or CRITICAL. Accept a maintainer's decision, and any rejection that holds up in the code. In every review, give the smallest fix for each finding, preferably one that deletes or changes lines, and never ask for a guard, option, test or abstraction that the problem does not need.
 
 ## PR Workflow
 
-After opening a PR:
+Work on a feature branch in a new git worktree (`git fetch origin main && git worktree add --no-track ../<name> -b <branch> origin/main`), because the primary checkout may hold in-flight work. Read your full diff against the Core Principles and fix what you find, then open a PR. Never push to `main` and never force-push. After opening a PR:
 
-1. Wait for the automated PR review and auto-format commit from Ultralytics Actions (`format.yml`), then pull and address every finding.
-2. Review the full diff in-session against the Core Principles, performance, and the review gate above, then batch the fixes into one commit and push. After each round of bot or human commits, pull and resume the same reviewer on `<last-reviewed-sha>..HEAD` plus anything that delta could have invalidated. Repeat until the local head matches the live head.
-3. Hand off or merge only on a clean final pass: one cold full-diff review returning LGTM with no findings, on a head that is still live at merge time.
-4. Never fight other commits: Ultralytics Actions pushes auto-format and header commits, and multiple users may work on the same PR. `git pull --rebase` before pushing; never reset or revert commits you did not author.
-5. After the PR merges, clean up: remove local worktrees and branches for it, then `git checkout main && git pull`.
+1. **Wait for the `actions` check and the review**, then pull. The check pushes an auto-format commit when needed. `UltralyticsAssistant` posts the opening review, except on PRs opened by bots or by that account. Every push runs the check, so a green check does not mean that a review you requested has arrived: look for the review itself.
+2. **Handle every finding**, from `UltralyticsAssistant` and from people, suggestions included. Check each one against the code and the Core Principles first, since reviewers can be wrong:
+   - **Accept:** fix it at its owner, everywhere it applies, push all fixes together, and reply with the commit.
+   - **Reject:** reply with the evidence. Reject a finding whose fix would add code for a case that does not happen.
+   - **Do not let fixes grow the PR.** Look first for the fix that deletes or changes code. When a round of fixes adds more code than it removes, ask whether the code that attracts the findings should exist at all.
 
-## Commands
+   Reply in the finding's own thread and resolve it, or in the PR discussion if it has no thread. When you reject a person's finding, leave it for them to resolve. Silence is not an answer: the next review reads those replies.
 
-```bash
-bun install # applies the xterm patch; run before bun test
-bun run tauri dev
-bun run format # Biome --write
-bun run check  # Biome lint, tsgo, knip
-bun test       # one file: bun test tests/github-items.test.ts
-cargo fmt --check --manifest-path src-tauri/Cargo.toml
-cargo test --manifest-path src-tauri/Cargo.toml
-bun run tauri build --debug --no-bundle
-```
+3. **Request a new review** (`gh pr edit <number> --add-reviewer UltralyticsAssistant`) once your fixes are pushed, your replies are posted and the `actions` check for that push has finished, because a push does not start one. Then repeat from step 1. Skip it on that account's own PRs, when its last review left nothing blocking open on the live head, or when no commit or reply followed that review. Make **at most 3 requests per PR**, counting everyone's. Never flip code back and forth between findings: keep the version that fits the Core Principles and say why in the thread. Handle the last requested review like the others, then stop requesting. If a serious finding is still open, the approach is usually wrong: reconsider the change from principle 1, and comment on the PR with what is open and what you recommend, for a maintainer to decide.
+4. **Read the full diff once more** against the Core Principles, or have a fresh agent do it when the automated review failed or did not run. Call the PR ready, or merge it, only when that read is clean on the live head, checks pass, every finding is answered, and no serious finding or person's objection is open.
+5. **Share the branch.** Bots and people push to it too: `git pull --rebase` before pushing, and never reset or revert commits you did not author.
+6. **Clean up after the merge:** remove the PR's worktree and branch, and fast-forward local `main` if nobody is working in it.
 
-CI runs `check`, both test suites, `cargo fmt --check`, and the debug build on macOS, Windows, and Linux; verify every affected platform branch. Ultralytics Actions formats with Prettier, never Biome or `cargo fmt`. `bun run local` builds a separate Lite Dev app with its own data. Terminal/UI changes also need desktop validation with background sessions and alternate screens.
+## Product rules
 
-## Where to look
+These are decisions, and code that breaks them still compiles and passes the tests.
 
-- Native commands, PTYs, provider launch/auth/SSH, files, Git, updater → `src-tauri/src/lib.rs` (`spawn_session`, `session_arguments`, `CODEX_PROVIDERS`); Rust tests → `src-tauri/src/tests.rs`.
-- Session launch and resume → `src/App.tsx`; harness/provider registration → `src/types.ts`, `src/provider-auth.tsx`, `src/brand-icons.tsx` plus the native matches in `lib.rs`.
-- Terminal → `src/terminal.tsx`; output/status → `src/output-store.ts`; files/Git → `src/inspector.tsx`.
+- **Idle means idle.** No repository index, file watcher, telemetry or cloud service, and no polling while nothing runs. Lite reads when someone acts, or when a session prints while the panel that shows the result is open. Activity samples only while it is visible. The one thing Lite does unasked is a single release check after launch. Keep every file, terminal and command read bounded.
+- **Providers own their sign-in.** Never read, copy or proxy a CLI's credentials: ask the CLI, or check only that its file exists. A key that someone saves in Lite stays in Lite's owner-only file and reaches a session for that launch only, never through the provider's own configuration.
+- **Never answer a trust prompt for the user.** Start a CLI on something with launch arguments, not by typing into its terminal: `/resume` plus Enter accepted Antigravity's "trust this folder?" question. A launch mode that skips the CLI's own trust question must ask it in Lite first, because opening a cloned repository can run its hooks.
+- **Platform differences live in Rust** and the interface stays platform-neutral. Find programs through `user_path()`: an app opened from the desktop inherits a bare PATH, and the PATH given to a child process does not locate the program itself.
+- **Keep the look** unless the task is to change it. A redesign was undone within two releases. Fixed points: the green, orange and red status colors, the compact translucent toolbar floating inside the terminal, the Git and Usage selector colors with borderless panels, one-pixel sidebar dividers, and session search on one row with its controls whenever they fit.
+- **Keep the patched xterm.js.** Ghostty was tested and rejected: after a resize the prompt stayed halfway up the terminal, and Lite's search add-on did not load.
+- **Dependencies are a last resort.** A font library and its four crates were replaced with standard library code before merging. Load terminal and file-rendering packages lazily, and measure the startup bundle before adding a UI library.
 
-## Conventions
+## Releases
 
-- New features ship with a patch bump in the same PR: `version` in `src-tauri/Cargo.toml` and `src-tauri/Cargo.lock`. `publish.yml` releases when it changes on `main`.
-- Register Tauri commands in `generate_handler!`, keep heavy work in `spawn_blocking`, match each Serde payload to its TypeScript interface, and cover both local and SSH launch paths. A command `tests.rs` calls (and every helper it passes the handle to) takes `AppHandle<R>` with `R: Runtime` for Tauri's mock runtime; the SSH test needs CI's `lite-test` alias.
+Every merge to `main` runs `publish.yml`. When `version` in `src-tauri/Cargo.toml` has no published release yet, it builds, signs and publishes one, and every installed copy is offered it. So:
 
-## Pitfalls
+- A change that users see normally carries a patch bump in the same PR, in `src-tauri/Cargo.toml` and the `lite` entry of `src-tauri/Cargo.lock`. Anything merged without a bump ships with the next one.
+- Compare the version with `main` again just before merging. When two open PRs use the same version, the second one to merge is not published.
+- Automated reviews skip lock files, so open `Cargo.lock` before reporting that its version was not bumped.
 
-- **xterm patch**: `patches/@xterm%2Fxterm@6.0.0.patch` edits `Viewport.ts`/`Buffer.ts`, the built `lib/xterm.mjs`, and points `main` at the ESM build for `bun test`. `@xterm/xterm` stays pinned to `6.0.0`; a bump means regenerating the patch (`bun patch`) and rerunning `tests/terminal-resize.test.ts`.
-- **`tests/setup.ts` preload** (`bunfig.toml`) provides happy-dom, Tauri IPC from its `ipc` table, and loads every `src` module; a module that cannot load under Bun fails every test.
-- **Output is a channel, not an event**: bytes arrive through the `Channel` passed to `spawn_session`; a later `spawn_session` for a live PTY reattaches instead of respawning, and `launch()` returns early when `runs.current` holds the session. Never route terminal bytes through `emit`.
-- **OSC 6973** emitters in Rust (`capture_claude_status`, `spawn_session`'s `rebuild` mode) must match the `METADATA` regex in `output-store.ts` (pinned by "output activity" in `tests/github-items.test.ts`).
-- **Codex resume depends on the title**: `CODEX_NOTIFICATION_ARGS` sets `tui.terminal_title=["session-id","thread","status","fast-mode"]`, which `receiveOutput` hands to `record_codex_session`; removing or reordering those args breaks resume.
-- **WebKit repaints**: at a zoomed, fractional position WebKit misses the last row of a shrinking element and leaves a line behind, which Chromium never shows; the meter track in `progress.tsx` has its own layer (`will-change-transform`) for this. Reproduce such bugs in a WKWebView, changing one element per frame, since repaints that share a frame hide it.
-- **`write_text_file`** refuses when disk bytes differ from `original` (a check, not a lock), so the editor must send its last loaded or saved contents (`FilesPanel` does); SSH uses `cmp -s`.
+## Checking a change
+
+- Run `bun install` before `bun test`, because it applies the xterm patch. Run `bun run format` and `cargo fmt --manifest-path src-tauri/Cargo.toml` yourself: CI fails on both, and the PR bot does not fix them for you.
+- **Run the installed provider CLI** for anything that depends on its arguments, output or files. Documentation and mocked tests have both been wrong, and a CLI can accept a flag and ignore it: Codex ignores `--sandbox` placed before `app-server`, so a session started as read-only would have had full access.
+- **Look at interface changes in WebKit**, which draws Lite on macOS and Linux, and not only in Chromium. Notifications and other macOS permissions work only in an app bundle: use `bun run local`, which builds a separate Lite Dev app with its own data, not `bun run tauri dev`. Check terminal changes with sessions in the background and on the alternate screen too.
+- Local and SSH sessions build their commands separately (`spawn_session` and `ssh_session_command`), so a launch change usually needs both. The SSH test runs only in Linux CI.
+- Say in the PR which platforms and CLIs you did not run.
+
+## Traps
+
+- Every `Option` field that Rust sends arrives in TypeScript as `null`, not as a missing key.
+- A synchronous Tauri command runs on the main thread and freezes the window, so file, process and network work belongs in `spawn_blocking`. `stop_session` is synchronous on purpose: a later launch must not overtake it.
+- Use the components in `src/components/ui/`. Check their Tailwind variants against the attributes Base UI sets: it sets `data-orientation`, not `data-vertical`, and a wrong variant fails silently.
+- `@xterm/xterm` stays pinned to `6.0.0`, because the patch changes both the TypeScript source and the built `lib/xterm.mjs`, and only the built file runs. Change both, and run `tests/terminal-resize.test.ts`.
+- `tui.terminal_title` in `CODEX_NOTIFICATION_ARGS` is read by position in `src/App.tsx` and `record_codex_session`. Changing its fields or their order breaks resuming Codex sessions.
+- Rust prints the private OSC 6973 messages and `src/output-store.ts` parses them, and no test covers both sides together.
+- A repaint bug that only WebKit shows disappears when several elements change in one frame. Reproduce it in a WKWebView, changing one element per frame.
+- `README.zh-CN.md` mirrors `README.md` by hand. Update both.
