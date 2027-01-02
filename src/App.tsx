@@ -1970,12 +1970,12 @@ function App() {
   );
   // Activity ranks each group by the picked resource; manual order waits until it is off again.
   const sidebarActivity = sessionView.activity && !shut.sidebar;
-  const { snapshot, resource } = useActivity(sidebarActivity);
+  const { snapshot, resource, total } = useActivity(sidebarActivity);
   const loads = new Map(snapshot?.sessions.map((load) => [load.id, load]));
   const loadOf = ({ id, running }: Session) => (running ? loads.get(id) : undefined);
   const score = (session: Session) => {
     const load = loadOf(session);
-    return load ? loadScore(load, resource) : -1;
+    return load ? loadScore(load, resource, total) : -1;
   };
   const rankedGroups = snapshot
     ? listedGroups.map((group) => ({
@@ -1984,7 +1984,7 @@ function App() {
       }))
     : listedGroups;
   const { arrange, handlers: freezeHandlers } = useFrozenOrder(
-    sidebarActivity ? resource : "",
+    sidebarActivity ? `${resource}:${total}` : "",
     rankedGroups.flatMap(({ sessions }) => sessions.map(({ id }) => id)),
   );
   const renderedGroups = rankedGroups.map((group) => ({ ...group, sessions: arrange(group.sessions) }));
@@ -3809,7 +3809,9 @@ function App() {
                         <ChevronLeft />
                       </ActionIconButton>
                     </div>
-                    {sidebarActivity ? <SidebarActivityCard snapshot={snapshot} resource={resource} /> : null}
+                    {sidebarActivity ? (
+                      <SidebarActivityCard snapshot={snapshot} resource={resource} total={total} />
+                    ) : null}
                     <ScrollArea className="min-h-0 flex-1" {...freezeHandlers}>
                       {/* Clipped so a dragged row's transform never lengthens what edge scrolling can reach. */}
                       <div className="flex min-h-full flex-col space-y-0.5 overflow-clip px-2 pb-2" data-session-list>
@@ -3891,7 +3893,12 @@ function App() {
                                       textZoom={sidebarZoom}
                                       groupBounded={sessionView.grouping === "state"}
                                       metric={
-                                        <SessionMetric load={loadOf(session)} resource={resource} style={sidebarZoom} />
+                                        <SessionMetric
+                                          load={loadOf(session)}
+                                          resource={resource}
+                                          total={total}
+                                          style={sidebarZoom}
+                                        />
                                       }
                                       onSelect={() => openRef.current(session)}
                                       onRename={(name) =>

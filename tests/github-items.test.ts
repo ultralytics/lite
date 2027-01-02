@@ -413,6 +413,31 @@ describe("renderedOutput", () => {
     );
   });
 
+  test("joins URLs wrapped short of the edge, in blockquotes, and at query separators", async () => {
+    expect(
+      await rendered(70, [
+        "  https://github.com/ultralytics/lite/pull/362/files#diff-012345678",
+        "  9abcdef0123456789abcdef",
+        "  ▎ Quote: https://github.com/ultralytics/lite/blob/main/src/component",
+        "  ▎ s/ui/button.tsx#L10-L20",
+        "",
+        "  > https://github.com/ultralytics/lite/compare/v0.1.39...v0.1.40?",
+        "  > expand=1&title=release",
+        "  Did you check https://github.com/ultralytics/lite/issues/12345678?",
+        "  Yes, see https://github.com/ultralytics/lite/blob/main/README.md#L1.",
+        "  Thanks.",
+      ]),
+    ).toBe(
+      [
+        "  https://github.com/ultralytics/lite/pull/362/files#diff-0123456789abcdef0123456789abcdef",
+        "  ▎ Quote: https://github.com/ultralytics/lite/blob/main/src/components/ui/button.tsx#L10-L20",
+        "",
+        "  > https://github.com/ultralytics/lite/compare/v0.1.39...v0.1.40?expand=1&title=release",
+        "  Did you check https://github.com/ultralytics/lite/issues/12345678? Yes, see https://github.com/ultralytics/lite/blob/main/README.md#L1. Thanks.",
+      ].join("\n"),
+    );
+  });
+
   test("keeps short rows, output markers, and table borders on lines of their own", async () => {
     const rows = [
       "• Ran git log -1 --format=%s",
