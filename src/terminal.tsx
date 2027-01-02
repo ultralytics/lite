@@ -419,6 +419,7 @@ function selectedLines(terminal: Terminal, selection: string, agent: Agent) {
       read += line.text;
       previous.text += line.text;
       previous.styles.push(...line.styles);
+      previous.block ||= line.block;
       previous.end = line.end;
       continue;
     }
@@ -440,6 +441,7 @@ function selectedLines(terminal: Terminal, selection: string, agent: Agent) {
       const block = rows.slice(start, end);
       const border = Math.min(...block.filter((row) => TABLE.test(row.text)).map(indentOf));
       const code =
+        border === Infinity &&
         block.some((row) => row.block) &&
         !block.some((row) => LIST_ITEM.test(row.text) || row.styles.some((style) => style & CODE));
       for (const row of block) row.block = code || indentOf(row) >= border;

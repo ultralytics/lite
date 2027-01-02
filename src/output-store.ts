@@ -211,7 +211,8 @@ export function continuation(previous: string, row: string, cols: number, end = 
   const cut = /\w-$/.test(tail) || (path && (/[-/\\&=#]$/.test(tail) || (tail.endsWith("?") && word.includes("="))));
   const component = cut ? (word.match(/^[^/\\-]+[-/\\]?/)?.[0].length ?? 0) : 0;
   if (
-    !/[.,;:!]$/.test(tail) &&
+    (!/[.,;:!]$/.test(tail) ||
+      (path && (tail.endsWith(".") ? /^[a-z\d.]/.test(word) : tail.endsWith(":") && /^[\d/]/.test(word)))) &&
     !/^(?:https?|file):\/\//i.test(word) &&
     ((end >= cols - margin && (tail.length + word.length > width - margin || (path && /[/\\]|\.\w|:\d/.test(word)))) ||
       (component && end + component > cols - margin))
